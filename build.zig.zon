@@ -1,0 +1,16 @@
+.{
+    .name = .gamique,
+    .version = "0.1.0-dev",
+    .fingerprint = 0xdfa609c831a1030,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "README.md",
+        "docs",
+        "modules",
+        "src",
+        "shaders",
+        "examples",
+    },
+}

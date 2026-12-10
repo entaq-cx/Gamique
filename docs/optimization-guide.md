@@ -1,0 +1,62 @@
+# Gamique Optimization Guide
+
+Gamique is engineered so performance work is **transparent, measurable, and incremental**—without rewriting your game or fighting opaque engine internals.
+
+---
+
+## 1. Know Your Budgets Every Frame (`FrameStats` & `TrackingAllocator`)
+
+Before optimizing, measure. Every `gamique_app.App` wires a `TrackingAllocator` and `FrameStats` collector automatically:
+
+- **Allocator telemetry**: Track `live_bytes`, `peak_bytes`, and `allocation_count` per subsystem. A steady-state game loop should produce **0 persistent heap allocations per frame**.
+- **GPU telemetry**: Inspect `draw_calls`, `instances`, `triangles`, and `upload_bytes` right from `app.stats()`.
+- **CPU zones**: Wrap hot scopes with `gamique_core.Profiler`:
+
+```zig
+const zone = core.Profiler.zone(@src(), "ai.pathfinding");
+defer zone.end();
+```
+
+When compiled with `-Dprofile=false` (the default in `ReleaseFast`), every `Profiler.zone` compiles to **zero instructions**.
+
+---
+
+## 2. Use `FrameArena` for Per-Frame Scratch Data
+
+Never call a general-purpose allocator (`gpa.alloc`) inside your update or render loop for temporary slices (visible entity lists, sorted draw keys, temporary strings, pathfinding buffers).
+
+Instead, allocate from `frame.arena` (backed by `gamique_core.FrameArena`):
+
+```zig
+const visible = try frame.arena.allocator().alloc(gq.ecs.Entity, count);
+// No individual free needed — FrameArena resets in O(1) with retained capacity at endFrame()!
+```
+
+---
+
+## 3. Keep Hot Data Contiguous (SoA & Sparse Sets)
+
+Pointer chasing kills modern CPUs far more than arithmetic.
+
+- **Use Generational Handles, Not Heap Pointers**: GPU resources (`BufferHandle`, `TextureHandle`, `MeshHandle`) and entities (`Entity`) are lightweight 64-bit integer handles indexing tightly packed arrays.
+- **Iterate Linearly in `gamique_ecs`**: `ComponentStore(T)` packs active components densely in memory. Iterating `world.view(Position, Velocity)` walks contiguous memory linearly, maximizing L1/L2 cache hit rates and enabling auto-vectorization.
+- **Use SIMD Math (`gamique_math`)**: `Vec4`, `Quat`, and `Mat4` use `@Vector(4, f32)` lanes internally so transforms and matrix multiplies lower cleanly to SSE/AVX/NEON instructions.
+
+---
+
+## 4. Minimize GPU State Changes & Draw Calls
+
+- **2D Batching (`gamique_render2d`)**: Group sprites sharing the same texture atlas and layer. `Render2D` sorts queued `SpriteInstance` records by `(layer, texture)` and merges adjacent quads into a single instanced draw call.
+- **3D Sorting & Culling (`gamique_render3d`)**: Submit meshes with `Aabb` bounds so `Render3D` culls off-screen meshes against `Camera3D.frustum()` on the CPU (and via compute shaders in Milestone 0.4+) before sorting draw keys by `(pipeline, material, mesh)`.
+- **Explicit Escape Hatch**: If a specialized effect needs custom vertex layouts, storage buffers, or compute dispatch, bypass `Render2D`/`Render3D` for that pass and register a custom pass directly on `gamique_graph.RenderGraph` using `gamique_rhi`.
+
+---
+
+## 5. Optimize Build Modes Correctly
+
+| Mode | Command Flag | Use Case |
+| :--- | :--- | :--- |
+| `Debug` | *(default)* | Daily development, bounds/safety checks, leak detection, profiler on |
+| `ReleaseSafe` | `-Doptimize=ReleaseSafe` | Performance testing with full overflow/bounds safety checks intact |
+| `ReleaseFast` | `-Doptimize=ReleaseFast` | Maximum runtime speed; combine with `-Dprofile=true` to benchmark real hot paths |
+| `ReleaseSmall` | `-Doptimize=ReleaseSmall` | Minimal binary footprint |

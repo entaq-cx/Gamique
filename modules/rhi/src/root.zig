@@ -9,6 +9,8 @@ const build_options = @import("gamique_options");
 pub const types = @import("types.zig");
 pub const backend_null = @import("backend_null.zig");
 pub const backend_sdl3 = @import("backend_sdl3.zig");
+pub const shader_reflection = @import("shader_reflection.zig");
+pub const shader_hot_reload = @import("shader_hot_reload.zig");
 
 pub const BufferHandle = types.BufferHandle;
 pub const TextureHandle = types.TextureHandle;
@@ -25,8 +27,15 @@ pub const ShaderDesc = types.ShaderDesc;
 pub const BufferUsage = types.BufferUsage;
 pub const BufferDesc = types.BufferDesc;
 pub const TextureFormat = types.TextureFormat;
+pub const SampleCount = types.SampleCount;
 pub const TextureUsage = types.TextureUsage;
 pub const TextureDesc = types.TextureDesc;
+pub const TextureUploadRegion = types.TextureUploadRegion;
+pub const Filter = types.Filter;
+pub const MipmapMode = types.MipmapMode;
+pub const AddressMode = types.AddressMode;
+pub const SamplerDesc = types.SamplerDesc;
+pub const TextureSamplerBinding = types.TextureSamplerBinding;
 pub const IndexType = types.IndexType;
 pub const PrimitiveTopology = types.PrimitiveTopology;
 pub const VertexFormat = types.VertexFormat;
@@ -36,6 +45,8 @@ pub const VertexAttribute = types.VertexAttribute;
 pub const CullMode = types.CullMode;
 pub const FrontFace = types.FrontFace;
 pub const CompareOp = types.CompareOp;
+pub const StencilOp = types.StencilOp;
+pub const StencilOpState = types.StencilOpState;
 pub const BlendMode = types.BlendMode;
 pub const GraphicsPipelineDesc = types.GraphicsPipelineDesc;
 pub const LoadOp = types.LoadOp;
@@ -48,7 +59,14 @@ pub const Viewport = types.Viewport;
 pub const Scissor = types.Scissor;
 pub const BufferBinding = types.BufferBinding;
 pub const DrawCounters = types.DrawCounters;
+pub const GpuTimingStats = types.GpuTimingStats;
 pub const Error = types.Error;
+
+pub const ShaderReflection = shader_reflection.ShaderReflection;
+pub const ParsedReflection = shader_reflection.ParsedReflection;
+pub const WatchedShader = shader_hot_reload.WatchedShader;
+pub const ReloadedShader = shader_hot_reload.ReloadedShader;
+pub const ShaderHotReloader = shader_hot_reload.ShaderHotReloader;
 
 const ActiveBackend = switch (build_options.rhi_backend) {
     .sdl3 => backend_sdl3,
@@ -68,4 +86,6 @@ pub const RenderPass = ActiveBackend.RenderPass;
 test {
     _ = types;
     _ = backend_null;
+    _ = shader_reflection;
+    _ = shader_hot_reload;
 }

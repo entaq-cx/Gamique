@@ -2,13 +2,17 @@
 //!
 //! - Schedules all buffer/texture uploads into a single early `CopyPass`.
 //! - Topologically orders graphics passes by declared resource `reads` / `writes`
-//!   and rejects cyclic dependencies cleanly before touching the GPU.
-//! - Automatically wraps every pass in a `Profiler` zone.
+//!   (and implicit attachment writes) and rejects cyclic dependencies cleanly.
+//! - Computes per-frame transient resource lifetimes `[first_use, last_use]` for
+//!   physical texture pooling and same-frame memory aliasing.
+//! - Automatically wraps every pass in CPU `Profiler` zones and GPU debug groups.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("gamique_core");
+const math = @import("gamique_math");
 const rhi = @import("gamique_rhi");
+const pool_mod = @import("transient_pool.zig");
 
 pub const ResourceId = u16;
 
@@ -18,8 +22,38 @@ pub const builtin_resources = struct {
     pub const first_custom: ResourceId = 2;
 };
 
+pub const TargetRef = union(enum) {
+    swapchain,
+    default_depth,
+    external: rhi.TextureHandle,
+    transient: ResourceId,
+};
+
+pub const GraphColorAttachment = struct {
+    target: TargetRef = .swapchain,
+    resolve_target: ?TargetRef = null,
+    load_op: rhi.LoadOp = .clear,
+    store_op: rhi.StoreOp = .store,
+    clear_color: math.Color = math.Color.slate_dark,
+    mip_level: u32 = 0,
+    resolve_mip_level: u32 = 0,
+    cycle: bool = false,
+    cycle_resolve_texture: bool = false,
+};
+
+pub const GraphDepthAttachment = struct {
+    target: TargetRef = .default_depth,
+    load_op: rhi.LoadOp = .clear,
+    store_op: rhi.StoreOp = .dont_care,
+    stencil_load_op: rhi.LoadOp = .dont_care,
+    stencil_store_op: rhi.StoreOp = .dont_care,
+    clear_depth: f32 = 1.0,
+    clear_stencil: u8 = 0,
+};
+
 pub const UploadFn = *const fn (copy_pass: *rhi.CopyPass, user_ctx: ?*anyopaque) anyerror!void;
 pub const RenderFn = *const fn (render_pass: *rhi.RenderPass, user_ctx: ?*anyopaque) anyerror!void;
+pub const GraphRenderFn = *const fn (graph: *const RenderGraph, render_pass: *rhi.RenderPass, user_ctx: ?*anyopaque) anyerror!void;
 
 pub const UploadTask = struct {
     name: []const u8,
@@ -29,11 +63,17 @@ pub const UploadTask = struct {
 
 pub const GraphicsPassDesc = struct {
     name: []const u8,
-    pass_desc: rhi.RenderPassDesc,
+    /// Legacy direct RHI pass descriptor (used if `color_targets` and `depth_target` are empty).
+    pass_desc: ?rhi.RenderPassDesc = null,
+    /// Graph-managed color targets (supports transient HDR targets and MSAA resolve).
+    color_targets: []const GraphColorAttachment = &.{},
+    /// Graph-managed depth/stencil target.
+    depth_target: ?GraphDepthAttachment = null,
     reads: []const ResourceId = &.{},
-    writes: []const ResourceId = &.{builtin_resources.swapchain},
+    writes: []const ResourceId = &.{},
     ctx: ?*anyopaque = null,
-    execute: RenderFn,
+    execute: ?RenderFn = null,
+    execute_with_graph: ?GraphRenderFn = null,
 };
 
 pub const CompileError = error{
@@ -41,11 +81,22 @@ pub const CompileError = error{
     OutOfMemory,
 };
 
+const TransientRecord = struct {
+    id: ResourceId,
+    name: []const u8,
+    desc: pool_mod.TransientTextureDesc,
+    first_use: u16 = std.math.maxInt(u16),
+    last_use: u16 = 0,
+    used: bool = false,
+    resolved_handle: rhi.TextureHandle = .invalid,
+};
+
 pub const RenderGraph = struct {
     arena: Allocator,
     next_resource_id: ResourceId = builtin_resources.first_custom,
     uploads: std.ArrayList(UploadTask) = .empty,
     passes: std.ArrayList(GraphicsPassDesc) = .empty,
+    transients: std.ArrayList(TransientRecord) = .empty,
     execution_order: std.ArrayList(u16) = .empty,
     compiled: bool = false,
 
@@ -53,11 +104,36 @@ pub const RenderGraph = struct {
         return .{ .arena = frame_arena };
     }
 
-    /// Declares a named transient or imported virtual resource for pass dependency edges.
+    /// Declares a named virtual resource for pass dependency edges.
     pub fn declareResource(self: *RenderGraph) ResourceId {
         const id = self.next_resource_id;
         self.next_resource_id += 1;
         return id;
+    }
+
+    /// Declares a frame-scoped transient GPU texture backed by `TransientTexturePool`.
+    pub fn createTransientTexture(
+        self: *RenderGraph,
+        name: []const u8,
+        desc: pool_mod.TransientTextureDesc,
+    ) !ResourceId {
+        const id = self.declareResource();
+        try self.transients.append(self.arena, .{
+            .id = id,
+            .name = name,
+            .desc = desc,
+        });
+        return id;
+    }
+
+    /// Resolves a transient `ResourceId` to its physical `rhi.TextureHandle` during pass execution.
+    pub fn resolveTexture(self: *const RenderGraph, id: ResourceId) ?rhi.TextureHandle {
+        for (self.transients.items) |rec| {
+            if (rec.id == id and rec.resolved_handle.isValid()) {
+                return rec.resolved_handle;
+            }
+        }
+        return null;
     }
 
     pub fn addUpload(self: *RenderGraph, task: UploadTask) !void {
@@ -65,21 +141,86 @@ pub const RenderGraph = struct {
     }
 
     pub fn addGraphicsPass(self: *RenderGraph, desc: GraphicsPassDesc) !u16 {
+        var copy = desc;
+        if (desc.color_targets.len > 0) {
+            copy.color_targets = try self.arena.dupe(GraphColorAttachment, desc.color_targets);
+        }
+        if (desc.reads.len > 0) {
+            copy.reads = try self.arena.dupe(ResourceId, desc.reads);
+        }
+        if (desc.writes.len > 0) {
+            copy.writes = try self.arena.dupe(ResourceId, desc.writes);
+        }
         const idx: u16 = @intCast(self.passes.items.len);
-        try self.passes.append(self.arena, desc);
+        try self.passes.append(self.arena, copy);
         self.compiled = false;
         return idx;
     }
 
-    /// Validates resource dependency edges and computes a deterministic topological pass order.
-    ///
-    /// Dependency semantics:
-    /// - If pass A writes resource R and pass B reads R (or also writes R later in declaration order),
-    ///   pass A must execute before pass B.
-    /// - Explicitly declared read-after-write cycles fail with `error.CyclicDependency`.
+    fn targetToResourceId(ref: TargetRef) ?ResourceId {
+        return switch (ref) {
+            .swapchain => builtin_resources.swapchain,
+            .default_depth => builtin_resources.default_depth,
+            .transient => |id| id,
+            .external => null,
+        };
+    }
+
+    fn passWritesResource(pass: GraphicsPassDesc, res: ResourceId) bool {
+        for (pass.writes) |w| {
+            if (w == res) return true;
+        }
+        for (pass.color_targets) |ct| {
+            if (targetToResourceId(ct.target)) |id| {
+                if (id == res) return true;
+            }
+            if (ct.resolve_target) |rt| {
+                if (targetToResourceId(rt)) |id| {
+                    if (id == res) return true;
+                }
+            }
+        }
+        if (pass.depth_target) |dt| {
+            if (targetToResourceId(dt.target)) |id| {
+                if (id == res) return true;
+            }
+        }
+        if (pass.writes.len == 0 and pass.color_targets.len == 0 and pass.depth_target == null and res == builtin_resources.swapchain) {
+            return true;
+        }
+        return false;
+    }
+
+    fn passReadsResource(pass: GraphicsPassDesc, res: ResourceId) bool {
+        for (pass.reads) |r| {
+            if (r == res) return true;
+        }
+        return false;
+    }
+
+    fn markTransientUse(self: *RenderGraph, id: ResourceId, exec_idx: u16) void {
+        for (self.transients.items) |*rec| {
+            if (rec.id == id) {
+                rec.used = true;
+                if (exec_idx < rec.first_use) rec.first_use = exec_idx;
+                if (exec_idx > rec.last_use) rec.last_use = exec_idx;
+                return;
+            }
+        }
+    }
+
+    /// Validates resource dependency edges, computes deterministic topological pass order,
+    /// and computes exact `[first_use, last_use]` lifetimes for transient textures.
     pub fn compile(self: *RenderGraph) CompileError!void {
         const n = self.passes.items.len;
         self.execution_order.clearRetainingCapacity();
+        for (self.transients.items) |*rec| {
+            rec.first_use = std.math.maxInt(u16);
+            rec.last_use = 0;
+            rec.used = false;
+            rec.resolved_handle = .invalid;
+        }
+
         if (n == 0) {
             self.compiled = true;
             return;
@@ -91,33 +232,60 @@ pub const RenderGraph = struct {
         const adj = try self.arena.alloc(std.ArrayList(u16), n);
         @memset(adj, .empty);
 
-        // Build resource dependency edges (writer -> reader; preserving order for sequential writers).
         for (self.passes.items, 0..) |pass_a, a| {
             for (self.passes.items, 0..) |pass_b, b| {
                 if (a == b) continue;
 
                 var a_before_b = false;
-                // Producer A writes a resource consumed by B (read-after-write).
-                for (pass_a.writes) |w| {
-                    for (pass_b.reads) |r| {
-                        if (w == r) {
+
+                var r_id: ResourceId = 0;
+                while (r_id < self.next_resource_id) : (r_id += 1) {
+                    const a_writes = passWritesResource(pass_a, r_id);
+                    const b_writes = passWritesResource(pass_b, r_id);
+                    const a_reads = passReadsResource(pass_a, r_id);
+                    const b_reads = passReadsResource(pass_b, r_id);
+
+                    // 1. Read-After-Write (RAW): A writes R, B reads R.
+                    if (a_writes and b_reads) {
+                        if (a < b) {
                             a_before_b = true;
                             break;
-                        }
-                    }
-                    if (a_before_b) break;
-                }
-                // Sequential writers to the same target (e.g., 3D then 2D overlay on swapchain)
-                // preserve submission order cleanly.
-                if (!a_before_b and a < b) {
-                    for (pass_a.writes) |wa| {
-                        for (pass_b.writes) |wb| {
-                            if (wa == wb) {
+                        } else {
+                            // B was declared before A: only treat A as B's producer if no earlier
+                            // pass w < b already wrote R (otherwise A is a later additive/in-place write).
+                            var has_earlier_writer = false;
+                            for (self.passes.items[0..b]) |prev_pass| {
+                                if (passWritesResource(prev_pass, r_id)) {
+                                    has_earlier_writer = true;
+                                    break;
+                                }
+                            }
+                            if (!has_earlier_writer) {
                                 a_before_b = true;
                                 break;
                             }
                         }
-                        if (a_before_b) break;
+                    }
+
+                    // 2. Write-After-Read (WAR): A reads an earlier version of R before B updates R.
+                    if (a < b and a_reads and b_writes) {
+                        var has_earlier_writer = false;
+                        for (self.passes.items[0..a]) |prev_pass| {
+                            if (passWritesResource(prev_pass, r_id)) {
+                                has_earlier_writer = true;
+                                break;
+                            }
+                        }
+                        if (has_earlier_writer) {
+                            a_before_b = true;
+                            break;
+                        }
+                    }
+
+                    // 3. Write-After-Write (WAW): preserve declaration order for sequential writers.
+                    if (a < b and a_writes and b_writes) {
+                        a_before_b = true;
+                        break;
                     }
                 }
 
@@ -151,7 +319,184 @@ pub const RenderGraph = struct {
         if (self.execution_order.items.len != n) {
             return CompileError.CyclicDependency;
         }
+
+        // Compute transient resource lifetimes in topological execution order.
+        for (self.execution_order.items, 0..) |pass_idx, exec_i| {
+            const exec_u16: u16 = @intCast(exec_i);
+            const pass = self.passes.items[pass_idx];
+            for (pass.reads) |r| self.markTransientUse(r, exec_u16);
+            for (pass.writes) |w| self.markTransientUse(w, exec_u16);
+            for (pass.color_targets) |ct| {
+                if (ct.target == .transient) self.markTransientUse(ct.target.transient, exec_u16);
+                if (ct.resolve_target) |rt| {
+                    if (rt == .transient) self.markTransientUse(rt.transient, exec_u16);
+                }
+            }
+            if (pass.depth_target) |dt| {
+                if (dt.target == .transient) self.markTransientUse(dt.target.transient, exec_u16);
+            }
+        }
+
         self.compiled = true;
+    }
+
+    fn resolveAttachmentTarget(self: *const RenderGraph, ref: TargetRef) !rhi.ColorAttachmentTarget {
+        return switch (ref) {
+            .swapchain => .swapchain,
+            .default_depth => return error.InvalidRenderTarget,
+            .external => |h| .{ .texture = h },
+            .transient => |id| .{ .texture = self.resolveTexture(id) orelse return error.UnresolvedTransientResource },
+        };
+    }
+
+    fn executePass(
+        self: *const RenderGraph,
+        device: *rhi.Device,
+        cmd: *rhi.CommandBuffer,
+        pass: GraphicsPassDesc,
+        profiler: ?*core.Profiler,
+        io: ?core.Io,
+    ) !void {
+        var color_buf: [4]rhi.ColorAttachment = undefined;
+        var depth_buf: rhi.DepthAttachment = .{};
+
+        const resolved_desc: rhi.RenderPassDesc = if (pass.color_targets.len > 0 or pass.depth_target != null) blk: {
+            const count = @min(pass.color_targets.len, color_buf.len);
+            for (0..count) |i| {
+                const ct = pass.color_targets[i];
+                color_buf[i] = .{
+                    .target = try self.resolveAttachmentTarget(ct.target),
+                    .resolve_target = if (ct.resolve_target) |rt| try self.resolveAttachmentTarget(rt) else null,
+                    .load_op = ct.load_op,
+                    .store_op = ct.store_op,
+                    .clear_color = ct.clear_color,
+                    .mip_level = ct.mip_level,
+                    .resolve_mip_level = ct.resolve_mip_level,
+                    .cycle = ct.cycle,
+                    .cycle_resolve_texture = ct.cycle_resolve_texture,
+                };
+            }
+
+            const depth_opt: ?rhi.DepthAttachment = if (pass.depth_target) |dt| dblk: {
+                switch (dt.target) {
+                    .default_depth => {
+                        depth_buf = .{
+                            .use_default_depth = true,
+                            .load_op = dt.load_op,
+                            .store_op = dt.store_op,
+                            .stencil_load_op = dt.stencil_load_op,
+                            .stencil_store_op = dt.stencil_store_op,
+                            .clear_depth = dt.clear_depth,
+                            .clear_stencil = dt.clear_stencil,
+                        };
+                    },
+                    .external => |h| {
+                        depth_buf = .{
+                            .use_default_depth = false,
+                            .texture = h,
+                            .load_op = dt.load_op,
+                            .store_op = dt.store_op,
+                            .stencil_load_op = dt.stencil_load_op,
+                            .stencil_store_op = dt.stencil_store_op,
+                            .clear_depth = dt.clear_depth,
+                            .clear_stencil = dt.clear_stencil,
+                        };
+                    },
+                    .transient => |id| {
+                        depth_buf = .{
+                            .use_default_depth = false,
+                            .texture = self.resolveTexture(id) orelse return error.UnresolvedTransientResource,
+                            .load_op = dt.load_op,
+                            .store_op = dt.store_op,
+                            .stencil_load_op = dt.stencil_load_op,
+                            .stencil_store_op = dt.stencil_store_op,
+                            .clear_depth = dt.clear_depth,
+                            .clear_stencil = dt.clear_stencil,
+                        };
+                    },
+                    .swapchain => return error.InvalidRenderTarget,
+                }
+                break :dblk depth_buf;
+            } else null;
+
+            break :blk .{
+                .color_attachments = color_buf[0..count],
+                .depth_attachment = depth_opt,
+                .label = pass.name,
+            };
+        } else pass.pass_desc orelse return error.MissingPassDescriptor;
+
+        var dbg_name: [64]u8 = undefined;
+        const dbg_len = @min(pass.name.len, dbg_name.len - 1);
+        @memcpy(dbg_name[0..dbg_len], pass.name[0..dbg_len]);
+        dbg_name[dbg_len] = 0;
+        device.pushDebugGroup(cmd, dbg_name[0..dbg_len :0]);
+        defer device.popDebugGroup(cmd);
+
+        var rp = try device.beginRenderPass(cmd, resolved_desc);
+        defer rp.end();
+
+        if (profiler != null and io != null and core.profiler.enabled) {
+            const start = core.compat.now(io.?);
+            if (pass.execute_with_graph) |fn_graph| {
+                try fn_graph(self, &rp, pass.ctx);
+            } else if (pass.execute) |fn_plain| {
+                try fn_plain(&rp, pass.ctx);
+            }
+            profiler.?.recordSample(pass.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+        } else {
+            if (pass.execute_with_graph) |fn_graph| {
+                try fn_graph(self, &rp, pass.ctx);
+            } else if (pass.execute) |fn_plain| {
+                try fn_plain(&rp, pass.ctx);
+            }
+        }
+    }
+
+    /// Executes the compiled graph using a `TransientTexturePool` for physical target
+    /// allocation and same-frame memory aliasing.
+    pub fn executeWithPool(
+        self: *RenderGraph,
+        device: *rhi.Device,
+        cmd: *rhi.CommandBuffer,
+        pool: *pool_mod.TransientTexturePool,
+        frame_index: u64,
+        profiler: ?*core.Profiler,
+        io: ?core.Io,
+    ) !pool_mod.AliasingStats {
+        if (!self.compiled) try self.compile();
+
+        pool.beginFrame(frame_index);
+        for (self.transients.items) |*rec| {
+            if (rec.used) {
+                rec.resolved_handle = try pool.acquire(device, rec.desc, .{
+                    .first_use = rec.first_use,
+                    .last_use = rec.last_use,
+                });
+            }
+        }
+
+        if (self.uploads.items.len > 0) {
+            var copy_pass = try device.beginCopyPass(cmd);
+            defer copy_pass.end();
+
+            for (self.uploads.items) |u| {
+                if (profiler != null and io != null and core.profiler.enabled) {
+                    const start = core.compat.now(io.?);
+                    try u.execute(&copy_pass, u.ctx);
+                    profiler.?.recordSample(u.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+                } else {
+                    try u.execute(&copy_pass, u.ctx);
+                }
+            }
+        }
+
+        for (self.execution_order.items) |pass_idx| {
+            try self.executePass(device, cmd, self.passes.items[pass_idx], profiler, io);
+        }
+
+        pool.endFrame(device);
+        return pool.stats();
     }
 
     pub fn execute(
@@ -179,17 +524,7 @@ pub const RenderGraph = struct {
         }
 
         for (self.execution_order.items) |pass_idx| {
-            const pass = self.passes.items[pass_idx];
-            var rp = try device.beginRenderPass(cmd, pass.pass_desc);
-            defer rp.end();
-
-            if (profiler != null and io != null and core.profiler.enabled) {
-                const start = core.compat.now(io.?);
-                try pass.execute(&rp, pass.ctx);
-                profiler.?.recordSample(pass.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
-            } else {
-                try pass.execute(&rp, pass.ctx);
-            }
+            try self.executePass(device, cmd, self.passes.items[pass_idx], profiler, io);
         }
     }
 };
@@ -246,4 +581,99 @@ test "RenderGraph orders producer before consumer and detects cycles" {
         .execute = noop,
     });
     try std.testing.expectError(CompileError.CyclicDependency, cyclic.compile());
+}
+
+test "RenderGraph aliases disjoint transient targets and executes MSAA resolve" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 800, .height = 600 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var pool = pool_mod.TransientTexturePool.init(std.testing.allocator);
+    defer pool.deinit(&dev);
+
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var graph = RenderGraph.init(arena_state.allocator());
+    const hdr_msaa = try graph.createTransientTexture("hdr_msaa", .{
+        .width = 800,
+        .height = 600,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true },
+        .sample_count = .x4,
+    });
+    const hdr_resolved = try graph.createTransientTexture("hdr_resolved", .{
+        .width = 800,
+        .height = 600,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true, .sampler = true },
+    });
+    const temp_a = try graph.createTransientTexture("temp_a", .{
+        .width = 400,
+        .height = 300,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true, .sampler = true },
+    });
+    const temp_b = try graph.createTransientTexture("temp_b", .{
+        .width = 400,
+        .height = 300,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true, .sampler = true },
+    });
+    const depth_ds = try graph.createTransientTexture("depth_ds", .{
+        .width = 800,
+        .height = 600,
+        .format = dev.depthStencilFormat(),
+        .usage = .{ .depth_stencil_target = true },
+        .sample_count = .x4,
+    });
+
+    const noop_graph = struct {
+        fn run(_: *const RenderGraph, _: *rhi.RenderPass, _: ?*anyopaque) !void {}
+    }.run;
+
+    _ = try graph.addGraphicsPass(.{
+        .name = "scene_msaa",
+        .color_targets = &.{.{
+            .target = .{ .transient = hdr_msaa },
+            .resolve_target = .{ .transient = hdr_resolved },
+            .store_op = .resolve,
+        }},
+        .depth_target = .{
+            .target = .{ .transient = depth_ds },
+            .stencil_load_op = .clear,
+        },
+        .execute_with_graph = noop_graph,
+    });
+    _ = try graph.addGraphicsPass(.{
+        .name = "post_a",
+        .reads = &.{hdr_resolved},
+        .color_targets = &.{.{ .target = .{ .transient = temp_a } }},
+        .execute_with_graph = noop_graph,
+    });
+    _ = try graph.addGraphicsPass(.{
+        .name = "post_b",
+        .reads = &.{hdr_resolved},
+        .color_targets = &.{.{ .target = .{ .transient = temp_b } }},
+        .execute_with_graph = noop_graph,
+    });
+    _ = try graph.addGraphicsPass(.{
+        .name = "present",
+        .reads = &.{temp_b},
+        .color_targets = &.{.{ .target = .swapchain }},
+        .execute_with_graph = noop_graph,
+    });
+
+    var cmd = try dev.beginCommandBuffer();
+    _ = try dev.acquireSwapchain(&cmd, &win);
+    const stats = try graph.executeWithPool(&dev, &cmd, &pool, 1, null, null);
+    try dev.submit(&cmd);
+
+    try std.testing.expectEqual(@as(u32, 5), stats.virtual_textures);
+    try std.testing.expectEqual(@as(u32, 4), stats.physical_textures_used);
+    try std.testing.expectEqual(@as(u32, 1), stats.aliased_count);
+    try std.testing.expect(graph.resolveTexture(temp_a).?.eql(graph.resolveTexture(temp_b).?));
 }

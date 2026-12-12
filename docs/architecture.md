@@ -26,13 +26,15 @@ Layer 1 (Platform & Swappable Hardware Abstraction):
        └──> gamique_rhi      (Device, Buffers, Textures, Pipelines, Commands; SDL_GPU or Null)
 
 Layer 2 (Unified Rendering & Gameplay Subsystems):
-  gamique_graph    ──> core, rhi
-  gamique_render2d ──> core, math, rhi, graph
-  gamique_render3d ──> core, math, rhi, graph
+  gamique_graph       ──> core, math, rhi
+  gamique_postprocess ──> core, math, rhi, graph, platform
+  gamique_debug_draw  ──> core, math, rhi, platform
+  gamique_render2d    ──> core, math, rhi, graph, platform
+  gamique_render3d    ──> core, math, rhi, graph, platform
   [0.5+] gamique_assets, gamique_audio, gamique_physics2d, gamique_physics3d
 
 Layer 3 (Optional Ergonomic Facade):
-  gamique_app ──> core, platform, rhi, graph, render2d, render3d, ecs
+  gamique_app ──> core, math, ecs, platform, rhi, graph, postprocess, debug_draw, render2d, render3d
   gamique     ──> umbrella re-export
 ```
 
@@ -70,7 +72,7 @@ Rather than maintaining two incompatible rendering engines, Gamique treats 2D an
 
 - **Coordinate & Projection Conventions**:
   - 3D uses a **right-handed coordinate system** (`+X` right, `+Y` up, `-Z` forward) with clip-space depth in **`[0, 1]`** (native to Vulkan, D3D12, and Metal).
-  - 2D supports both screen-space pixel coordinates (top-left origin) and world-space orthographic cameras with explicit depth/layer sorting.
+  - 2D supports screen-space pixel coordinates (`screen_pixels`), world-space orthographic (`world_ortho`), integer-scaled pixel-grid-snapped (`pixel_perfect`), and tilted perspective (`hd2d`) cameras, alongside atlas packing, chunk-culled tilemaps, 2D normal-mapped lights/shadows, and MSDF scalable text.
 - **Unified Composition**: A single frame's `RenderGraph` can execute a 3D PBR pass, a shared HDR post-processing pass, and a 2D batched HUD/UI or in-world sprite pass in one command buffer without redundant copies.
 
 ---
@@ -85,7 +87,8 @@ Because `SDL_GPU` consumes native backend bytecode rather than runtime-parsed te
    - `.dxil` (DXIL for Direct3D 12)
    - `.msl` (Metal Shading Language for macOS/iOS)
    - `.json` (binding/resource reflection metadata)
-3. At runtime, `gamique_rhi` queries `SDL_GetGPUShaderFormats(device)` and automatically loads the matching bytecode format—shipping **zero** heavy shader compiler DLLs (`dxcompiler.dll`, `spirv-cross`) in final game builds.
+3. At build time, `tools/shader_reflect.zig` parses every `.json` file into `gamique_shader_reflection` so `shaders/root.zig` inherits exact uniform/sampler counts and validates vertex attribute locations at comptime.
+4. At runtime, `gamique_rhi` queries `SDL_GetGPUShaderFormats(device)` and automatically loads the matching bytecode format—shipping **zero** heavy shader compiler DLLs (`dxcompiler.dll`, `spirv-cross`) in final game builds (with optional `ShaderHotReloader` support in dev builds).
 
 ---
 

@@ -1,10 +1,15 @@
-# Gamique Roadmap (`0.1` → `1.0`)
+# Gamique Roadmap (`0.0.x` → `0.1` → `1.0`)
 
-Gamique's roadmap delivers usable, testable increments at every milestone while intentionally keeping the engine pre-1.0 until **Zig `1.0.0`** ships.
+Gamique's roadmap delivers usable, testable increments at every milestone while enforcing two strict release gates:
+
+- **Gamique will reach version `0.1` (`0.1.0`) only when a complete game can be made with it** (rendering, input, asset loading, audio, and physics/gameplay loop). Pre-`0.1` bring-up builds carry `0.0.x-dev` version numbers (`0.0.3-dev` currently).
+- **Gamique will not tag `1.0.0` until Zig `1.0.0` ships.**
+
+The numbered milestones below (`0.1`, `0.2`, ...) track internal development stages toward playable-game readiness (`0.1.0`) and beyond.
 
 ---
 
-## Milestone `0.1.0` — Foundation *(Current)*
+## Milestone `0.1` — Foundation *(Completed)*
 
 - **Toolchain & Build**: Modular Zig `0.17.1` `build.zig` / `build.zig.zon` with independent module graphs, comptime backend selection (`-Drhi=sdl3|null`), profiling toggle (`-Dprofile`), and `zig build shaders` AOT pipeline.
 - **Layer 0 (`core`, `math`, `ecs`)**:
@@ -23,23 +28,23 @@ Gamique's roadmap delivers usable, testable increments at every milestone while 
 
 ---
 
-## Milestone `0.2.0` — Production Render Graph & Shader Pipeline
+## Milestone `0.2` — Production Render Graph & Shader Pipeline *(Completed)*
 
-- Transient render target pooling and automatic memory aliasing inside `gamique_graph`.
-- Explicit depth/stencil targets, MSAA resolve, and offscreen HDR color targets.
-- Post-processing stack (ACES / AgX tonemapping, bloom threshold + Kawase blur, FXAA/SMAA).
-- Build-time HLSL reflection parser (`shadercross -d JSON`) generating compile-time verified Zig uniform/binding descriptors.
-- Debug shader hot-reloading and GPU timestamp queries integrated into `FrameStats`.
+- **Transient Target Pooling & Aliasing (`gamique_graph`)**: `TransientTexturePool` with per-frame pass-lifetime tracking, automatic same-frame physical texture aliasing for disjoint lifetimes, and idle texture eviction.
+- **Explicit Depth/Stencil, MSAA Resolve & HDR Targets (`gamique_rhi`, `gamique_graph`)**: `SampleCount` (`x1/x2/x4/x8`), stencil ops/masks/reference, `StoreOp.resolve` / `resolve_and_store`, `rgba16_float` HDR offscreen targets, and combined depth/stencil formats (`d24_unorm_s8_uint`, `d32_float_s8_uint`).
+- **Post-Processing Stack (`gamique_postprocess`)**: Karis-weighted Bloom prefilter + Dual Kawase downsample/upsample chain, ACES & AgX filmic tonemapping, and FXAA anti-aliasing (plus optional MSAA 4x + FXAA).
+- **Build-Time HLSL Reflection (`tools/shader_reflect.zig`)**: Parses `shadercross -d JSON` outputs at build time to emit `gamique_shader_reflection` with comptime-verified vertex input layouts and uniform/sampler binding counts.
+- **Debug Shader Hot-Reload & GPU Frame Timing**: `ShaderHotReloader` polling bytecode/HLSL mtimes (with optional `shadercross` recompile), RenderDoc/PIX GPU debug groups (`SDL_PushGPUDebugGroup`), and async fence-based `gpu_frame_time_ns` + transient pooling stats integrated into `FrameStats`.
 
 ---
 
-## Milestone `0.3.0` — Modern 2D Rendering Suite
+## Milestone `0.3` — Modern 2D Rendering Suite *(Current)*
 
-- Texture atlas packing & UV sub-rect management.
-- High-throughput instanced sprite mega-batching (100k+ sprites/frame) and tilemap chunk culling.
-- **MSDF (Multi-Channel Signed Distance Field)** crisp scalable text layout & rendering.
-- 2D normal-mapped dynamic point/spot lights, 2D ray/shadow casters, and pixel-perfect + HD-2D camera modes.
-- Immediate-mode debug draw overlay (lines, circles, boxes, wireframe frustums) shared across 2D and 3D.
+- **Texture Atlas Packing & UV Sub-Rects (`gamique_render2d/atlas.zig`)**: MaxRects BSSF bin packer, 1px border extrusion, half-texel inset option, `UvRect` transforms (`flipX`, `flipY`, `subRect`), and paired normal-map atlas blitting.
+- **100k+ Sprite Mega-Batching & Chunked Tilemap Culling (`batcher.zig`, `tilemap.zig`)**: O(N) 8-bit LSD radix sort with uniform-lane skipping and state interning, plus `16x16` chunked tilemaps with O(1) viewport culling and merged exterior shadow-occluder extraction.
+- **MSDF Crisp Scalable Text (`msdf_text.zig`)**: Chlumský median-of-3 MSDF shader, built-in analytical geometric ASCII (`32..126`) MSDF/MTSDF generator, `msdf-atlas-gen` JSON loader, word wrapping, kerning, alignment, drop shadows, and outlines.
+- **2D Normal-Mapped Lighting, Ray/Shadow Casters & Cameras (`lighting2d.zig`, `camera2d.zig`)**: Up to 16 dynamic point/spot lights with 32 ray-segment shadow occluders, CPU 2D raycaster & visibility polygon builder, plus `pixel_perfect` and tilted perspective `hd2d` camera modes with upright standing sprites.
+- **Shared 2D & 3D Immediate-Mode Debug Draw (`gamique_debug_draw`)**: Lines, boxes, rotated rects, circles, arcs, spheres, grids, axes, polygons, and unprojected wireframe `frustum3D`.
 
 ---
 

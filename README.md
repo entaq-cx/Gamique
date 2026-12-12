@@ -12,7 +12,8 @@ Gamique is designed around three core principles:
 
 ## Status
 
-- **Current Milestone**: `0.1.0-dev` (Foundation)
+- **Current Version**: `0.0.3-dev` (Milestone `0.3` — Modern 2D Rendering Suite)
+- **Versioning Gate**: Gamique will reach `0.1.0` when a complete game can be made with it, and `1.0.0` when Zig reaches `1.0.0`.
 - **Target Zig Version**: `0.17.1`
 - **Target SDL3 Version**: `3.4.x` (tested with `3.4.22`)
 - **Primary Platforms**: Desktop (Windows, Linux, macOS)
@@ -39,10 +40,11 @@ On Windows with GitHub CLI (`gh`) installed, you can download `SDL 3.4.22` and `
 zig build test
 ```
 
-### 3. Run the Headless 100k-Entity ECS Benchmark
+### 3. Run the Headless Benchmarks (No GPU / SDL3 Required)
 
 ```powershell
-zig build bench-ecs -Doptimize=fast
+zig build bench-ecs -Doptimize=ReleaseFast
+zig build bench-sprites -Doptimize=ReleaseFast
 ```
 
 ### 4. Compile Shaders (HLSL → SPIR-V / DXIL / MSL + JSON Reflection)
@@ -51,11 +53,30 @@ zig build bench-ecs -Doptimize=fast
 zig build shaders
 ```
 
-### 5. Build & Run the Live 2D + 3D SDL3 GPU Sandbox
+### 5. Build & Run the Live SDL3 GPU Sandboxes
 
 ```powershell
 zig build run-sandbox
+zig build run-2d-suite
 ```
+
+Optional runtime controls for `sandbox_2d_3d`:
+- `WASD` / `Arrows`: Move camera
+- `Space`: Toggle camera auto-orbit
+- `1` / `2` / `3`: Switch tonemapper (`None` / `ACES` / `AgX`)
+- `B`: Toggle HDR Bloom
+- `M`: Cycle Anti-Aliasing (`None` → `MSAA 4x` → `FXAA` → `MSAA 4x + FXAA`)
+- `G`: Toggle 2D/3D immediate-mode debug draw overlay
+- `F5`: Trigger shader hot-reload check
+- `Escape`: Quit
+
+Optional runtime controls for `sandbox_2d_suite`:
+- `WASD` / `Arrows`: Pan 2D camera; `Q` / `E`: Zoom
+- `C`: Cycle camera mode (`world_ortho` → `pixel_perfect` → `hd2d`)
+- `L`: Toggle 2D normal-mapped dynamic point/spot lighting & shadows
+- `G`: Toggle 2D debug draw overlay (visibility polygon, light cones, shadow occluders)
+- `T`: Toggle 100,000-sprite mega-batch stress test layer
+- `Escape`: Quit
 
 Optional runtime flags for `sandbox_2d_3d`:
 
@@ -86,8 +107,8 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 ## Documentation
 
 - [Architecture Overview](docs/architecture.md) — Module DAG, 3-layer API design, Render Graph, and shader pipeline
-- [Roadmap (`0.1` → `1.0`)](docs/roadmap.md) — Milestones from foundation to PBR, compute, audio, physics, and `1.0.0`
-- [Versioning & Zig Pre-1.0 Policy](docs/versioning-policy.md) — Why `1.0.0` waits for Zig `1.0.0` and how upgrades are isolated
+- [Roadmap (`0.0.x` → `0.1` → `1.0`)](docs/roadmap.md) — Milestones from foundation and render graph to playable-game `0.1.0`, PBR, audio, physics, and `1.0.0`
+- [Versioning & Release Policy](docs/versioning-policy.md) — Why `0.1.0` waits for playable-game readiness and `1.0.0` waits for Zig `1.0.0`
 - [Optimization Guide](docs/optimization-guide.md) — How to profile, budget allocators, batch draws, and drop to bare metal
 
 ---
@@ -102,8 +123,11 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 | `modules/sdl3` | `gamique_sdl3` | `core` | Hand-curated zero-`@cImport` `extern "c"` bindings for SDL `3.4.x` + `SDL_GPU` |
 | `modules/platform` | `gamique_platform` | `core`, `sdl3` | Window lifecycle, snapshot `InputState`, fixed-timestep `FrameClock` (SDL3 & Mock backends) |
 | `modules/rhi` | `gamique_rhi` | `core`, `platform`, `sdl3` | Swappable GPU RHI (`sdl3_gpu` & `null` headless backend for CI) |
-| `modules/render_graph` | `gamique_graph` | `core`, `rhi` | Frame-arena declarative Render Graph with pass DAG validation & execution |
-| `modules/render2d` | `gamique_render2d` | `core`, `math`, `rhi`, `graph` | Unified GPU 2D camera, SoA sprite/quad batching, draw-call merging |
-| `modules/render3d` | `gamique_render3d` | `core`, `math`, `rhi`, `graph` | Right-handed `[0, 1]` `Camera3D`, `VertexPBR`, procedural meshes, frustum-culled draw lists |
-| `modules/app` | `gamique_app` | all above | Optional Layer-3 `App` runner with user-owned main loop |
+| `modules/render_graph` | `gamique_graph` | `core`, `math`, `rhi` | Frame-arena declarative Render Graph with pass DAG validation, transient pooling & aliasing |
+| `modules/postprocess` | `gamique_postprocess` | `core`, `math`, `rhi`, `graph`, `platform` | HDR Bloom (Karis + Dual Kawase), ACES/AgX tonemapping, and FXAA stack |
+| `modules/debug_draw` | `gamique_debug_draw` | `core`, `math`, `rhi`, `platform` | Shared 2D & 3D immediate-mode debug lines, boxes, spheres, grids, and frustums |
+| `modules/render2d` | `gamique_render2d` | `core`, `math`, `rhi`, `graph`, `platform` | Atlas packing, 100k+ sprite mega-batcher, chunked tilemaps, 2D lights/shadows, MSDF text, HD-2D cameras |
+| `modules/render3d` | `gamique_render3d` | `core`, `math`, `rhi`, `graph`, `platform` | Right-handed `[0, 1]` `Camera3D`, `VertexPBR`, procedural meshes, frustum-culled draw lists |
+| `modules/app` | `gamique_app` | all above | Optional Layer-3 `App` runner with user-owned main loop & shader hot-reload |
+| `tools/shader_reflect.zig` | `gamique_shader_reflection` | `rhi` | Build-time JSON reflection parser generating comptime-verified shader descriptors |
 | `src/gamique.zig` | `gamique` | all above | Umbrella convenience facade |

@@ -1,0 +1,515 @@
+//! Texture atlas packing (MaxRects BSSF) & UV sub-rect management for `gamique_render2d`.
+//!
+//! Packs arbitrary sprite regions with configurable padding and 1px border extrusion
+//! (preventing bilinear edge bleeding) into a single GPU RGBA8 texture.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const math = @import("gamique_math");
+const rhi = @import("gamique_rhi");
+
+pub const PixelRect = struct {
+    x: u32 = 0,
+    y: u32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+
+    pub inline fn intersects(a: PixelRect, b: PixelRect) bool {
+        return a.x < b.x + b.w and a.x + a.w > b.x and
+            a.y < b.y + b.h and a.y + a.h > b.y;
+    }
+
+    pub inline fn contains(outer: PixelRect, inner: PixelRect) bool {
+        return inner.x >= outer.x and inner.y >= outer.y and
+            inner.x + inner.w <= outer.x + outer.w and
+            inner.y + inner.h <= outer.y + outer.h;
+    }
+};
+
+pub const UvRect = extern struct {
+    u0: f32 = 0.0,
+    v0: f32 = 0.0,
+    u1: f32 = 1.0,
+    v1: f32 = 1.0,
+
+    pub const full: UvRect = .{ .u0 = 0.0, .v0 = 0.0, .u1 = 1.0, .v1 = 1.0 };
+
+    pub fn fromPixelRect(rect: PixelRect, atlas_w: u32, atlas_h: u32, half_texel_inset: bool) UvRect {
+        const fw: f32 = @floatFromInt(@max(atlas_w, 1));
+        const fh: f32 = @floatFromInt(@max(atlas_h, 1));
+        const inset: f32 = if (half_texel_inset) 0.5 else 0.0;
+
+        const x0: f32 = @as(f32, @floatFromInt(rect.x)) + inset;
+        const y0: f32 = @as(f32, @floatFromInt(rect.y)) + inset;
+        const x1: f32 = @as(f32, @floatFromInt(rect.x + rect.w)) - inset;
+        const y1: f32 = @as(f32, @floatFromInt(rect.y + rect.h)) - inset;
+
+        return .{
+            .u0 = x0 / fw,
+            .v0 = y0 / fh,
+            .u1 = @max(x0, x1) / fw,
+            .v1 = @max(y0, y1) / fh,
+        };
+    }
+
+    pub inline fn flipX(self: UvRect) UvRect {
+        return .{ .u0 = self.u1, .v0 = self.v0, .u1 = self.u0, .v1 = self.v1 };
+    }
+
+    pub inline fn flipY(self: UvRect) UvRect {
+        return .{ .u0 = self.u0, .v0 = self.v1, .u1 = self.u1, .v1 = self.v0 };
+    }
+
+    pub inline fn subRect(self: UvRect, local: UvRect) UvRect {
+        const du = self.u1 - self.u0;
+        const dv = self.v1 - self.v0;
+        return .{
+            .u0 = self.u0 + du * local.u0,
+            .v0 = self.v0 + dv * local.v0,
+            .u1 = self.u0 + du * local.u1,
+            .v1 = self.v0 + dv * local.v1,
+        };
+    }
+
+    pub inline fn toArray(self: UvRect) [4]f32 {
+        return .{ self.u0, self.v0, self.u1, self.v1 };
+    }
+};
+
+pub const RegionId = u32;
+
+pub const AtlasRegion = struct {
+    id: RegionId,
+    pixel_rect: PixelRect,
+    uv: UvRect,
+    pivot: math.Vec2 = math.Vec2.splat(0.5),
+};
+
+/// MaxRects Best-Short-Side-Fit (BSSF) 2D bin packer.
+pub const AtlasPacker = struct {
+    gpa: Allocator,
+    width: u32,
+    height: u32,
+    padding: u32,
+    used_area: u64 = 0,
+    free_rects: std.ArrayList(PixelRect) = .empty,
+
+    pub fn init(gpa: Allocator, width: u32, height: u32, padding: u32) !AtlasPacker {
+        var self: AtlasPacker = .{
+            .gpa = gpa,
+            .width = width,
+            .height = height,
+            .padding = padding,
+        };
+        try self.free_rects.append(gpa, .{ .x = 0, .y = 0, .w = width, .h = height });
+        return self;
+    }
+
+    pub fn deinit(self: *AtlasPacker) void {
+        self.free_rects.deinit(self.gpa);
+    }
+
+    pub fn reset(self: *AtlasPacker) !void {
+        self.used_area = 0;
+        self.free_rects.clearRetainingCapacity();
+        try self.free_rects.append(self.gpa, .{ .x = 0, .y = 0, .w = self.width, .h = self.height });
+    }
+
+    pub fn usedArea(self: *const AtlasPacker) u64 {
+        return self.used_area;
+    }
+
+    pub fn occupancy(self: *const AtlasPacker) f32 {
+        const total = @as(f32, @floatFromInt(self.width)) * @as(f32, @floatFromInt(self.height));
+        if (total <= 0.0) return 0.0;
+        return @as(f32, @floatFromInt(self.used_area)) / total;
+    }
+
+    /// Packs a rectangle of size `(w, h)` and returns its unpadded pixel placement,
+    /// or `null` if no free space can fit it.
+    pub fn pack(self: *AtlasPacker, w: u32, h: u32) !?PixelRect {
+        if (w == 0 or h == 0) return null;
+
+        const pad_total = self.padding * 2;
+        const req_w = w +| pad_total;
+        const req_h = h +| pad_total;
+        if (req_w > self.width or req_h > self.height) return null;
+
+        var best_rect: PixelRect = undefined;
+        var best_short_side: u32 = std.math.maxInt(u32);
+        var best_long_side: u32 = std.math.maxInt(u32);
+        var found = false;
+
+        for (self.free_rects.items) |fr| {
+            if (fr.w >= req_w and fr.h >= req_h) {
+                const rem_x = fr.w - req_w;
+                const rem_y = fr.h - req_h;
+                const short_side = @min(rem_x, rem_y);
+                const long_side = @max(rem_x, rem_y);
+                if (short_side < best_short_side or (short_side == best_short_side and long_side < best_long_side)) {
+                    best_short_side = short_side;
+                    best_long_side = long_side;
+                    best_rect = .{ .x = fr.x, .y = fr.y, .w = req_w, .h = req_h };
+                    found = true;
+                }
+            }
+        }
+
+        if (!found) return null;
+
+        // Split every free rectangle that overlaps `best_rect`
+        var i: usize = 0;
+        var num_to_process = self.free_rects.items.len;
+        while (i < num_to_process) {
+            const fr = self.free_rects.items[i];
+            if (!fr.intersects(best_rect)) {
+                i += 1;
+                continue;
+            }
+
+            if (best_rect.x > fr.x and best_rect.x < fr.x + fr.w) {
+                try self.free_rects.append(self.gpa, .{
+                    .x = fr.x,
+                    .y = fr.y,
+                    .w = best_rect.x - fr.x,
+                    .h = fr.h,
+                });
+            }
+            if (best_rect.x + best_rect.w < fr.x + fr.w) {
+                try self.free_rects.append(self.gpa, .{
+                    .x = best_rect.x + best_rect.w,
+                    .y = fr.y,
+                    .w = (fr.x + fr.w) - (best_rect.x + best_rect.w),
+                    .h = fr.h,
+                });
+            }
+            if (best_rect.y > fr.y and best_rect.y < fr.y + fr.h) {
+                try self.free_rects.append(self.gpa, .{
+                    .x = fr.x,
+                    .y = fr.y,
+                    .w = fr.w,
+                    .h = best_rect.y - fr.y,
+                });
+            }
+            if (best_rect.y + best_rect.h < fr.y + fr.h) {
+                try self.free_rects.append(self.gpa, .{
+                    .x = fr.x,
+                    .y = best_rect.y + best_rect.h,
+                    .w = fr.w,
+                    .h = (fr.y + fr.h) - (best_rect.y + best_rect.h),
+                });
+            }
+
+            _ = self.free_rects.swapRemove(i);
+            if (num_to_process > 0) num_to_process -= 1;
+            if (i < num_to_process and num_to_process < self.free_rects.items.len) {
+                // Newly swapped element from the end of the original slice needs processing,
+                // while newly appended sub-rectangles sit at >= num_to_process.
+                // Actually swapRemove swapped from the very end (including newly appended)!
+                // That's safe: splitting an already-disjoint sub-rect is a no-op, and we only advance
+                // when not intersecting, or keep processing cleanly. To avoid missing any original item,
+                // adjust num_to_process to items.len so newly appended rects don't hide behind it:
+                num_to_process = self.free_rects.items.len;
+            }
+        }
+
+        self.pruneFreeList();
+        self.used_area += @as(u64, req_w) * @as(u64, req_h);
+
+        return .{
+            .x = best_rect.x + self.padding,
+            .y = best_rect.y + self.padding,
+            .w = w,
+            .h = h,
+        };
+    }
+
+    fn pruneFreeList(self: *AtlasPacker) void {
+        var i: usize = 0;
+        while (i < self.free_rects.items.len) {
+            var j: usize = i + 1;
+            var removed_i = false;
+            while (j < self.free_rects.items.len) {
+                if (self.free_rects.items[j].contains(self.free_rects.items[i])) {
+                    _ = self.free_rects.swapRemove(i);
+                    removed_i = true;
+                    break;
+                }
+                if (self.free_rects.items[i].contains(self.free_rects.items[j])) {
+                    _ = self.free_rects.swapRemove(j);
+                    continue;
+                }
+                j += 1;
+            }
+            if (!removed_i) i += 1;
+        }
+    }
+};
+
+pub const AtlasConfig = struct {
+    width: u32 = 1024,
+    height: u32 = 1024,
+    padding: u32 = 1,
+    extrude_border: bool = true,
+    half_texel_inset: bool = false,
+    label: []const u8 = "render2d.atlas",
+};
+
+pub const TextureAtlas = struct {
+    gpa: Allocator,
+    config: AtlasConfig,
+    packer: AtlasPacker,
+    pixels: []u8,
+    regions: std.ArrayList(AtlasRegion) = .empty,
+    names: std.StringHashMapUnmanaged(RegionId) = .{},
+    texture: rhi.TextureHandle = .invalid,
+    dirty: bool = false,
+
+    pub fn init(gpa: Allocator, device: *rhi.Device, config: AtlasConfig) !TextureAtlas {
+        const byte_len: usize = @as(usize, config.width) * @as(usize, config.height) * 4;
+        const pixels = try gpa.alloc(u8, byte_len);
+        errdefer gpa.free(pixels);
+        @memset(pixels, 0);
+
+        var packer = try AtlasPacker.init(gpa, config.width, config.height, config.padding);
+        errdefer packer.deinit();
+
+        const tex = try device.createTexture(.{
+            .width = config.width,
+            .height = config.height,
+            .format = .rgba8_unorm,
+            .usage = .{ .sampler = true },
+            .label = config.label,
+        });
+
+        return .{
+            .gpa = gpa,
+            .config = config,
+            .packer = packer,
+            .pixels = pixels,
+            .texture = tex,
+        };
+    }
+
+    pub fn deinit(self: *TextureAtlas, device: *rhi.Device) void {
+        if (self.texture.isValid()) {
+            device.destroyTexture(self.texture);
+            self.texture = .invalid;
+        }
+        var it = self.names.keyIterator();
+        while (it.next()) |key| {
+            self.gpa.free(key.*);
+        }
+        self.names.deinit(self.gpa);
+        self.regions.deinit(self.gpa);
+        self.packer.deinit();
+        self.gpa.free(self.pixels);
+    }
+
+    pub fn addRegion(
+        self: *TextureAtlas,
+        name: ?[]const u8,
+        width: u32,
+        height: u32,
+        rgba_pixels: []const u8,
+    ) !?RegionId {
+        const expected: usize = @as(usize, width) * @as(usize, height) * 4;
+        if (rgba_pixels.len < expected) return error.InvalidPixelBuffer;
+
+        const rect = (try self.packer.pack(width, height)) orelse return null;
+        self.blitRegionAt(rect, rgba_pixels[0..expected], self.config.extrude_border);
+
+        const id: RegionId = @intCast(self.regions.items.len);
+        const uv = UvRect.fromPixelRect(rect, self.config.width, self.config.height, self.config.half_texel_inset);
+        try self.regions.append(self.gpa, .{
+            .id = id,
+            .pixel_rect = rect,
+            .uv = uv,
+        });
+
+        if (name) |n| {
+            const owned_name = try self.gpa.dupe(u8, n);
+            errdefer self.gpa.free(owned_name);
+            try self.names.put(self.gpa, owned_name, id);
+        }
+
+        self.dirty = true;
+        return id;
+    }
+
+    pub fn addSolidRegion(
+        self: *TextureAtlas,
+        name: ?[]const u8,
+        width: u32,
+        height: u32,
+        color: math.Color,
+    ) !?RegionId {
+        const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+        const buf = try self.gpa.alloc(u8, byte_len);
+        defer self.gpa.free(buf);
+
+        const rgba = color.toRgba8();
+        var idx: usize = 0;
+        while (idx < byte_len) : (idx += 4) {
+            @memcpy(buf[idx .. idx + 4], &rgba);
+        }
+        return self.addRegion(name, width, height, buf);
+    }
+
+    /// Writes `rgba_pixels` into an explicit pixel rectangle (and optionally extrudes 1px border).
+    /// Useful for populating a paired normal-map atlas at identical coordinates to an albedo atlas.
+    pub fn blitRegionAt(
+        self: *TextureAtlas,
+        rect: PixelRect,
+        rgba_pixels: []const u8,
+        extrude_border: bool,
+    ) void {
+        if (rect.w == 0 or rect.h == 0) return;
+        const atlas_stride = self.config.width * 4;
+        const src_stride = rect.w * 4;
+
+        for (0..rect.h) |row| {
+            const dst_y = rect.y + @as(u32, @intCast(row));
+            const dst_off = dst_y * atlas_stride + rect.x * 4;
+            const src_off = row * src_stride;
+            @memcpy(self.pixels[dst_off .. dst_off + src_stride], rgba_pixels[src_off .. src_off + src_stride]);
+        }
+
+        if (extrude_border and self.config.padding > 0) {
+            // Top & bottom border extrusion
+            if (rect.y > 0) {
+                const src_y = rect.y;
+                const dst_y = rect.y - 1;
+                const src_off = src_y * atlas_stride + rect.x * 4;
+                const dst_off = dst_y * atlas_stride + rect.x * 4;
+                @memcpy(self.pixels[dst_off .. dst_off + src_stride], self.pixels[src_off .. src_off + src_stride]);
+            }
+            if (rect.y + rect.h < self.config.height) {
+                const src_y = rect.y + rect.h - 1;
+                const dst_y = rect.y + rect.h;
+                const src_off = src_y * atlas_stride + rect.x * 4;
+                const dst_off = dst_y * atlas_stride + rect.x * 4;
+                @memcpy(self.pixels[dst_off .. dst_off + src_stride], self.pixels[src_off .. src_off + src_stride]);
+            }
+
+            // Left & right border extrusion (including corner texels if top/bottom extruded)
+            const y_start: u32 = if (rect.y > 0) rect.y - 1 else rect.y;
+            const y_end: u32 = if (rect.y + rect.h < self.config.height) rect.y + rect.h + 1 else rect.y + rect.h;
+            var y = y_start;
+            while (y < y_end) : (y += 1) {
+                if (rect.x > 0) {
+                    const src_off = y * atlas_stride + rect.x * 4;
+                    const dst_off = y * atlas_stride + (rect.x - 1) * 4;
+                    @memcpy(self.pixels[dst_off .. dst_off + 4], self.pixels[src_off .. src_off + 4]);
+                }
+                if (rect.x + rect.w < self.config.width) {
+                    const src_off = y * atlas_stride + (rect.x + rect.w - 1) * 4;
+                    const dst_off = y * atlas_stride + (rect.x + rect.w) * 4;
+                    @memcpy(self.pixels[dst_off .. dst_off + 4], self.pixels[src_off .. src_off + 4]);
+                }
+            }
+        }
+
+        self.dirty = true;
+    }
+
+    pub inline fn getRegion(self: *const TextureAtlas, id: RegionId) ?AtlasRegion {
+        if (id >= self.regions.items.len) return null;
+        return self.regions.items[id];
+    }
+
+    pub inline fn findRegion(self: *const TextureAtlas, name: []const u8) ?AtlasRegion {
+        const id = self.names.get(name) orelse return null;
+        return self.getRegion(id);
+    }
+
+    pub inline fn textureHandle(self: *const TextureAtlas) rhi.TextureHandle {
+        return self.texture;
+    }
+
+    pub fn uploadIfDirty(self: *TextureAtlas, copy_pass: *rhi.CopyPass) !void {
+        if (!self.dirty) return;
+        try copy_pass.uploadTexture(
+            self.texture,
+            .{ .width = self.config.width, .height = self.config.height },
+            self.pixels,
+        );
+        self.dirty = false;
+    }
+};
+
+test "AtlasPacker packs 64 varied rects with zero overlaps and high occupancy" {
+    var packer = try AtlasPacker.init(std.testing.allocator, 256, 256, 1);
+    defer packer.deinit();
+
+    var placed: std.ArrayList(PixelRect) = .empty;
+    defer placed.deinit(std.testing.allocator);
+
+    var prng = std.Random.DefaultPrng.init(0x5EED_03);
+    const rand = prng.random();
+
+    for (0..64) |_| {
+        const w: u32 = rand.intRangeAtMost(u32, 12, 34);
+        const h: u32 = rand.intRangeAtMost(u32, 12, 34);
+        const rect = (try packer.pack(w, h)).?;
+        try std.testing.expect(rect.x + rect.w <= 256);
+        try std.testing.expect(rect.y + rect.h <= 256);
+
+        for (placed.items) |other| {
+            try std.testing.expect(!rect.intersects(other));
+        }
+        try placed.append(std.testing.allocator, rect);
+    }
+
+    try std.testing.expect(packer.occupancy() > 0.50);
+    // Oversized allocation must cleanly return null
+    try std.testing.expect((try packer.pack(300, 32)) == null);
+}
+
+test "TextureAtlas extrudes borders, computes UvRects, and uploads headlessly" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var atlas = try TextureAtlas.init(std.testing.allocator, &dev, .{
+        .width = 64,
+        .height = 64,
+        .padding = 1,
+        .extrude_border = true,
+    });
+    defer atlas.deinit(&dev);
+
+    const id = (try atlas.addSolidRegion("red_tile", 16, 16, math.Color.red)).?;
+    const region = atlas.findRegion("red_tile").?;
+    try std.testing.expectEqual(id, region.id);
+    try std.testing.expectEqual(@as(u32, 1), region.pixel_rect.x);
+    try std.testing.expectEqual(@as(u32, 1), region.pixel_rect.y);
+
+    // Extruded border at (0, 0) should match Color.red.toRgba8()
+    const expected_rgba = math.Color.red.toRgba8();
+    try std.testing.expectEqual(expected_rgba[0], atlas.pixels[0]);
+    try std.testing.expectEqual(expected_rgba[1], atlas.pixels[1]);
+    try std.testing.expectEqual(expected_rgba[3], atlas.pixels[3]);
+
+    // UvRect transformations
+    const uv = region.uv;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 64.0), uv.u0, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 17.0 / 64.0), uv.u1, 1e-5);
+    const fx = uv.flipX();
+    try std.testing.expectApproxEqAbs(uv.u1, fx.u0, 1e-5);
+    const sub = uv.subRect(.{ .u0 = 0.25, .v0 = 0.5, .u1 = 0.75, .v1 = 1.0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0 / 64.0), sub.u0, 1e-5);
+
+    dev.resetFrameCounters();
+    var cmd = try dev.beginCommandBuffer();
+    var cp = try dev.beginCopyPass(&cmd);
+    try atlas.uploadIfDirty(&cp);
+    cp.end();
+    try dev.submit(&cmd);
+
+    try std.testing.expectEqual(@as(usize, 64 * 64 * 4), dev.frameCounters().upload_bytes);
+    try std.testing.expect(!atlas.dirty);
+}

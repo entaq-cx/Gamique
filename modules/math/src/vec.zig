@@ -62,6 +62,27 @@ pub const Vec2 = extern struct {
         };
     }
 
+    pub inline fn perp(a: Vec2) Vec2 {
+        return .{ .x = -a.y, .y = a.x };
+    }
+
+    pub inline fn cross(a: Vec2, b: Vec2) f32 {
+        return a.x * b.y - a.y * b.x;
+    }
+
+    pub inline fn distance(a: Vec2, b: Vec2) f32 {
+        return a.sub(b).length();
+    }
+
+    pub inline fn rotate(a: Vec2, radians: f32) Vec2 {
+        const c = @cos(radians);
+        const s = @sin(radians);
+        return .{
+            .x = a.x * c - a.y * s,
+            .y = a.x * s + a.y * c,
+        };
+    }
+
     pub inline fn toArray(a: Vec2) [2]f32 {
         return .{ a.x, a.y };
     }

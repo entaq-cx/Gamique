@@ -15,16 +15,25 @@ pub const FrameStats = struct {
     frame_time_ns: u64 = 0,
     cpu_update_ns: u64 = 0,
     cpu_render_ns: u64 = 0,
+    gpu_frame_time_ns: u64 = 0,
     draw_calls: u32 = 0,
     instances: u32 = 0,
     triangles: u32 = 0,
     upload_bytes: usize = 0,
+    render_passes: u32 = 0,
+    transient_virtual_textures: u32 = 0,
+    transient_physical_textures: u32 = 0,
+    transient_aliased_textures: u32 = 0,
     frame_arena_bytes: usize = 0,
     live_heap_bytes: usize = 0,
     peak_heap_bytes: usize = 0,
 
     pub inline fn frameTimeMs(self: FrameStats) f64 {
         return @as(f64, @floatFromInt(self.frame_time_ns)) / 1_000_000.0;
+    }
+
+    pub inline fn gpuFrameTimeMs(self: FrameStats) f64 {
+        return @as(f64, @floatFromInt(self.gpu_frame_time_ns)) / 1_000_000.0;
     }
 
     pub inline fn fps(self: FrameStats) f64 {

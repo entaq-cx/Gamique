@@ -21,12 +21,12 @@ pub const Profiler = profiler.Profiler;
 pub const FrameStats = profiler.FrameStats;
 pub const ZoneSample = profiler.ZoneSample;
 
-/// Semantic version of Gamique (locked < 1.0.0 until Zig reaches 1.0.0).
+/// Semantic version of Gamique (0.1.0 gated on playable-game readiness; 1.0.0 gated on Zig 1.0.0).
 pub const engine_version = struct {
     pub const major: u32 = 0;
-    pub const minor: u32 = 1;
-    pub const patch: u32 = 0;
-    pub const string: [:0]const u8 = "0.1.0-dev";
+    pub const minor: u32 = 0;
+    pub const patch: u32 = 3;
+    pub const string: [:0]const u8 = "0.0.3-dev";
 };
 
 test {

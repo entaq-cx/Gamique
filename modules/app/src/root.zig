@@ -1,8 +1,9 @@
 //! `gamique_app` — Optional Layer-3 application runner with a user-owned main loop.
 //!
 //! Wires `TrackingAllocator`, `FrameArena`, `Profiler`, `Platform`, `RHI`,
-//! `RenderGraph`, `Render2D`, `Render3D`, and `ECS` together while exposing
-//! every underlying module directly for zero-friction optimization.
+//! `RenderGraph` (with transient pooling), `PostProcessStack`, `Render2D`,
+//! `Render3D`, `ShaderHotReloader`, and `ECS` together while exposing every
+//! underlying module directly for zero-friction optimization.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -12,8 +13,15 @@ const ecs = @import("gamique_ecs");
 const platform = @import("gamique_platform");
 const rhi = @import("gamique_rhi");
 const graph_mod = @import("gamique_graph");
+const postprocess_mod = @import("gamique_postprocess");
+const debug_draw_mod = @import("gamique_debug_draw");
 const render2d = @import("gamique_render2d");
 const render3d = @import("gamique_render3d");
+
+pub const CopyHook = struct {
+    ctx: ?*anyopaque = null,
+    run: *const fn (copy_pass: *rhi.CopyPass, ctx: ?*anyopaque) anyerror!void,
+};
 
 pub const AppConfig = struct {
     title: [:0]const u8 = "Gamique Application",
@@ -26,7 +34,15 @@ pub const AppConfig = struct {
     fixed_hz: u32 = 60,
     clear_color: math.Color = math.Color.slate_dark,
     shaders_2d: ?render2d.ShaderBundle = null,
+    shaders_msdf: ?render2d.MsdfShaderBundle = null,
+    shaders_debug: ?debug_draw_mod.ShaderBundle = null,
     shaders_3d: ?render3d.ShaderBundle = null,
+    shaders_postprocess: ?postprocess_mod.ShaderBundle = null,
+    postprocess: postprocess_mod.PostProcessConfig = .{},
+    enable_shader_hot_reload: bool = false,
+    shader_compiled_dir: []const u8 = "shaders/compiled",
+    shader_src_dir: ?[]const u8 = null,
+    shadercross_exe: ?[]const u8 = null,
 };
 
 pub const FrameContext = struct {
@@ -50,23 +66,100 @@ pub const FrameContext = struct {
     }
 };
 
+const HotReloadStage = enum(usize) {
+    sprite2d_vert = 0,
+    sprite2d_frag = 1,
+    msdf_text_vert = 2,
+    msdf_text_frag = 3,
+    debug_line_vert = 4,
+    debug_line_frag = 5,
+    mesh3d_basic_vert = 6,
+    mesh3d_basic_frag = 7,
+    fullscreen_vert = 8,
+    bloom_prefilter_frag = 9,
+    kawase_down_frag = 10,
+    kawase_up_frag = 11,
+    tonemap_frag = 12,
+    fxaa_frag = 13,
+
+    fn fromName(name: []const u8) ?HotReloadStage {
+        if (std.mem.eql(u8, name, "sprite2d.vert")) return .sprite2d_vert;
+        if (std.mem.eql(u8, name, "sprite2d.frag")) return .sprite2d_frag;
+        if (std.mem.eql(u8, name, "msdf_text.vert")) return .msdf_text_vert;
+        if (std.mem.eql(u8, name, "msdf_text.frag")) return .msdf_text_frag;
+        if (std.mem.eql(u8, name, "debug_line.vert")) return .debug_line_vert;
+        if (std.mem.eql(u8, name, "debug_line.frag")) return .debug_line_frag;
+        if (std.mem.eql(u8, name, "mesh3d_basic.vert")) return .mesh3d_basic_vert;
+        if (std.mem.eql(u8, name, "mesh3d_basic.frag")) return .mesh3d_basic_frag;
+        if (std.mem.eql(u8, name, "fullscreen.vert")) return .fullscreen_vert;
+        if (std.mem.eql(u8, name, "bloom_prefilter.frag")) return .bloom_prefilter_frag;
+        if (std.mem.eql(u8, name, "kawase_down.frag")) return .kawase_down_frag;
+        if (std.mem.eql(u8, name, "kawase_up.frag")) return .kawase_up_frag;
+        if (std.mem.eql(u8, name, "tonemap.frag")) return .tonemap_frag;
+        if (std.mem.eql(u8, name, "fxaa.frag")) return .fxaa_frag;
+        return null;
+    }
+};
+
+const hot_reload_stage_count = @typeInfo(HotReloadStage).@"enum".field_names.len;
+
+const OwnedStageBytecode = struct {
+    spirv: ?[]u8 = null,
+    dxil: ?[]u8 = null,
+    msl: ?[]u8 = null,
+
+    fn takeFrom(reloaded: *rhi.ReloadedShader) OwnedStageBytecode {
+        const owned: OwnedStageBytecode = .{
+            .spirv = reloaded.owned_spirv,
+            .dxil = reloaded.owned_dxil,
+            .msl = reloaded.owned_msl,
+        };
+        reloaded.owned_spirv = null;
+        reloaded.owned_dxil = null;
+        reloaded.owned_msl = null;
+        return owned;
+    }
+
+    fn deinit(self: *OwnedStageBytecode, gpa: Allocator) void {
+        if (self.spirv) |b| gpa.free(b);
+        if (self.dxil) |b| gpa.free(b);
+        if (self.msl) |b| gpa.free(b);
+        self.* = .{};
+    }
+};
+
 pub const App = struct {
     parent_gpa: Allocator,
     io: core.Io,
     tracker: *core.TrackingAllocator,
     frame_arena: *core.FrameArena,
+    hot_reload_arena: std.heap.ArenaAllocator,
+    hot_reload_bytecodes: [hot_reload_stage_count]OwnedStageBytecode = @splat(.{}),
 
     window: platform.Window,
     input: platform.InputState,
     clock: platform.FrameClock,
     device: rhi.Device,
+    transient_pool: graph_mod.TransientTexturePool,
+    postprocess: postprocess_mod.PostProcessStack,
     r2d: render2d.Render2D,
+    text: render2d.MsdfTextRenderer,
+    debug_draw: debug_draw_mod.DebugDraw,
     r3d: render3d.Render3D,
+    shader_reloader: rhi.ShaderHotReloader,
     world: ecs.World,
     schedule: ecs.Schedule,
     profiler: core.Profiler,
 
     clear_color: math.Color,
+    bundle_2d: ?render2d.ShaderBundle,
+    bundle_msdf: ?render2d.MsdfShaderBundle,
+    bundle_debug: ?debug_draw_mod.ShaderBundle,
+    bundle_3d: ?render3d.ShaderBundle,
+    bundle_pp: ?postprocess_mod.ShaderBundle,
+    copy_hook: ?CopyHook = null,
+    enable_shader_hot_reload: bool,
+    last_aliasing: graph_mod.AliasingStats = .{},
     last_stats: core.FrameStats = .{},
     running: bool = true,
 
@@ -97,27 +190,67 @@ pub const App = struct {
         });
         errdefer dev.deinit();
 
+        var transient_pool = graph_mod.TransientTexturePool.init(gpa);
+        errdefer transient_pool.deinit(&dev);
+
+        var pp_stack = try postprocess_mod.PostProcessStack.init(gpa, &dev, config.postprocess, config.shaders_postprocess);
+        errdefer pp_stack.deinit(&dev);
+
         var r2d = try render2d.Render2D.init(gpa, &dev, config.shaders_2d);
         errdefer r2d.deinit(&dev);
 
+        var text = try render2d.MsdfTextRenderer.init(gpa, &dev, config.shaders_msdf);
+        errdefer text.deinit(&dev);
+
+        var debug_draw = try debug_draw_mod.DebugDraw.init(gpa, &dev, config.shaders_debug);
+        errdefer debug_draw.deinit(&dev);
+
         var r3d = try render3d.Render3D.init(gpa, &dev, config.shaders_3d);
         errdefer r3d.deinit(&dev);
+
+        var reloader = rhi.ShaderHotReloader.init(gpa, config.shadercross_exe);
+        errdefer reloader.deinit();
+
+        var hot_reload_arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer hot_reload_arena.deinit();
+
+        if (config.enable_shader_hot_reload) {
+            try registerDefaultWatchedShaders(
+                &reloader,
+                hot_reload_arena.allocator(),
+                io,
+                config.shader_compiled_dir,
+                config.shader_src_dir,
+            );
+        }
 
         return .{
             .parent_gpa = parent_gpa,
             .io = io,
             .tracker = tracker,
             .frame_arena = frame_arena,
+            .hot_reload_arena = hot_reload_arena,
             .window = win,
             .input = .{},
             .clock = platform.FrameClock.init(io, config.fixed_hz),
             .device = dev,
+            .transient_pool = transient_pool,
+            .postprocess = pp_stack,
             .r2d = r2d,
+            .text = text,
+            .debug_draw = debug_draw,
             .r3d = r3d,
+            .shader_reloader = reloader,
             .world = ecs.World.init(gpa),
             .schedule = .{},
             .profiler = core.Profiler.init(),
             .clear_color = config.clear_color,
+            .bundle_2d = config.shaders_2d,
+            .bundle_msdf = config.shaders_msdf,
+            .bundle_debug = config.shaders_debug,
+            .bundle_3d = config.shaders_3d,
+            .bundle_pp = config.shaders_postprocess,
+            .enable_shader_hot_reload = config.enable_shader_hot_reload,
         };
     }
 
@@ -125,8 +258,17 @@ pub const App = struct {
         self.device.waitIdle();
         self.schedule.deinit(self.tracker.allocator());
         self.world.deinit();
+        self.shader_reloader.deinit();
+        self.hot_reload_arena.deinit();
         self.r3d.deinit(&self.device);
+        self.debug_draw.deinit(&self.device);
+        self.text.deinit(&self.device);
         self.r2d.deinit(&self.device);
+        self.postprocess.deinit(&self.device);
+        for (&self.hot_reload_bytecodes) |*bytecode| {
+            bytecode.deinit(self.tracker.allocator());
+        }
+        self.transient_pool.deinit(&self.device);
         self.device.deinit();
         self.window.deinit();
         self.frame_arena.deinit();
@@ -159,6 +301,11 @@ pub const App = struct {
         return self.tracker.snapshot();
     }
 
+    /// Manually triggers a shader hot-reload check across all watched shaders.
+    pub fn reloadShadersNow(self: *App) void {
+        self.runHotReloadCheck(true);
+    }
+
     /// Starts the next frame; returns `null` when the user or OS requests exit.
     pub fn beginFrame(self: *App) ?FrameContext {
         if (!self.running) return null;
@@ -173,7 +320,14 @@ pub const App = struct {
         }
 
         const dt = self.clock.tick(self.io);
+        if (self.enable_shader_hot_reload and self.shader_reloader.tick(dt)) {
+            self.runHotReloadCheck(false);
+        }
+
         self.r2d.beginFrame();
+        self.r2d.setCullViewport(self.window.pixel_width, self.window.pixel_height);
+        self.text.beginFrame();
+        self.debug_draw.beginFrame();
         self.r3d.beginFrame();
 
         return .{
@@ -190,7 +344,8 @@ pub const App = struct {
         };
     }
 
-    /// Compiles and executes the unified 3D + 2D RenderGraph, presents, updates telemetry, and resets FrameArena.
+    /// Compiles and executes the unified 3D + PostProcess + 2D RenderGraph,
+    /// presents, updates telemetry, and resets FrameArena.
     pub fn endFrame(self: *App, frame: FrameContext) void {
         const render_start = core.compat.now(self.io);
         const cpu_update_ns = core.compat.elapsedNs(frame.frame_start_ts, render_start);
@@ -201,6 +356,7 @@ pub const App = struct {
 
         const frame_end = core.compat.now(self.io);
         const gpu_counters = self.device.frameCounters();
+        const gpu_timing = self.device.gpuTimingStats();
         const mem = self.tracker.snapshot();
 
         self.last_stats = .{
@@ -208,10 +364,15 @@ pub const App = struct {
             .frame_time_ns = core.compat.elapsedNs(frame.frame_start_ts, frame_end),
             .cpu_update_ns = cpu_update_ns,
             .cpu_render_ns = core.compat.elapsedNs(render_start, frame_end),
+            .gpu_frame_time_ns = gpu_timing.last_gpu_frame_ns,
             .draw_calls = gpu_counters.draw_calls,
             .instances = gpu_counters.instances,
             .triangles = gpu_counters.triangles,
             .upload_bytes = gpu_counters.upload_bytes,
+            .render_passes = gpu_counters.render_passes,
+            .transient_virtual_textures = self.last_aliasing.virtual_textures,
+            .transient_physical_textures = self.last_aliasing.physical_textures_used,
+            .transient_aliased_textures = self.last_aliasing.aliased_count,
             .frame_arena_bytes = self.frame_arena.queryCapacity(),
             .live_heap_bytes = mem.live_bytes,
             .peak_heap_bytes = mem.peak_bytes,
@@ -221,12 +382,12 @@ pub const App = struct {
     }
 
     fn renderFrame(self: *App, frame: FrameContext) !void {
+        self.device.pollGpuTimings(self.io);
         self.device.resetFrameCounters();
         var cmd = try self.device.beginCommandBuffer();
 
         const sc_opt = try self.device.acquireSwapchain(&cmd, &self.window);
         const sc = sc_opt orelse {
-            // Window minimized or occluded — submit empty command buffer safely.
             try self.device.submit(&cmd);
             return;
         };
@@ -241,8 +402,13 @@ pub const App = struct {
             .execute = struct {
                 fn run(copy_pass: *rhi.CopyPass, raw_ctx: ?*anyopaque) !void {
                     const ctx: *UploadCtx = @ptrCast(@alignCast(raw_ctx.?));
+                    if (ctx.app.copy_hook) |hook| {
+                        try hook.run(copy_pass, hook.ctx);
+                    }
                     try ctx.app.r3d.uploadPending(copy_pass);
                     try ctx.app.r2d.upload(&ctx.app.device, copy_pass);
+                    try ctx.app.text.upload(&ctx.app.device, copy_pass);
+                    try ctx.app.debug_draw.upload(&ctx.app.device, copy_pass);
                 }
             }.run,
         });
@@ -250,68 +416,395 @@ pub const App = struct {
         const PassCtx = struct { app: *App, w: u32, h: u32 };
         var pass_ctx: PassCtx = .{ .app = self, .w = sc.width, .h = sc.height };
 
-        // Pass 1: 3D Geometry Pass (clears swapchain + depth buffer)
-        const color_clear = [_]rhi.ColorAttachment{.{
-            .target = .swapchain,
-            .load_op = .clear,
-            .store_op = .store,
-            .clear_color = self.clear_color,
-        }};
-        const color_load = [_]rhi.ColorAttachment{.{
-            .target = .swapchain,
-            .load_op = .load,
-            .store_op = .store,
-        }};
-        _ = try graph.addGraphicsPass(.{
-            .name = "pass.render3d",
-            .pass_desc = .{
-                .color_attachments = &color_clear,
-                .depth_attachment = .{
-                    .use_default_depth = true,
+        if (self.postprocess.isActive()) {
+            const hdr_fmt: rhi.TextureFormat = .rgba16_float;
+            const depth_fmt = self.device.depthStencilFormat();
+            const msaa = self.postprocess.effectiveMsaaSamples(&self.device, hdr_fmt, depth_fmt);
+            try self.r3d.configureTarget(&self.device, hdr_fmt, depth_fmt, msaa);
+            if (self.debug_draw.vertexCount3D() > 0) {
+                try self.debug_draw.configure3DTarget(&self.device, hdr_fmt, depth_fmt, msaa);
+            }
+
+            const hdr_resolved = try graph.createTransientTexture("scene.hdr_resolved", .{
+                .width = sc.width,
+                .height = sc.height,
+                .format = hdr_fmt,
+                .usage = .{ .color_target = true, .sampler = true },
+                .sample_count = .x1,
+            });
+            const scene_depth = try graph.createTransientTexture("scene.depth_stencil", .{
+                .width = sc.width,
+                .height = sc.height,
+                .format = depth_fmt,
+                .usage = .{ .depth_stencil_target = true },
+                .sample_count = msaa,
+            });
+
+            const color_target = if (msaa != .x1) blk: {
+                const hdr_msaa = try graph.createTransientTexture("scene.hdr_msaa", .{
+                    .width = sc.width,
+                    .height = sc.height,
+                    .format = hdr_fmt,
+                    .usage = .{ .color_target = true },
+                    .sample_count = msaa,
+                });
+                break :blk graph_mod.GraphColorAttachment{
+                    .target = .{ .transient = hdr_msaa },
+                    .resolve_target = .{ .transient = hdr_resolved },
+                    .load_op = .clear,
+                    .store_op = .resolve,
+                    .clear_color = self.clear_color,
+                };
+            } else graph_mod.GraphColorAttachment{
+                .target = .{ .transient = hdr_resolved },
+                .load_op = .clear,
+                .store_op = .store,
+                .clear_color = self.clear_color,
+            };
+
+            const ct_slice = try frame.arena.dupe(graph_mod.GraphColorAttachment, &.{color_target});
+            _ = try graph.addGraphicsPass(.{
+                .name = "pass.render3d_hdr",
+                .color_targets = ct_slice,
+                .depth_target = .{
+                    .target = .{ .transient = scene_depth },
                     .load_op = .clear,
                     .store_op = .dont_care,
+                    .stencil_load_op = if (depth_fmt.hasStencil()) .clear else .dont_care,
+                    .stencil_store_op = .dont_care,
                     .clear_depth = 1.0,
                 },
-                .label = "gamique.render3d",
-            },
-            .writes = &.{ graph_mod.builtin_resources.swapchain, graph_mod.builtin_resources.default_depth },
-            .ctx = &pass_ctx,
-            .execute = struct {
-                fn run(rp: *rhi.RenderPass, raw_ctx: ?*anyopaque) !void {
-                    const ctx: *PassCtx = @ptrCast(@alignCast(raw_ctx.?));
-                    ctx.app.r3d.render(rp, ctx.w, ctx.h);
-                }
-            }.run,
-        });
-
-        // Pass 2: 2D Unified Overlay / Sprite Pass (loads swapchain color, alpha-blends 2D on top)
-        if (self.r2d.queuedCount() > 0) {
-            _ = try graph.addGraphicsPass(.{
-                .name = "pass.render2d",
-                .pass_desc = .{
-                    .color_attachments = &color_load,
-                    .depth_attachment = null,
-                    .label = "gamique.render2d",
-                },
-                .writes = &.{graph_mod.builtin_resources.swapchain},
                 .ctx = &pass_ctx,
                 .execute = struct {
                     fn run(rp: *rhi.RenderPass, raw_ctx: ?*anyopaque) !void {
                         const ctx: *PassCtx = @ptrCast(@alignCast(raw_ctx.?));
-                        ctx.app.r2d.render(rp, ctx.w, ctx.h);
+                        ctx.app.r3d.render(rp, ctx.w, ctx.h);
+                        if (ctx.app.debug_draw.vertexCount3D() > 0) {
+                            const aspect = @as(f32, @floatFromInt(ctx.w)) / @as(f32, @floatFromInt(@max(ctx.h, 1)));
+                            ctx.app.debug_draw.render3D(rp, ctx.app.r3d.camera.viewProj(aspect), ctx.w, ctx.h);
+                        }
+                    }
+                }.run,
+            });
+
+            try self.postprocess.addPasses(&graph, sc.width, sc.height, hdr_resolved, self.device.swapchainFormat());
+        } else {
+            try self.r3d.configureTarget(&self.device, self.device.swapchainFormat(), self.device.depthFormat(), .x1);
+            if (self.debug_draw.vertexCount3D() > 0) {
+                try self.debug_draw.configure3DTarget(&self.device, self.device.swapchainFormat(), self.device.depthFormat(), .x1);
+            }
+            const color_clear = try frame.arena.dupe(graph_mod.GraphColorAttachment, &.{.{
+                .target = .swapchain,
+                .load_op = .clear,
+                .store_op = .store,
+                .clear_color = self.clear_color,
+            }});
+            _ = try graph.addGraphicsPass(.{
+                .name = "pass.render3d",
+                .color_targets = color_clear,
+                .depth_target = .{
+                    .target = .default_depth,
+                    .load_op = .clear,
+                    .store_op = .dont_care,
+                    .clear_depth = 1.0,
+                },
+                .ctx = &pass_ctx,
+                .execute = struct {
+                    fn run(rp: *rhi.RenderPass, raw_ctx: ?*anyopaque) !void {
+                        const ctx: *PassCtx = @ptrCast(@alignCast(raw_ctx.?));
+                        ctx.app.r3d.render(rp, ctx.w, ctx.h);
+                        if (ctx.app.debug_draw.vertexCount3D() > 0) {
+                            const aspect = @as(f32, @floatFromInt(ctx.w)) / @as(f32, @floatFromInt(@max(ctx.h, 1)));
+                            ctx.app.debug_draw.render3D(rp, ctx.app.r3d.camera.viewProj(aspect), ctx.w, ctx.h);
+                        }
                     }
                 }.run,
             });
         }
 
-        try graph.execute(&self.device, &cmd, &self.profiler, self.io);
-        try self.device.submit(&cmd);
+        // Unified 2D Overlay / HUD / MSDF Text / Debug Draw Pass
+        if (self.r2d.queuedCount() > 0 or self.text.queuedCount() > 0 or self.debug_draw.vertexCount2D() > 0) {
+            const color_load = try frame.arena.dupe(graph_mod.GraphColorAttachment, &.{.{
+                .target = .swapchain,
+                .load_op = .load,
+                .store_op = .store,
+            }});
+            _ = try graph.addGraphicsPass(.{
+                .name = "pass.render2d",
+                .color_targets = color_load,
+                .ctx = &pass_ctx,
+                .execute = struct {
+                    fn run(rp: *rhi.RenderPass, raw_ctx: ?*anyopaque) !void {
+                        const ctx: *PassCtx = @ptrCast(@alignCast(raw_ctx.?));
+                        const fw: f32 = @floatFromInt(@max(ctx.w, 1));
+                        const fh: f32 = @floatFromInt(@max(ctx.h, 1));
+                        const world_vp = ctx.app.r2d.camera.viewProj(fw, fh);
+                        const screen_vp = math.Mat4.orthographicRH_ZO(0.0, fw, fh, 0.0, -1.0, 1.0);
+
+                        ctx.app.r2d.render(rp, ctx.w, ctx.h);
+                        ctx.app.text.renderWithWorld(rp, screen_vp, world_vp, ctx.w, ctx.h);
+                        ctx.app.debug_draw.render2D(rp, world_vp, ctx.w, ctx.h);
+                    }
+                }.run,
+            });
+        }
+
+        self.last_aliasing = try graph.executeWithPool(
+            &self.device,
+            &cmd,
+            &self.transient_pool,
+            frame.frame_index,
+            &self.profiler,
+            self.io,
+        );
+        try self.device.submitTimed(&cmd, self.io);
+    }
+
+    fn commitPendingStage(
+        self: *App,
+        gpa: Allocator,
+        stage: HotReloadStage,
+        pending: *[hot_reload_stage_count]?OwnedStageBytecode,
+    ) usize {
+        const idx = @backingInt(stage);
+        if (pending[idx]) |new_bytes| {
+            self.hot_reload_bytecodes[idx].deinit(gpa);
+            self.hot_reload_bytecodes[idx] = new_bytes;
+            pending[idx] = null;
+            return 1;
+        }
+        return 0;
+    }
+
+    fn runHotReloadCheck(self: *App, force: bool) void {
+        const gpa = self.tracker.allocator();
+        var pending_bytecodes: [hot_reload_stage_count]?OwnedStageBytecode = @splat(null);
+        defer for (&pending_bytecodes) |*slot| {
+            if (slot.*) |*b| b.deinit(gpa);
+        };
+
+        var next_2d = self.bundle_2d;
+        var next_msdf = self.bundle_msdf;
+        var next_debug = self.bundle_debug;
+        var next_3d = self.bundle_3d;
+        var next_pp = self.bundle_pp;
+
+        var dirty_2d = false;
+        var dirty_msdf = false;
+        var dirty_debug = false;
+        var dirty_3d = false;
+        var dirty_pp = false;
+
+        for (0..self.shader_reloader.watched.items.len) |i| {
+            const res = self.shader_reloader.checkEntry(self.io, i, force) catch |err| {
+                core.log.app.err("shader reload check failed: {t}", .{err});
+                continue;
+            };
+            if (res) |reloaded_val| {
+                var reloaded = reloaded_val;
+                defer reloaded.deinit(gpa);
+
+                const stage = HotReloadStage.fromName(reloaded.name) orelse continue;
+                var adopted = false;
+
+                switch (stage) {
+                    .sprite2d_vert => if (next_2d) |*b| {
+                        b.vertex = reloaded.desc;
+                        dirty_2d = true;
+                        adopted = true;
+                    },
+                    .sprite2d_frag => if (next_2d) |*b| {
+                        b.fragment = reloaded.desc;
+                        dirty_2d = true;
+                        adopted = true;
+                    },
+                    .msdf_text_vert => if (next_msdf) |*b| {
+                        b.vertex = reloaded.desc;
+                        dirty_msdf = true;
+                        adopted = true;
+                    },
+                    .msdf_text_frag => if (next_msdf) |*b| {
+                        b.fragment = reloaded.desc;
+                        dirty_msdf = true;
+                        adopted = true;
+                    },
+                    .debug_line_vert => if (next_debug) |*b| {
+                        b.vertex = reloaded.desc;
+                        dirty_debug = true;
+                        adopted = true;
+                    },
+                    .debug_line_frag => if (next_debug) |*b| {
+                        b.fragment = reloaded.desc;
+                        dirty_debug = true;
+                        adopted = true;
+                    },
+                    .mesh3d_basic_vert => if (next_3d) |*b| {
+                        b.vertex = reloaded.desc;
+                        dirty_3d = true;
+                        adopted = true;
+                    },
+                    .mesh3d_basic_frag => if (next_3d) |*b| {
+                        b.fragment = reloaded.desc;
+                        dirty_3d = true;
+                        adopted = true;
+                    },
+                    .fullscreen_vert => if (next_pp) |*bpp| {
+                        bpp.fullscreen_vert = reloaded.desc;
+                        dirty_pp = true;
+                        adopted = true;
+                    },
+                    .bloom_prefilter_frag => if (next_pp) |*bpp| {
+                        bpp.bloom_prefilter_frag = reloaded.desc;
+                        dirty_pp = true;
+                        adopted = true;
+                    },
+                    .kawase_down_frag => if (next_pp) |*bpp| {
+                        bpp.kawase_down_frag = reloaded.desc;
+                        dirty_pp = true;
+                        adopted = true;
+                    },
+                    .kawase_up_frag => if (next_pp) |*bpp| {
+                        bpp.kawase_up_frag = reloaded.desc;
+                        dirty_pp = true;
+                        adopted = true;
+                    },
+                    .tonemap_frag => if (next_pp) |*bpp| {
+                        bpp.tonemap_frag = reloaded.desc;
+                        dirty_pp = true;
+                        adopted = true;
+                    },
+                    .fxaa_frag => if (next_pp) |*bpp| {
+                        bpp.fxaa_frag = reloaded.desc;
+                        dirty_pp = true;
+                        adopted = true;
+                    },
+                }
+
+                if (adopted) {
+                    const idx = @backingInt(stage);
+                    if (pending_bytecodes[idx]) |*prev| {
+                        prev.deinit(gpa);
+                    }
+                    pending_bytecodes[idx] = OwnedStageBytecode.takeFrom(&reloaded);
+                }
+            }
+        }
+
+        if (!dirty_2d and !dirty_msdf and !dirty_debug and !dirty_3d and !dirty_pp) return;
+
+        self.device.waitIdle();
+        var applied_stages: usize = 0;
+
+        if (dirty_2d) {
+            if (next_2d) |b| {
+                if (self.r2d.setShaders(&self.device, b)) {
+                    self.bundle_2d = b;
+                    applied_stages += self.commitPendingStage(gpa, .sprite2d_vert, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .sprite2d_frag, &pending_bytecodes);
+                } else |err| {
+                    core.log.app.err("failed to reload 2D shaders: {t}", .{err});
+                }
+            }
+        }
+        if (dirty_msdf) {
+            if (next_msdf) |b| {
+                if (self.text.setShaders(&self.device, b)) {
+                    self.bundle_msdf = b;
+                    applied_stages += self.commitPendingStage(gpa, .msdf_text_vert, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .msdf_text_frag, &pending_bytecodes);
+                } else |err| {
+                    core.log.app.err("failed to reload MSDF shaders: {t}", .{err});
+                }
+            }
+        }
+        if (dirty_debug) {
+            if (next_debug) |b| {
+                if (self.debug_draw.setShaders(&self.device, b)) {
+                    self.bundle_debug = b;
+                    applied_stages += self.commitPendingStage(gpa, .debug_line_vert, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .debug_line_frag, &pending_bytecodes);
+                } else |err| {
+                    core.log.app.err("failed to reload DebugDraw shaders: {t}", .{err});
+                }
+            }
+        }
+        if (dirty_3d) {
+            if (next_3d) |b| {
+                if (self.r3d.setShaders(&self.device, b)) {
+                    self.bundle_3d = b;
+                    applied_stages += self.commitPendingStage(gpa, .mesh3d_basic_vert, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .mesh3d_basic_frag, &pending_bytecodes);
+                } else |err| {
+                    core.log.app.err("failed to reload 3D shaders: {t}", .{err});
+                }
+            }
+        }
+        if (dirty_pp) {
+            if (next_pp) |b| {
+                if (self.postprocess.setShaders(&self.device, b)) {
+                    self.bundle_pp = b;
+                    applied_stages += self.commitPendingStage(gpa, .fullscreen_vert, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .bloom_prefilter_frag, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .kawase_down_frag, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .kawase_up_frag, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .tonemap_frag, &pending_bytecodes);
+                    applied_stages += self.commitPendingStage(gpa, .fxaa_frag, &pending_bytecodes);
+                } else |err| {
+                    core.log.app.err("failed to reload postprocess shaders: {t}", .{err});
+                }
+            }
+        }
+        if (applied_stages > 0) {
+            core.log.app.info("hot-reloaded {d} shader stage(s)", .{applied_stages});
+        }
     }
 };
 
-test "App full headless frame lifecycle runs with zero memory leaks" {
+fn registerDefaultWatchedShaders(
+    reloader: *rhi.ShaderHotReloader,
+    arena: Allocator,
+    io: core.Io,
+    compiled_dir: []const u8,
+    src_dir: ?[]const u8,
+) !void {
+    const specs = [_]struct { stem: []const u8, stage: rhi.ShaderStage }{
+        .{ .stem = "sprite2d.vert", .stage = .vertex },
+        .{ .stem = "sprite2d.frag", .stage = .fragment },
+        .{ .stem = "msdf_text.vert", .stage = .vertex },
+        .{ .stem = "msdf_text.frag", .stage = .fragment },
+        .{ .stem = "debug_line.vert", .stage = .vertex },
+        .{ .stem = "debug_line.frag", .stage = .fragment },
+        .{ .stem = "mesh3d_basic.vert", .stage = .vertex },
+        .{ .stem = "mesh3d_basic.frag", .stage = .fragment },
+        .{ .stem = "fullscreen.vert", .stage = .vertex },
+        .{ .stem = "bloom_prefilter.frag", .stage = .fragment },
+        .{ .stem = "kawase_down.frag", .stage = .fragment },
+        .{ .stem = "kawase_up.frag", .stage = .fragment },
+        .{ .stem = "tonemap.frag", .stage = .fragment },
+        .{ .stem = "fxaa.frag", .stage = .fragment },
+    };
+
+    for (specs) |s| {
+        const hlsl_path: ?[]const u8 = if (src_dir) |sd|
+            try std.fmt.allocPrint(arena, "{s}/{s}.hlsl", .{ sd, s.stem })
+        else
+            null;
+
+        try reloader.watch(io, .{
+            .name = s.stem,
+            .stage = s.stage,
+            .hlsl_path = hlsl_path,
+            .spirv_path = try std.fmt.allocPrint(arena, "{s}/{s}.spv", .{ compiled_dir, s.stem }),
+            .dxil_path = try std.fmt.allocPrint(arena, "{s}/{s}.dxil", .{ compiled_dir, s.stem }),
+            .msl_path = try std.fmt.allocPrint(arena, "{s}/{s}.msl", .{ compiled_dir, s.stem }),
+            .json_path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ compiled_dir, s.stem }),
+        });
+    }
+}
+
+test "App full headless HDR + MSAA + PostProcess + 2D lifecycle runs with zero memory leaks" {
     var app = try App.init(std.testing.allocator, std.testing.io, .{
-        .title = "Headless Test",
+        .title = "Headless Milestone 0.2 Test",
         .width = 640,
         .height = 360,
         .shaders_2d = .{
@@ -321,6 +814,19 @@ test "App full headless frame lifecycle runs with zero memory leaks" {
         .shaders_3d = .{
             .vertex = .{ .stage = .vertex, .spirv = "vs3d" },
             .fragment = .{ .stage = .fragment, .spirv = "fs3d" },
+        },
+        .shaders_postprocess = .{
+            .fullscreen_vert = .{ .stage = .vertex, .spirv = "fvs" },
+            .bloom_prefilter_frag = .{ .stage = .fragment, .spirv = "bpf" },
+            .kawase_down_frag = .{ .stage = .fragment, .spirv = "kd" },
+            .kawase_up_frag = .{ .stage = .fragment, .spirv = "ku" },
+            .tonemap_frag = .{ .stage = .fragment, .spirv = "tm" },
+            .fxaa_frag = .{ .stage = .fragment, .spirv = "fx" },
+        },
+        .postprocess = .{
+            .tonemap = .agx,
+            .bloom_enabled = true,
+            .aa_mode = .msaa_4x_fxaa,
         },
     });
     defer app.deinit();
@@ -337,6 +843,245 @@ test "App full headless frame lifecycle runs with zero memory leaks" {
 
     const st = app.stats();
     try std.testing.expectEqual(@as(u64, 3), st.frame_index);
-    try std.testing.expectEqual(@as(u32, 2), st.draw_calls);
-    try std.testing.expectEqual(@as(u32, 14), st.triangles); // 12 cube + 2 quad
+    // 1 (3D) + 5 (Bloom) + 1 (Tonemap) + 1 (FXAA) + 1 (2D) = 9 render passes
+    try std.testing.expectEqual(@as(u32, 9), st.render_passes);
+    // 1 (3D) + 5 (Bloom) + 1 (Tonemap) + 1 (FXAA) + 1 (2D) = 9 draw calls
+    try std.testing.expectEqual(@as(u32, 9), st.draw_calls);
+    try std.testing.expect(st.gpu_frame_time_ns > 0);
+    try std.testing.expect(st.transient_virtual_textures >= 7);
+}
+
+test "App Milestone 0.3 headless MSDF text + DebugDraw 2D/3D + CopyHook runs with zero leaks" {
+    var app = try App.init(std.testing.allocator, std.testing.io, .{
+        .title = "Headless Milestone 0.3 Test",
+        .width = 640,
+        .height = 360,
+        .shaders_2d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs2d" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs2d" },
+        },
+        .shaders_msdf = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs_msdf" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs_msdf" },
+        },
+        .shaders_debug = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs_dbg" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs_dbg" },
+        },
+        .shaders_3d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs3d" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs3d" },
+        },
+        .postprocess = .{ .enabled = false },
+    });
+    defer app.deinit();
+
+    var font = try render2d.MsdfFont.initBuiltinAscii(app.allocator(), &app.device);
+    defer font.deinit(&app.device);
+
+    app.copy_hook = .{
+        .ctx = &font,
+        .run = struct {
+            fn upload(cp: *rhi.CopyPass, ctx: ?*anyopaque) !void {
+                const f: *render2d.MsdfFont = @ptrCast(@alignCast(ctx.?));
+                try f.uploadIfDirty(cp);
+            }
+        }.upload,
+    };
+
+    for (0..2) |_| {
+        const frame = app.beginFrame().?;
+        app.r2d.drawQuad(.{ .pos = math.Vec2.init(10, 10), .size = math.Vec2.init(100, 30), .color = math.Color.slate_dark });
+        app.text.drawText(&font, "Milestone 0.3", math.Vec2.init(16, 16), .{ .font_size = 18.0 });
+        app.debug_draw.rect2D(math.Rect.init(10, 10, 100, 30), math.Color.green);
+        app.debug_draw.box3D(math.Aabb.fromCenterExtents(math.Vec3.zero, math.Vec3.one), math.Color.amber);
+        app.endFrame(frame);
+    }
+
+    const st = app.stats();
+    try std.testing.expectEqual(@as(u64, 2), st.frame_index);
+    // 3D pass (1 debug3d draw) + 2D pass (1 quad + 1 msdf + 1 debug2d = 3 draws) = 4 draw calls
+    try std.testing.expectEqual(@as(u32, 4), st.draw_calls);
+}
+
+test "App shader hot-reload preserves bytecode lifetime across partial, repeated, and >16-shader reloads" {
+    const io = std.testing.io;
+    const tmp_dir = ".zig-cache/tmp_app_hot_reload_test";
+    std.Io.Dir.cwd().createDirPath(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const default_stems = [_][]const u8{
+        "sprite2d.vert",
+        "sprite2d.frag",
+        "msdf_text.vert",
+        "msdf_text.frag",
+        "debug_line.vert",
+        "debug_line.frag",
+        "mesh3d_basic.vert",
+        "mesh3d_basic.frag",
+        "fullscreen.vert",
+        "bloom_prefilter.frag",
+        "kawase_down.frag",
+        "kawase_up.frag",
+        "tonemap.frag",
+        "fxaa.frag",
+    };
+
+    var path_buf: [256]u8 = undefined;
+    var data_buf: [128]u8 = undefined;
+    const sample_json =
+        \\{ "samplers": 2, "storage_textures": 0, "storage_buffers": 0, "uniform_buffers": 3 }
+    ;
+
+    for (default_stems) |stem| {
+        const spv_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.spv", .{ tmp_dir, stem });
+        const spv_data = try std.fmt.bufPrint(&data_buf, "spv-{s}-v1", .{stem});
+        try core.compat.writeFileAll(io, spv_path, spv_data);
+
+        const dxil_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.dxil", .{ tmp_dir, stem });
+        const dxil_data = try std.fmt.bufPrint(&data_buf, "dxil-{s}-v1", .{stem});
+        try core.compat.writeFileAll(io, dxil_path, dxil_data);
+
+        const msl_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.msl", .{ tmp_dir, stem });
+        const msl_data = try std.fmt.bufPrint(&data_buf, "msl-{s}-v1", .{stem});
+        try core.compat.writeFileAll(io, msl_path, msl_data);
+
+        const json_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.json", .{ tmp_dir, stem });
+        try core.compat.writeFileAll(io, json_path, sample_json);
+    }
+
+    // Create 6 extra custom shaders so total watched entries = 20 (> 16)
+    const extra_stems = [_][]const u8{
+        "custom_extra_0.frag",
+        "custom_extra_1.frag",
+        "custom_extra_2.frag",
+        "custom_extra_3.frag",
+        "custom_extra_4.frag",
+        "custom_extra_5.frag",
+    };
+    for (extra_stems) |stem| {
+        const spv_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.spv", .{ tmp_dir, stem });
+        try core.compat.writeFileAll(io, spv_path, "extra-shader-spv");
+    }
+
+    var app = try App.init(std.testing.allocator, io, .{
+        .title = "Hot Reload Lifetime Test",
+        .width = 320,
+        .height = 240,
+        .shaders_2d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "init-2d-vs" },
+            .fragment = .{ .stage = .fragment, .spirv = "init-2d-fs" },
+        },
+        .shaders_msdf = .{
+            .vertex = .{ .stage = .vertex, .spirv = "init-msdf-vs" },
+            .fragment = .{ .stage = .fragment, .spirv = "init-msdf-fs" },
+        },
+        .shaders_debug = .{
+            .vertex = .{ .stage = .vertex, .spirv = "init-dbg-vs" },
+            .fragment = .{ .stage = .fragment, .spirv = "init-dbg-fs" },
+        },
+        .shaders_3d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "init-3d-vs" },
+            .fragment = .{ .stage = .fragment, .spirv = "init-3d-fs" },
+        },
+        .shaders_postprocess = .{
+            .fullscreen_vert = .{ .stage = .vertex, .spirv = "init-fvs" },
+            .bloom_prefilter_frag = .{ .stage = .fragment, .spirv = "init-bpf" },
+            .kawase_down_frag = .{ .stage = .fragment, .spirv = "init-kd" },
+            .kawase_up_frag = .{ .stage = .fragment, .spirv = "init-ku" },
+            .tonemap_frag = .{ .stage = .fragment, .spirv = "init-tm" },
+            .fxaa_frag = .{ .stage = .fragment, .spirv = "init-fx" },
+        },
+        .enable_shader_hot_reload = true,
+        .shader_compiled_dir = tmp_dir,
+    });
+    defer app.deinit();
+
+    for (extra_stems) |stem| {
+        const spv_owned = try std.fmt.allocPrint(app.hot_reload_arena.allocator(), "{s}/{s}.spv", .{ tmp_dir, stem });
+        try app.shader_reloader.watch(io, .{
+            .name = stem,
+            .stage = .fragment,
+            .spirv_path = spv_owned,
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 20), app.shader_reloader.watched.items.len);
+
+    // 1. Full reload across all 20 watched shaders: bytecode slices must remain live and intact.
+    app.reloadShadersNow();
+
+    try std.testing.expectEqualStrings("spv-sprite2d.vert-v1", app.bundle_2d.?.vertex.spirv.?);
+    try std.testing.expectEqualStrings("dxil-sprite2d.vert-v1", app.bundle_2d.?.vertex.dxil.?);
+    try std.testing.expectEqualStrings("msl-sprite2d.vert-v1", app.bundle_2d.?.vertex.msl.?);
+    try std.testing.expectEqual(@as(u32, 2), app.bundle_2d.?.vertex.num_samplers);
+    try std.testing.expectEqual(@as(u32, 3), app.bundle_2d.?.vertex.num_uniform_buffers);
+    try std.testing.expectEqualStrings("spv-sprite2d.frag-v1", app.bundle_2d.?.fragment.spirv.?);
+    try std.testing.expectEqualStrings("spv-msdf_text.vert-v1", app.bundle_msdf.?.vertex.spirv.?);
+    try std.testing.expectEqualStrings("spv-msdf_text.frag-v1", app.bundle_msdf.?.fragment.spirv.?);
+    try std.testing.expectEqualStrings("spv-debug_line.vert-v1", app.bundle_debug.?.vertex.spirv.?);
+    try std.testing.expectEqualStrings("spv-debug_line.frag-v1", app.bundle_debug.?.fragment.spirv.?);
+    try std.testing.expectEqualStrings("spv-mesh3d_basic.vert-v1", app.bundle_3d.?.vertex.spirv.?);
+    try std.testing.expectEqualStrings("spv-mesh3d_basic.frag-v1", app.bundle_3d.?.fragment.spirv.?);
+    try std.testing.expectEqualStrings("spv-fullscreen.vert-v1", app.bundle_pp.?.fullscreen_vert.spirv.?);
+    try std.testing.expectEqualStrings("spv-tonemap.frag-v1", app.bundle_pp.?.tonemap_frag.spirv.?);
+    try std.testing.expectEqualStrings("spv-fxaa.frag-v1", app.bundle_pp.?.fxaa_frag.spirv.?);
+
+    // 2. Partial single-stage reload: update only sprite2d.frag and tonemap.frag.
+    // Unchanged sibling stages (sprite2d.vert, fullscreen.vert, etc.) must remain valid.
+    try core.compat.writeFileAll(io, tmp_dir ++ "/sprite2d.frag.spv", "spv-sprite2d.frag-v2");
+    try core.compat.writeFileAll(io, tmp_dir ++ "/sprite2d.frag.dxil", "dxil-sprite2d.frag-v2");
+    try core.compat.writeFileAll(io, tmp_dir ++ "/tonemap.frag.spv", "spv-tonemap.frag-v2");
+    for (app.shader_reloader.watched.items) |*w| {
+        if (std.mem.eql(u8, w.name, "sprite2d.frag") or std.mem.eql(u8, w.name, "tonemap.frag")) {
+            w.last_mtime = 0;
+        }
+    }
+    app.runHotReloadCheck(false);
+
+    try std.testing.expectEqualStrings("spv-sprite2d.vert-v1", app.bundle_2d.?.vertex.spirv.?);
+    try std.testing.expectEqualStrings("dxil-sprite2d.vert-v1", app.bundle_2d.?.vertex.dxil.?);
+    try std.testing.expectEqualStrings("msl-sprite2d.vert-v1", app.bundle_2d.?.vertex.msl.?);
+    try std.testing.expectEqualStrings("spv-sprite2d.frag-v2", app.bundle_2d.?.fragment.spirv.?);
+    try std.testing.expectEqualStrings("dxil-sprite2d.frag-v2", app.bundle_2d.?.fragment.dxil.?);
+    try std.testing.expectEqualStrings("spv-fullscreen.vert-v1", app.bundle_pp.?.fullscreen_vert.spirv.?);
+    try std.testing.expectEqualStrings("spv-tonemap.frag-v2", app.bundle_pp.?.tonemap_frag.spirv.?);
+
+    // 3. Repeated reloads replace previous owned buffers without unbounded heap growth.
+    const live_after_v2 = app.memoryStats().live_bytes;
+    const versions = [_][]const u8{ "v3", "v4", "v5", "v6" };
+    for (versions) |ver| {
+        const spv_data = try std.fmt.bufPrint(&data_buf, "spv-sprite2d.frag-{s}", .{ver});
+        try core.compat.writeFileAll(io, tmp_dir ++ "/sprite2d.frag.spv", spv_data);
+        for (app.shader_reloader.watched.items) |*w| {
+            if (std.mem.eql(u8, w.name, "sprite2d.frag")) w.last_mtime = 0;
+        }
+        app.runHotReloadCheck(false);
+        try std.testing.expectEqualStrings(spv_data, app.bundle_2d.?.fragment.spirv.?);
+    }
+    try std.testing.expectEqual(live_after_v2, app.memoryStats().live_bytes);
+
+    // 4. Render a frame after hot-reload to verify pipelines remain operational.
+    const frame = app.beginFrame().?;
+    app.r2d.drawQuad(.{ .pos = math.Vec2.init(4, 4), .size = math.Vec2.init(32, 32), .color = math.Color.white });
+    app.endFrame(frame);
+    try std.testing.expectEqual(@as(u64, 1), app.stats().frame_index);
+
+    // 5. Partial bundle configuration (null bundles) must not leak unadopted reloaded shaders.
+    var partial_app = try App.init(std.testing.allocator, io, .{
+        .title = "Hot Reload Null Bundles Test",
+        .width = 320,
+        .height = 240,
+        .shaders_2d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "init-2d-vs" },
+            .fragment = .{ .stage = .fragment, .spirv = "init-2d-fs" },
+        },
+        .postprocess = .{ .enabled = false },
+        .enable_shader_hot_reload = true,
+        .shader_compiled_dir = tmp_dir,
+    });
+    defer partial_app.deinit();
+    partial_app.reloadShadersNow();
+    try std.testing.expectEqualStrings("spv-sprite2d.vert-v1", partial_app.bundle_2d.?.vertex.spirv.?);
+    try std.testing.expect(partial_app.bundle_3d == null);
+    try std.testing.expect(partial_app.bundle_pp == null);
 }

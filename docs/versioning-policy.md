@@ -1,30 +1,34 @@
-# Versioning & Zig Pre-1.0 Policy
+# Versioning & Release Policy
 
-## 1. The Zig `1.0.0` Gate
+## 1. Two Release Gates (`0.1.0` and `1.0.0`)
 
-Gamique is written in **Zig**, a systems language that is still actively evolving toward `1.0.0`. Recent Zig releases illustrate why committing to premature engine API stability would be dishonest:
+Gamique separates **playable-game readiness** from **language stability** with two explicit version gates:
 
-- **Zig `0.16.0`** introduced explicit `std.Io` interfaces and non-global process initialization (`std.process.Init`).
-- **Zig `0.17.0`** removed `@cImport`, renamed standard library namespaces (e.g., `std.builtin` → `std.lang`), and split the build system into configurer and maker processes.
-
-Accordingly, **Gamique enforces a strict policy**:
-
-> **Gamique will NOT tag `1.0.0` until Zig `1.0.0` is officially released and stabilized.**
+1. **`0.1.0` Gate (Playable-Game Readiness)**:
+   - **Gamique will NOT tag `0.1.0` until a complete game can be made with it** (rendering, input, asset loading, audio, and physics/gameplay loop).
+   - Early architectural and rendering bring-up milestones prior to full playable-game readiness use **`0.0.x-dev`** version tags (`0.0.1-dev`, `0.0.2-dev`, ...).
+2. **`1.0.0` Gate (Zig `1.0.0`)**:
+   - Gamique is written in **Zig**, a systems language still actively evolving toward `1.0.0`. Recent Zig releases illustrate why committing to premature engine API stability would be dishonest:
+     - **Zig `0.16.0`** introduced explicit `std.Io` interfaces and non-global process initialization (`std.process.Init`).
+     - **Zig `0.17.0`** removed `@cImport`, renamed standard library namespaces (e.g., `std.builtin` → `std.lang`), and split the build system into configurer and maker processes.
+   - **Gamique will NOT tag `1.0.0` until Zig `1.0.0` is officially released and stabilized.**
 
 ---
 
 ## 2. Pre-1.0 Version Format
 
-While Zig is `< 1.0.0`, Gamique uses `0.<milestone>.<patch>` (plus `-dev` on active development branches):
-
-- **`0.X.0`** — Milestone release (may introduce breaking API improvements and/or bump `.minimum_zig_version`).
+- **`0.0.X-dev`** — Pre-`0.1` bring-up builds before a complete game can be made with Gamique.
+- **`0.1.0`** — First playable-game milestone release, tagged once a complete game can be built end-to-end with Gamique.
+- **`0.X.0`** — Post-`0.1` milestone releases while Zig is `< 1.0.0` (may introduce breaking API improvements and/or bump `.minimum_zig_version`).
 - **`0.X.Y`** — Bug fixes, performance improvements, and compatibility patches within the same milestone and Zig minor version.
 
 ### Zig Compatibility Matrix
 
-| Gamique Version | Minimum Zig Version | Minimum SDL3 Version | Notes |
-| :--- | :--- | :--- | :--- |
-| `0.1.0-dev` | `0.17.1` | `3.4.0` (`3.4.22` tested) | Initial modular foundation, `std.Io`, zero `@cImport` |
+| Gamique Version | Roadmap Stage | Minimum Zig Version | Minimum SDL3 Version | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `0.0.1-dev` | Milestone `0.1` (Foundation) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Initial modular foundation, `std.Io`, zero `@cImport` |
+| `0.0.2-dev` | Milestone `0.2` (Render Graph & Shaders) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Transient pooling/aliasing, HDR/MSAA, Bloom/Tonemap/FXAA, JSON reflection, hot-reload, GPU timing |
+| `0.0.3-dev` | Milestone `0.3` (Modern 2D Suite) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Texture atlas, 100k+ radix mega-batcher, chunked tilemaps, MSDF text, 2D lights/shadows, HD-2D, DebugDraw |
 
 ---
 

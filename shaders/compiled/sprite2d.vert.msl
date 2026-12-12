@@ -6,12 +6,15 @@ using namespace metal;
 struct type_Uniform2D
 {
     float4x4 view_proj;
+    float4 camera_params;
 };
 
 struct main0_out
 {
     float2 out_var_TEXCOORD0 [[user(locn0)]];
     float4 out_var_TEXCOORD1 [[user(locn1)]];
+    float4 out_var_TEXCOORD2 [[user(locn2)]];
+    float4 out_var_TEXCOORD3 [[user(locn3)]];
     float4 gl_Position [[position]];
 };
 
@@ -28,14 +31,48 @@ struct main0_in
 vertex main0_out main0(main0_in in [[stage_in]], constant type_Uniform2D& Uniform2D [[buffer(0)]])
 {
     main0_out out = {};
-    float2 _41 = (in.in_var_TEXCOORD0 - float2(0.5)) * in.in_var_TEXCOORD2.zw;
-    float _44 = sin(in.in_var_TEXCOORD5.x);
-    float _45 = cos(in.in_var_TEXCOORD5.x);
-    float _46 = _41.x;
-    float _48 = _41.y;
-    out.gl_Position = Uniform2D.view_proj * float4((in.in_var_TEXCOORD2.xy + (in.in_var_TEXCOORD2.zw * 0.5)) + float2((_46 * _45) - (_48 * _44), (_46 * _44) + (_48 * _45)), in.in_var_TEXCOORD5.y, 1.0);
-    out.out_var_TEXCOORD0 = mix(in.in_var_TEXCOORD3.xy, in.in_var_TEXCOORD3.zw, in.in_var_TEXCOORD1);
+    float2 _46 = in.in_var_TEXCOORD1;
+    float _53 = float(in.in_var_TEXCOORD5.z >= 1.5);
+    float _59 = sin(in.in_var_TEXCOORD5.x);
+    float _60 = cos(in.in_var_TEXCOORD5.x);
+    float3 _112;
+    if (_53 > 0.5)
+    {
+        float _70 = (in.in_var_TEXCOORD0.x - 0.5) * in.in_var_TEXCOORD2.z;
+        _112 = float3((in.in_var_TEXCOORD2.x + (in.in_var_TEXCOORD2.z * 0.5)) + (_70 * _60), in.in_var_TEXCOORD2.y + (_70 * _59), in.in_var_TEXCOORD5.y + ((1.0 - in.in_var_TEXCOORD0.y) * in.in_var_TEXCOORD2.w));
+    }
+    else
+    {
+        float2 _93 = (in.in_var_TEXCOORD0 - float2(0.5)) * in.in_var_TEXCOORD2.zw;
+        float _94 = _93.x;
+        float _96 = _93.y;
+        _112 = float3((in.in_var_TEXCOORD2.xy + (in.in_var_TEXCOORD2.zw * 0.5)) + float2((_94 * _60) - (_96 * _59), (_94 * _59) + (_96 * _60)), in.in_var_TEXCOORD5.y);
+    }
+    bool _119;
+    if (Uniform2D.camera_params.x > 0.5)
+    {
+        _119 = _53 < 0.5;
+    }
+    else
+    {
+        _119 = false;
+    }
+    float2 _125;
+    if (_119)
+    {
+        float2 _124 = _46;
+        _124.y = 1.0 - _46.y;
+        _125 = _124;
+    }
+    else
+    {
+        _125 = _46;
+    }
+    out.gl_Position = Uniform2D.view_proj * float4(_112, 1.0);
+    out.out_var_TEXCOORD0 = mix(in.in_var_TEXCOORD3.xy, in.in_var_TEXCOORD3.zw, _125);
     out.out_var_TEXCOORD1 = in.in_var_TEXCOORD4;
+    out.out_var_TEXCOORD2 = float4(_112.xy, _60, _59);
+    out.out_var_TEXCOORD3 = float4(float(fmod(in.in_var_TEXCOORD5.z, 2.0) >= 0.5), in.in_var_TEXCOORD5.w, _112.z, _53);
     return out;
 }
 

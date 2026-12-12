@@ -209,13 +209,13 @@ pub const GPUTextureFormat = enum(c_int) {
     r32_float = 30,
     r32g32_float = 31,
     r32g32b32a32_float = 32,
-    r8g8b8a8_unorm_srgb = 51,
-    b8g8r8a8_unorm_srgb = 52,
-    d16_unorm = 57,
-    d24_unorm = 58,
-    d32_float = 59,
-    d24_unorm_s8_uint = 60,
-    d32_float_s8_uint = 61,
+    r8g8b8a8_unorm_srgb = 52,
+    b8g8r8a8_unorm_srgb = 53,
+    d16_unorm = 58,
+    d24_unorm = 59,
+    d32_float = 60,
+    d24_unorm_s8_uint = 61,
+    d32_float_s8_uint = 62,
     _,
 };
 
@@ -710,6 +710,13 @@ pub extern "c" fn SDL_DestroyGPUDevice(device: *GPUDevice) void;
 pub extern "c" fn SDL_GetGPUDeviceDriver(device: *GPUDevice) ?[*:0]const u8;
 pub extern "c" fn SDL_GetGPUShaderFormats(device: *GPUDevice) GPUShaderFormat;
 pub extern "c" fn SDL_GPUTextureSupportsFormat(device: *GPUDevice, format: GPUTextureFormat, tex_type: GPUTextureType, usage: GPUTextureUsageFlags) bool;
+pub extern "c" fn SDL_GPUTextureSupportsSampleCount(device: *GPUDevice, format: GPUTextureFormat, sample_count: GPUSampleCount) bool;
+
+pub extern "c" fn SDL_SetGPUBufferName(device: *GPUDevice, buffer: *GPUBuffer, text: [*:0]const u8) void;
+pub extern "c" fn SDL_SetGPUTextureName(device: *GPUDevice, texture: *GPUTexture, text: [*:0]const u8) void;
+pub extern "c" fn SDL_InsertGPUDebugLabel(command_buffer: *GPUCommandBuffer, text: [*:0]const u8) void;
+pub extern "c" fn SDL_PushGPUDebugGroup(command_buffer: *GPUCommandBuffer, name: [*:0]const u8) void;
+pub extern "c" fn SDL_PopGPUDebugGroup(command_buffer: *GPUCommandBuffer) void;
 
 pub extern "c" fn SDL_ClaimWindowForGPUDevice(device: *GPUDevice, window: *Window) bool;
 pub extern "c" fn SDL_ReleaseWindowFromGPUDevice(device: *GPUDevice, window: *Window) void;
@@ -745,8 +752,12 @@ pub extern "c" fn SDL_WaitAndAcquireGPUSwapchainTexture(
     swapchain_texture_height: ?*u32,
 ) bool;
 pub extern "c" fn SDL_SubmitGPUCommandBuffer(command_buffer: *GPUCommandBuffer) bool;
+pub extern "c" fn SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer: *GPUCommandBuffer) ?*GPUFence;
 pub extern "c" fn SDL_CancelGPUCommandBuffer(command_buffer: *GPUCommandBuffer) bool;
 pub extern "c" fn SDL_WaitForGPUIdle(device: *GPUDevice) bool;
+pub extern "c" fn SDL_WaitForGPUFences(device: *GPUDevice, wait_all: bool, fences: [*]const *GPUFence, num_fences: u32) bool;
+pub extern "c" fn SDL_QueryGPUFence(device: *GPUDevice, fence: *GPUFence) bool;
+pub extern "c" fn SDL_ReleaseGPUFence(device: *GPUDevice, fence: *GPUFence) void;
 
 pub extern "c" fn SDL_BeginGPUCopyPass(command_buffer: *GPUCommandBuffer) ?*GPUCopyPass;
 pub extern "c" fn SDL_UploadToGPUBuffer(copy_pass: *GPUCopyPass, source: *const GPUTransferBufferLocation, destination: *const GPUBufferRegion, cycle: bool) void;
@@ -762,6 +773,7 @@ pub extern "c" fn SDL_BeginGPURenderPass(
 pub extern "c" fn SDL_BindGPUGraphicsPipeline(render_pass: *GPURenderPass, pipeline: *GPUGraphicsPipeline) void;
 pub extern "c" fn SDL_SetGPUViewport(render_pass: *GPURenderPass, viewport: *const GPUViewport) void;
 pub extern "c" fn SDL_SetGPUScissor(render_pass: *GPURenderPass, scissor: *const Rect) void;
+pub extern "c" fn SDL_SetGPUStencilReference(render_pass: *GPURenderPass, reference: u8) void;
 pub extern "c" fn SDL_BindGPUVertexBuffers(render_pass: *GPURenderPass, first_slot: u32, bindings: [*]const GPUBufferBinding, num_bindings: u32) void;
 pub extern "c" fn SDL_BindGPUIndexBuffer(render_pass: *GPURenderPass, binding: *const GPUBufferBinding, index_element_size: GPUIndexElementSize) void;
 pub extern "c" fn SDL_BindGPUFragmentSamplers(render_pass: *GPURenderPass, first_slot: u32, bindings: [*]const GPUTextureSamplerBinding, num_bindings: u32) void;
@@ -784,8 +796,35 @@ pub extern "c" fn SDL_BindGPUComputePipeline(compute_pass: *GPUComputePass, pipe
 pub extern "c" fn SDL_DispatchGPUCompute(compute_pass: *GPUComputePass, groupcount_x: u32, groupcount_y: u32, groupcount_z: u32) void;
 pub extern "c" fn SDL_EndGPUComputePass(compute_pass: *GPUComputePass) void;
 
-test "SDL3 ABI struct sizes match SDL 3.4.22 layout" {
+test "SDL3 ABI struct sizes and enum ordinals match SDL 3.4.22 layout" {
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(Event));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(FColor));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(Rect));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(GPUViewport));
+    try std.testing.expectEqual(@as(usize, 52), @sizeOf(GPUSamplerCreateInfo));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(GPUColorTargetBlendState));
+    try std.testing.expectEqual(@as(usize, 36), @sizeOf(GPUTextureCreateInfo));
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(GPURasterizerState));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(GPUMultisampleState));
+    try std.testing.expectEqual(@as(usize, 44), @sizeOf(GPUDepthStencilState));
+    try std.testing.expectEqual(@as(usize, 36), @sizeOf(GPUColorTargetDescription));
+
+    // Exact SDL_GPUTextureFormat ordinals from SDL 3.4.22 SDL_gpu.h
+    try std.testing.expectEqual(@as(c_int, 0), @backingInt(GPUTextureFormat.invalid));
+    try std.testing.expectEqual(@as(c_int, 1), @backingInt(GPUTextureFormat.a8_unorm));
+    try std.testing.expectEqual(@as(c_int, 2), @backingInt(GPUTextureFormat.r8_unorm));
+    try std.testing.expectEqual(@as(c_int, 3), @backingInt(GPUTextureFormat.r8g8_unorm));
+    try std.testing.expectEqual(@as(c_int, 4), @backingInt(GPUTextureFormat.r8g8b8a8_unorm));
+    try std.testing.expectEqual(@as(c_int, 12), @backingInt(GPUTextureFormat.b8g8r8a8_unorm));
+    try std.testing.expectEqual(@as(c_int, 29), @backingInt(GPUTextureFormat.r16g16b16a16_float));
+    try std.testing.expectEqual(@as(c_int, 30), @backingInt(GPUTextureFormat.r32_float));
+    try std.testing.expectEqual(@as(c_int, 31), @backingInt(GPUTextureFormat.r32g32_float));
+    try std.testing.expectEqual(@as(c_int, 32), @backingInt(GPUTextureFormat.r32g32b32a32_float));
+    try std.testing.expectEqual(@as(c_int, 52), @backingInt(GPUTextureFormat.r8g8b8a8_unorm_srgb));
+    try std.testing.expectEqual(@as(c_int, 53), @backingInt(GPUTextureFormat.b8g8r8a8_unorm_srgb));
+    try std.testing.expectEqual(@as(c_int, 58), @backingInt(GPUTextureFormat.d16_unorm));
+    try std.testing.expectEqual(@as(c_int, 59), @backingInt(GPUTextureFormat.d24_unorm));
+    try std.testing.expectEqual(@as(c_int, 60), @backingInt(GPUTextureFormat.d32_float));
+    try std.testing.expectEqual(@as(c_int, 61), @backingInt(GPUTextureFormat.d24_unorm_s8_uint));
+    try std.testing.expectEqual(@as(c_int, 62), @backingInt(GPUTextureFormat.d32_float_s8_uint));
 }

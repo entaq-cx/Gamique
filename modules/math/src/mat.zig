@@ -226,6 +226,61 @@ pub const Mat4 = extern struct {
             .w = m.cols[3][r],
         };
     }
+
+    /// Standard 4x4 matrix inverse via cofactor/adjugate expansion. Returns `null` if singular.
+    pub fn inverse(m: Mat4) ?Mat4 {
+        const c0 = m.cols[0];
+        const c1 = m.cols[1];
+        const c2 = m.cols[2];
+        const c3 = m.cols[3];
+
+        const s0 = c0[0] * c1[1] - c1[0] * c0[1];
+        const s1 = c0[0] * c2[1] - c2[0] * c0[1];
+        const s2 = c0[0] * c3[1] - c3[0] * c0[1];
+        const s3 = c1[0] * c2[1] - c2[0] * c1[1];
+        const s4 = c1[0] * c3[1] - c3[0] * c1[1];
+        const s5 = c2[0] * c3[1] - c3[0] * c2[1];
+
+        const c5_pair = c2[2] * c3[3] - c3[2] * c2[3];
+        const c4_pair = c1[2] * c3[3] - c3[2] * c1[3];
+        const c3_pair = c1[2] * c2[3] - c2[2] * c1[3];
+        const c2_pair = c0[2] * c3[3] - c3[2] * c0[3];
+        const c1_pair = c0[2] * c2[3] - c2[2] * c0[3];
+        const c0_pair = c0[2] * c1[3] - c1[2] * c0[3];
+
+        const det = s0 * c5_pair - s1 * c4_pair + s2 * c3_pair + s3 * c2_pair - s4 * c1_pair + s5 * c0_pair;
+        if (@abs(det) < 1e-10) return null;
+        const inv_det = 1.0 / det;
+
+        return .{
+            .cols = .{
+                .{
+                    (c1[1] * c5_pair - c2[1] * c4_pair + c3[1] * c3_pair) * inv_det,
+                    (-c0[1] * c5_pair + c2[1] * c2_pair - c3[1] * c1_pair) * inv_det,
+                    (c0[1] * c4_pair - c1[1] * c2_pair + c3[1] * c0_pair) * inv_det,
+                    (-c0[1] * c3_pair + c1[1] * c1_pair - c2[1] * c0_pair) * inv_det,
+                },
+                .{
+                    (-c1[0] * c5_pair + c2[0] * c4_pair - c3[0] * c3_pair) * inv_det,
+                    (c0[0] * c5_pair - c2[0] * c2_pair + c3[0] * c1_pair) * inv_det,
+                    (-c0[0] * c4_pair + c1[0] * c2_pair - c3[0] * c0_pair) * inv_det,
+                    (c0[0] * c3_pair - c1[0] * c1_pair + c2[0] * c0_pair) * inv_det,
+                },
+                .{
+                    (c1[3] * s5 - c2[3] * s4 + c3[3] * s3) * inv_det,
+                    (-c0[3] * s5 + c2[3] * s2 - c3[3] * s1) * inv_det,
+                    (c0[3] * s4 - c1[3] * s2 + c3[3] * s0) * inv_det,
+                    (-c0[3] * s3 + c1[3] * s1 - c2[3] * s0) * inv_det,
+                },
+                .{
+                    (-c1[2] * s5 + c2[2] * s4 - c3[2] * s3) * inv_det,
+                    (c0[2] * s5 - c2[2] * s2 + c3[2] * s1) * inv_det,
+                    (-c0[2] * s4 + c1[2] * s2 - c3[2] * s0) * inv_det,
+                    (c0[2] * s3 - c1[2] * s1 + c2[2] * s0) * inv_det,
+                },
+            },
+        };
+    }
 };
 
 test "Mat4 perspectiveRH_ZO maps near -> 0.0 and far -> 1.0" {
@@ -252,4 +307,30 @@ test "Mat4 fromTRS transforms point accurately" {
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), out.x, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), out.y, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, -2.0), out.z, 1e-5);
+}
+
+test "Mat4 inverse satisfies M * M^-1 == I for perspective, ortho, and TRS" {
+    const cases = [_]Mat4{
+        Mat4.perspectiveRH_ZO(std.math.degreesToRadians(60.0), 16.0 / 9.0, 0.1, 250.0),
+        Mat4.orthographicRH_ZO(-640.0, 640.0, -360.0, 360.0, -10.0, 100.0),
+        Mat4.fromTRS(
+            Vec3.init(3.5, -2.0, 7.25),
+            Quat.fromAxisAngle(Vec3.init(1.0, 2.0, -0.5).normalize(), 0.75),
+            Vec3.init(1.5, 2.0, 0.75),
+        ),
+    };
+
+    for (cases) |m| {
+        const inv = m.inverse().?;
+        const prod = m.mul(inv);
+        inline for (0..4) |c| {
+            inline for (0..4) |r| {
+                const expected: f32 = if (c == r) 1.0 else 0.0;
+                try std.testing.expectApproxEqAbs(expected, prod.cols[c][r], 1e-4);
+            }
+        }
+    }
+
+    const singular = Mat4.scaling(Vec3.init(1.0, 0.0, 1.0));
+    try std.testing.expect(singular.inverse() == null);
 }

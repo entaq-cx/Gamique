@@ -71,6 +71,51 @@ pub const CopyPass = struct {
         self.device.counters.upload_bytes += data.len;
     }
 
+    pub fn uploadTexture(
+        self: *CopyPass,
+        handle: types.TextureHandle,
+        region: types.TextureUploadRegion,
+        pixels: []const u8,
+    ) types.Error!void {
+        if (region.width == 0 or region.height == 0) return;
+        const entry = self.device.textures.getConst(handle) orelse return types.Error.InvalidHandle;
+        const bpp = entry.format.bytesPerPixel() orelse return types.Error.UploadFailed;
+        if (region.x + region.width > entry.width or region.y + region.height > entry.height) {
+            return types.Error.UploadFailed;
+        }
+        const expected_bytes: u32 = region.width * region.height * bpp;
+        if (pixels.len < expected_bytes) return types.Error.UploadFailed;
+
+        const transfer = try self.device.acquireStagingBuffer(expected_bytes);
+        const mapped = c.SDL_MapGPUTransferBuffer(self.device.raw, transfer, true) orelse {
+            sdl3.gpu.logLastError("SDL_MapGPUTransferBuffer");
+            return types.Error.UploadFailed;
+        };
+        const dst: [*]u8 = @ptrCast(mapped);
+        @memcpy(dst[0..expected_bytes], pixels[0..expected_bytes]);
+        c.SDL_UnmapGPUTransferBuffer(self.device.raw, transfer);
+
+        const src_info: c.GPUTextureTransferInfo = .{
+            .transfer_buffer = transfer,
+            .offset = 0,
+            .pixels_per_row = region.width,
+            .rows_per_layer = region.height,
+        };
+        const dst_region: c.GPUTextureRegion = .{
+            .texture = entry.handle,
+            .mip_level = region.mip_level,
+            .layer = region.layer,
+            .x = region.x,
+            .y = region.y,
+            .z = 0,
+            .w = region.width,
+            .h = region.height,
+            .d = 1,
+        };
+        c.SDL_UploadToGPUTexture(self.raw, &src_info, &dst_region, false);
+        self.device.counters.upload_bytes += expected_bytes;
+    }
+
     pub fn end(self: *CopyPass) void {
         c.SDL_EndGPUCopyPass(self.raw);
     }
@@ -107,6 +152,25 @@ pub const RenderPass = struct {
             .h = sc.height,
         };
         c.SDL_SetGPUScissor(self.raw, &rect);
+    }
+
+    pub fn setStencilReference(self: *RenderPass, reference: u8) void {
+        c.SDL_SetGPUStencilReference(self.raw, reference);
+    }
+
+    pub fn bindFragmentSamplers(self: *RenderPass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
+        if (bindings.len == 0) return;
+        var sdl_bindings: [8]c.GPUTextureSamplerBinding = undefined;
+        const count = @min(bindings.len, sdl_bindings.len);
+        for (0..count) |i| {
+            const tex = self.device.textures.getConst(bindings[i].texture) orelse return;
+            const smp = self.device.samplers.getConst(bindings[i].sampler) orelse return;
+            sdl_bindings[i] = .{
+                .texture = tex.handle,
+                .sampler = smp.*,
+            };
+        }
+        c.SDL_BindGPUFragmentSamplers(self.raw, first_slot, &sdl_bindings, @intCast(count));
     }
 
     pub fn bindVertexBuffers(self: *RenderPass, first_slot: u32, bindings: []const types.BufferBinding) void {
@@ -165,6 +229,11 @@ pub const RenderPass = struct {
     }
 };
 
+const InFlightFence = struct {
+    fence: *c.GPUFence,
+    submit_ts: core.Timestamp,
+};
+
 pub const Sdl3Device = struct {
     gpa: Allocator,
     raw: *c.GPUDevice,
@@ -172,6 +241,8 @@ pub const Sdl3Device = struct {
     supported_formats: c.GPUShaderFormat,
     swapchain_fmt: types.TextureFormat,
     depth_fmt: types.TextureFormat,
+    depth_stencil_fmt: types.TextureFormat,
+    debug_markers: bool = false,
     depth_tex: ?*c.GPUTexture = null,
     depth_width: u32 = 0,
     depth_height: u32 = 0,
@@ -181,9 +252,13 @@ pub const Sdl3Device = struct {
 
     buffers: core.HandlePool(types.BufferHandle.tag_type, BufferEntry) = .{},
     textures: core.HandlePool(types.TextureHandle.tag_type, TextureEntry) = .{},
+    samplers: core.HandlePool(types.SamplerHandle.tag_type, *c.GPUSampler) = .{},
     shaders: core.HandlePool(types.ShaderHandle.tag_type, *c.GPUShader) = .{},
     pipelines: core.HandlePool(types.PipelineHandle.tag_type, *c.GPUGraphicsPipeline) = .{},
     counters: types.DrawCounters = .{},
+
+    in_flight_fences: [8]?InFlightFence = @splat(null),
+    timing_stats: types.GpuTimingStats = .{},
 
     pub fn init(gpa: Allocator, win: *platform.SdlWindow, config: types.DeviceConfig) types.Error!Sdl3Device {
         const wanted_formats: c.GPUShaderFormat =
@@ -214,12 +289,14 @@ pub const Sdl3Device = struct {
         const sc_sdl_fmt = c.SDL_GetGPUSwapchainTextureFormat(dev, win.handle);
         const sc_fmt = fromSdlTextureFormat(sc_sdl_fmt);
         const depth_fmt = chooseDepthFormat(dev);
+        const depth_stencil_fmt = chooseDepthStencilFormat(dev, depth_fmt);
 
         const driver_name: []const u8 = if (c.SDL_GetGPUDeviceDriver(dev)) |p| std.mem.span(p) else "unknown";
-        core.log.rhi.info("SDL_GPU initialized (driver={s}, swapchain={t}, depth={t})", .{
+        core.log.rhi.info("SDL_GPU initialized (driver={s}, swapchain={t}, depth={t}, depth_stencil={t})", .{
             driver_name,
             sc_fmt,
             depth_fmt,
+            depth_stencil_fmt,
         });
 
         var self: Sdl3Device = .{
@@ -229,6 +306,8 @@ pub const Sdl3Device = struct {
             .supported_formats = c.SDL_GetGPUShaderFormats(dev),
             .swapchain_fmt = sc_fmt,
             .depth_fmt = depth_fmt,
+            .depth_stencil_fmt = depth_stencil_fmt,
+            .debug_markers = config.debug_validation,
         };
         try self.ensureDepthTexture(win.pixel_width, win.pixel_height);
         return self;
@@ -237,11 +316,21 @@ pub const Sdl3Device = struct {
     pub fn deinit(self: *Sdl3Device) void {
         _ = c.SDL_WaitForGPUIdle(self.raw);
 
+        for (&self.in_flight_fences) |*slot| {
+            if (slot.*) |entry| {
+                c.SDL_ReleaseGPUFence(self.raw, entry.fence);
+                slot.* = null;
+            }
+        }
+
         for (self.pipelines.slots.items) |slot| {
             if (slot.occupied) c.SDL_ReleaseGPUGraphicsPipeline(self.raw, slot.value);
         }
         for (self.shaders.slots.items) |slot| {
             if (slot.occupied) c.SDL_ReleaseGPUShader(self.raw, slot.value);
+        }
+        for (self.samplers.slots.items) |slot| {
+            if (slot.occupied) c.SDL_ReleaseGPUSampler(self.raw, slot.value);
         }
         for (self.textures.slots.items) |slot| {
             if (slot.occupied) c.SDL_ReleaseGPUTexture(self.raw, slot.value.handle);
@@ -255,6 +344,7 @@ pub const Sdl3Device = struct {
 
         self.pipelines.deinit(self.gpa);
         self.shaders.deinit(self.gpa);
+        self.samplers.deinit(self.gpa);
         self.textures.deinit(self.gpa);
         self.buffers.deinit(self.gpa);
 
@@ -274,12 +364,38 @@ pub const Sdl3Device = struct {
         return self.depth_fmt;
     }
 
+    pub fn depthStencilFormat(self: *const Sdl3Device) types.TextureFormat {
+        return self.depth_stencil_fmt;
+    }
+
+    pub fn supportsTextureFormat(self: *const Sdl3Device, format: types.TextureFormat, usage: types.TextureUsage) bool {
+        return c.SDL_GPUTextureSupportsFormat(
+            self.raw,
+            toSdlTextureFormat(format),
+            .@"2d",
+            toSdlTextureUsage(usage),
+        );
+    }
+
+    pub fn supportsSampleCount(self: *const Sdl3Device, format: types.TextureFormat, sample_count: types.SampleCount) bool {
+        if (sample_count == .x1) return true;
+        return c.SDL_GPUTextureSupportsSampleCount(
+            self.raw,
+            toSdlTextureFormat(format),
+            toSdlSampleCount(sample_count),
+        );
+    }
+
     pub fn resetFrameCounters(self: *Sdl3Device) void {
         self.counters = .{};
     }
 
     pub fn frameCounters(self: *const Sdl3Device) types.DrawCounters {
         return self.counters;
+    }
+
+    pub fn gpuTimingStats(self: *const Sdl3Device) types.GpuTimingStats {
+        return self.timing_stats;
     }
 
     fn acquireStagingBuffer(self: *Sdl3Device, needed_bytes: u32) types.Error!*c.GPUTransferBuffer {
@@ -290,7 +406,7 @@ pub const Sdl3Device = struct {
             self.staging_capacity = 0;
         }
 
-        const alloc_size = @max(needed_bytes, 64 * 1024);
+        const alloc_size = @max(needed_bytes, @max(self.staging_capacity * 2, 256 * 1024));
         const info: c.GPUTransferBufferCreateInfo = .{
             .usage = .upload,
             .size = alloc_size,
@@ -362,27 +478,27 @@ pub const Sdl3Device = struct {
     }
 
     pub fn createTexture(self: *Sdl3Device, desc: types.TextureDesc) types.Error!types.TextureHandle {
-        var usage: c.GPUTextureUsageFlags = 0;
-        if (desc.usage.sampler) usage |= c.GPU_TEXTUREUSAGE_SAMPLER;
-        if (desc.usage.color_target) usage |= c.GPU_TEXTUREUSAGE_COLOR_TARGET;
-        if (desc.usage.depth_stencil_target) usage |= c.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-        if (desc.usage.compute_storage_read) usage |= c.GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ;
-        if (desc.usage.compute_storage_write) usage |= c.GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
-
         const info: c.GPUTextureCreateInfo = .{
             .type = .@"2d",
             .format = toSdlTextureFormat(desc.format),
-            .usage = usage,
+            .usage = toSdlTextureUsage(desc.usage),
             .width = desc.width,
             .height = desc.height,
             .layer_count_or_depth = 1,
             .num_levels = desc.mip_levels,
-            .sample_count = .@"1",
+            .sample_count = toSdlSampleCount(desc.sample_count),
         };
         const tex = c.SDL_CreateGPUTexture(self.raw, &info) orelse {
             sdl3.gpu.logLastError("SDL_CreateGPUTexture");
             return types.Error.ResourceCreationFailed;
         };
+        if (self.debug_markers and desc.label.len > 0) {
+            var name_buf: [128]u8 = undefined;
+            const n = @min(desc.label.len, name_buf.len - 1);
+            @memcpy(name_buf[0..n], desc.label[0..n]);
+            name_buf[n] = 0;
+            c.SDL_SetGPUTextureName(self.raw, tex, @ptrCast(&name_buf));
+        }
         return self.textures.insert(self.gpa, .{
             .handle = tex,
             .width = desc.width,
@@ -397,6 +513,35 @@ pub const Sdl3Device = struct {
     pub fn destroyTexture(self: *Sdl3Device, handle: types.TextureHandle) void {
         if (self.textures.remove(self.gpa, handle)) |entry| {
             c.SDL_ReleaseGPUTexture(self.raw, entry.handle);
+        }
+    }
+
+    pub fn createSampler(self: *Sdl3Device, desc: types.SamplerDesc) types.Error!types.SamplerHandle {
+        const info: c.GPUSamplerCreateInfo = .{
+            .min_filter = toSdlFilter(desc.min_filter),
+            .mag_filter = toSdlFilter(desc.mag_filter),
+            .mipmap_mode = toSdlMipmapMode(desc.mipmap_mode),
+            .address_mode_u = toSdlAddressMode(desc.address_mode_u),
+            .address_mode_v = toSdlAddressMode(desc.address_mode_v),
+            .address_mode_w = toSdlAddressMode(desc.address_mode_w),
+            .min_lod = desc.min_lod,
+            .max_lod = desc.max_lod,
+            .max_anisotropy = desc.max_anisotropy,
+            .enable_anisotropy = desc.enable_anisotropy,
+        };
+        const smp = c.SDL_CreateGPUSampler(self.raw, &info) orelse {
+            sdl3.gpu.logLastError("SDL_CreateGPUSampler");
+            return types.Error.ResourceCreationFailed;
+        };
+        return self.samplers.insert(self.gpa, smp) catch {
+            c.SDL_ReleaseGPUSampler(self.raw, smp);
+            return types.Error.OutOfMemory;
+        };
+    }
+
+    pub fn destroySampler(self: *Sdl3Device, handle: types.SamplerHandle) void {
+        if (self.samplers.remove(self.gpa, handle)) |smp| {
+            c.SDL_ReleaseGPUSampler(self.raw, smp);
         }
     }
 
@@ -511,10 +656,18 @@ pub const Sdl3Device = struct {
                 },
                 .enable_depth_clip = true,
             },
+            .multisample_state = .{
+                .sample_count = toSdlSampleCount(desc.sample_count),
+            },
             .depth_stencil_state = .{
                 .compare_op = toSdlCompareOp(desc.depth_compare),
+                .front_stencil_state = toSdlStencilOpState(desc.front_stencil),
+                .back_stencil_state = toSdlStencilOpState(desc.back_stencil),
+                .compare_mask = desc.stencil_compare_mask,
+                .write_mask = desc.stencil_write_mask,
                 .enable_depth_test = desc.depth_test,
                 .enable_depth_write = desc.depth_write,
+                .enable_stencil_test = desc.stencil_test,
             },
             .target_info = .{
                 .color_target_descriptions = &color_targets,
@@ -583,8 +736,14 @@ pub const Sdl3Device = struct {
                 .swapchain => cmd.swapchain_texture orelse return types.Error.PassFailed,
                 .texture => |h| (self.textures.getConst(h) orelse return types.Error.InvalidHandle).handle,
             };
+            const resolve_tex: ?*c.GPUTexture = if (att.resolve_target) |rt| switch (rt) {
+                .swapchain => cmd.swapchain_texture orelse return types.Error.PassFailed,
+                .texture => |h| (self.textures.getConst(h) orelse return types.Error.InvalidHandle).handle,
+            } else null;
+
             color_infos[i] = .{
                 .texture = tex,
+                .mip_level = att.mip_level,
                 .clear_color = .{
                     .r = att.clear_color.r,
                     .g = att.clear_color.g,
@@ -593,6 +752,10 @@ pub const Sdl3Device = struct {
                 },
                 .load_op = toSdlLoadOp(att.load_op),
                 .store_op = toSdlStoreOp(att.store_op),
+                .resolve_texture = resolve_tex,
+                .resolve_mip_level = att.resolve_mip_level,
+                .cycle = att.cycle,
+                .cycle_resolve_texture = att.cycle_resolve_texture,
             };
         }
 
@@ -612,9 +775,10 @@ pub const Sdl3Device = struct {
                     .clear_depth = da.clear_depth,
                     .load_op = toSdlLoadOp(da.load_op),
                     .store_op = toSdlStoreOp(da.store_op),
-                    .stencil_load_op = .dont_care,
-                    .stencil_store_op = .dont_care,
+                    .stencil_load_op = toSdlLoadOp(da.stencil_load_op),
+                    .stencil_store_op = toSdlStoreOp(da.stencil_store_op),
                     .cycle = (da.load_op == .clear),
+                    .clear_stencil = da.clear_stencil,
                 };
                 depth_ptr = &depth_info;
             }
@@ -633,11 +797,76 @@ pub const Sdl3Device = struct {
         return .{ .device = self, .cmd = cmd.raw, .raw = raw };
     }
 
+    pub fn pushDebugGroup(self: *Sdl3Device, cmd: *CommandBuffer, name: [:0]const u8) void {
+        if (self.debug_markers) {
+            c.SDL_PushGPUDebugGroup(cmd.raw, name.ptr);
+        }
+    }
+
+    pub fn popDebugGroup(self: *Sdl3Device, cmd: *CommandBuffer) void {
+        if (self.debug_markers) {
+            c.SDL_PopGPUDebugGroup(cmd.raw);
+        }
+    }
+
+    pub fn pollGpuTimings(self: *Sdl3Device, io: core.Io) void {
+        const now_ts = core.compat.now(io);
+        var active: u32 = 0;
+        for (&self.in_flight_fences) |*slot| {
+            if (slot.*) |entry| {
+                if (c.SDL_QueryGPUFence(self.raw, entry.fence)) {
+                    self.timing_stats.last_gpu_frame_ns = core.compat.elapsedNs(entry.submit_ts, now_ts);
+                    self.timing_stats.completed_gpu_frames += 1;
+                    c.SDL_ReleaseGPUFence(self.raw, entry.fence);
+                    slot.* = null;
+                } else {
+                    active += 1;
+                }
+            }
+        }
+        self.timing_stats.in_flight_frames = active;
+    }
+
     pub fn submit(_: *Sdl3Device, cmd: *CommandBuffer) types.Error!void {
         if (!c.SDL_SubmitGPUCommandBuffer(cmd.raw)) {
             sdl3.gpu.logLastError("SDL_SubmitGPUCommandBuffer");
             return types.Error.SubmitFailed;
         }
+    }
+
+    pub fn submitTimed(self: *Sdl3Device, cmd: *CommandBuffer, io: core.Io) types.Error!void {
+        self.pollGpuTimings(io);
+
+        var free_idx: ?usize = null;
+        for (self.in_flight_fences, 0..) |slot, i| {
+            if (slot == null) {
+                free_idx = i;
+                break;
+            }
+        }
+
+        if (free_idx == null) {
+            if (self.in_flight_fences[0]) |oldest| {
+                const fences = [_]*c.GPUFence{oldest.fence};
+                _ = c.SDL_WaitForGPUFences(self.raw, true, &fences, 1);
+                self.timing_stats.last_gpu_frame_ns = core.compat.elapsedNs(oldest.submit_ts, core.compat.now(io));
+                self.timing_stats.completed_gpu_frames += 1;
+                c.SDL_ReleaseGPUFence(self.raw, oldest.fence);
+                self.in_flight_fences[0] = null;
+                free_idx = 0;
+            }
+        }
+
+        const submit_ts = core.compat.now(io);
+        const fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd.raw) orelse {
+            sdl3.gpu.logLastError("SDL_SubmitGPUCommandBufferAndAcquireFence");
+            return types.Error.SubmitFailed;
+        };
+        self.in_flight_fences[free_idx.?] = .{
+            .fence = fence,
+            .submit_ts = submit_ts,
+        };
+        self.timing_stats.in_flight_frames += 1;
     }
 
     pub fn cancel(_: *Sdl3Device, cmd: *CommandBuffer) void {
@@ -659,29 +888,112 @@ fn chooseDepthFormat(dev: *c.GPUDevice) types.TextureFormat {
     return .d16_unorm;
 }
 
+fn chooseDepthStencilFormat(dev: *c.GPUDevice, fallback_depth: types.TextureFormat) types.TextureFormat {
+    if (c.SDL_GPUTextureSupportsFormat(dev, .d24_unorm_s8_uint, .@"2d", c.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+        return .d24_unorm_s8_uint;
+    }
+    if (c.SDL_GPUTextureSupportsFormat(dev, .d32_float_s8_uint, .@"2d", c.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+        return .d32_float_s8_uint;
+    }
+    return fallback_depth;
+}
+
+fn toSdlTextureUsage(usage: types.TextureUsage) c.GPUTextureUsageFlags {
+    var flags: c.GPUTextureUsageFlags = 0;
+    if (usage.sampler) flags |= c.GPU_TEXTUREUSAGE_SAMPLER;
+    if (usage.color_target) flags |= c.GPU_TEXTUREUSAGE_COLOR_TARGET;
+    if (usage.depth_stencil_target) flags |= c.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    if (usage.compute_storage_read) flags |= c.GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ;
+    if (usage.compute_storage_write) flags |= c.GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+    return flags;
+}
+
+fn toSdlSampleCount(sc: types.SampleCount) c.GPUSampleCount {
+    return switch (sc) {
+        .x1 => .@"1",
+        .x2 => .@"2",
+        .x4 => .@"4",
+        .x8 => .@"8",
+    };
+}
+
+fn toSdlFilter(f: types.Filter) c.GPUFilter {
+    return switch (f) {
+        .nearest => .nearest,
+        .linear => .linear,
+    };
+}
+
+fn toSdlMipmapMode(m: types.MipmapMode) c.GPUSamplerMipmapMode {
+    return switch (m) {
+        .nearest => .nearest,
+        .linear => .linear,
+    };
+}
+
+fn toSdlAddressMode(a: types.AddressMode) c.GPUSamplerAddressMode {
+    return switch (a) {
+        .repeat => .repeat,
+        .mirrored_repeat => .mirrored_repeat,
+        .clamp_to_edge => .clamp_to_edge,
+    };
+}
+
+fn toSdlStencilOp(op: types.StencilOp) c.GPUStencilOp {
+    return switch (op) {
+        .keep => .keep,
+        .zero => .zero,
+        .replace => .replace,
+        .increment_and_clamp => .increment_and_clamp,
+        .decrement_and_clamp => .decrement_and_clamp,
+        .invert => .invert,
+        .increment_and_wrap => .increment_and_wrap,
+        .decrement_and_wrap => .decrement_and_wrap,
+    };
+}
+
+fn toSdlStencilOpState(st: types.StencilOpState) c.GPUStencilOpState {
+    return .{
+        .fail_op = toSdlStencilOp(st.fail_op),
+        .pass_op = toSdlStencilOp(st.pass_op),
+        .depth_fail_op = toSdlStencilOp(st.depth_fail_op),
+        .compare_op = toSdlCompareOp(st.compare_op),
+    };
+}
+
 fn toSdlTextureFormat(fmt: types.TextureFormat) c.GPUTextureFormat {
     return switch (fmt) {
+        .r8_unorm => .r8_unorm,
         .rgba8_unorm => .r8g8b8a8_unorm,
         .rgba8_srgb => .r8g8b8a8_unorm_srgb,
         .bgra8_unorm => .b8g8r8a8_unorm,
         .bgra8_srgb => .b8g8r8a8_unorm_srgb,
+        .r32_float => .r32_float,
         .rgba16_float => .r16g16b16a16_float,
+        .rgba32_float => .r32g32b32a32_float,
         .d16_unorm => .d16_unorm,
         .d24_unorm => .d24_unorm,
         .d32_float => .d32_float,
+        .d24_unorm_s8_uint => .d24_unorm_s8_uint,
+        .d32_float_s8_uint => .d32_float_s8_uint,
     };
 }
 
 fn fromSdlTextureFormat(fmt: c.GPUTextureFormat) types.TextureFormat {
     return switch (fmt) {
+        .r8_unorm => .r8_unorm,
         .r8g8b8a8_unorm => .rgba8_unorm,
         .r8g8b8a8_unorm_srgb => .rgba8_srgb,
         .b8g8r8a8_unorm => .bgra8_unorm,
         .b8g8r8a8_unorm_srgb => .bgra8_srgb,
+        .r32_float => .r32_float,
         .r16g16b16a16_float => .rgba16_float,
+        .r32g32b32a32_float => .rgba32_float,
         .d16_unorm => .d16_unorm,
         .d24_unorm => .d24_unorm,
         .d32_float => .d32_float,
+        .d24_unorm_s8_uint => .d24_unorm_s8_uint,
+        .d32_float_s8_uint => .d32_float_s8_uint,
         else => .bgra8_unorm,
     };
 }
@@ -731,6 +1043,15 @@ fn toSdlBlendState(mode: types.BlendMode) c.GPUColorTargetBlendState {
             .alpha_blend_op = .add,
             .enable_blend = true,
         },
+        .multiply => .{
+            .src_color_blendfactor = .dst_color,
+            .dst_color_blendfactor = .zero,
+            .color_blend_op = .add,
+            .src_alpha_blendfactor = .zero,
+            .dst_alpha_blendfactor = .one,
+            .alpha_blend_op = .add,
+            .enable_blend = true,
+        },
     };
 }
 
@@ -746,5 +1067,7 @@ fn toSdlStoreOp(op: types.StoreOp) c.GPUStoreOp {
     return switch (op) {
         .store => .store,
         .dont_care => .dont_care,
+        .resolve => .resolve,
+        .resolve_and_store => .resolve_and_store,
     };
 }

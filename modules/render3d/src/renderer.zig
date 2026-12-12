@@ -69,9 +69,23 @@ pub const Render3D = struct {
     vs: rhi.ShaderHandle = .invalid,
     fs: rhi.ShaderHandle = .invalid,
     pipeline: rhi.PipelineHandle = .invalid,
+    target_color_format: rhi.TextureFormat = .bgra8_unorm,
+    target_depth_format: rhi.TextureFormat = .d32_float,
+    target_sample_count: rhi.SampleCount = .x1,
+
+    pub const vertex_attributes = [_]rhi.VertexAttribute{
+        .{ .location = 0, .buffer_slot = 0, .format = .float3, .offset = @offsetOf(mesh_mod.VertexPBR, "pos") },
+        .{ .location = 1, .buffer_slot = 0, .format = .float3, .offset = @offsetOf(mesh_mod.VertexPBR, "normal") },
+        .{ .location = 2, .buffer_slot = 0, .format = .float2, .offset = @offsetOf(mesh_mod.VertexPBR, "uv") },
+        .{ .location = 3, .buffer_slot = 0, .format = .float4, .offset = @offsetOf(mesh_mod.VertexPBR, "color") },
+    };
 
     pub fn init(gpa: Allocator, device: *rhi.Device, shaders: ?ShaderBundle) !Render3D {
-        var self: Render3D = .{ .gpa = gpa };
+        var self: Render3D = .{
+            .gpa = gpa,
+            .target_color_format = device.swapchainFormat(),
+            .target_depth_format = device.depthFormat(),
+        };
         errdefer self.deinit(device);
 
         if (shaders) |bundle| {
@@ -80,37 +94,65 @@ pub const Render3D = struct {
         return self;
     }
 
+    /// Rebuilds the 3D pipeline when rendering to an offscreen HDR or MSAA target.
+    pub fn configureTarget(
+        self: *Render3D,
+        device: *rhi.Device,
+        color_format: rhi.TextureFormat,
+        depth_format: rhi.TextureFormat,
+        sample_count: rhi.SampleCount,
+    ) !void {
+        if (color_format == self.target_color_format and
+            depth_format == self.target_depth_format and
+            sample_count == self.target_sample_count)
+        {
+            return;
+        }
+        device.waitIdle();
+        self.target_color_format = color_format;
+        self.target_depth_format = depth_format;
+        self.target_sample_count = sample_count;
+        if (self.vs.isValid() and self.fs.isValid()) {
+            try self.rebuildPipeline(device);
+        }
+    }
+
     pub fn setShaders(self: *Render3D, device: *rhi.Device, bundle: ShaderBundle) !void {
-        if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
+        if (self.pipeline.isValid()) {
+            device.destroyGraphicsPipeline(self.pipeline);
+            self.pipeline = .invalid;
+        }
         if (self.vs.isValid()) device.destroyShader(self.vs);
         if (self.fs.isValid()) device.destroyShader(self.fs);
 
         self.vs = try device.createShader(bundle.vertex);
         self.fs = try device.createShader(bundle.fragment);
+        try self.rebuildPipeline(device);
+    }
 
+    fn rebuildPipeline(self: *Render3D, device: *rhi.Device) !void {
+        if (self.pipeline.isValid()) {
+            device.destroyGraphicsPipeline(self.pipeline);
+            self.pipeline = .invalid;
+        }
         const vb_layouts = [_]rhi.VertexBufferLayout{
             .{ .slot = 0, .stride = @sizeOf(mesh_mod.VertexPBR), .input_rate = .vertex },
-        };
-        const attrs = [_]rhi.VertexAttribute{
-            .{ .location = 0, .buffer_slot = 0, .format = .float3, .offset = @offsetOf(mesh_mod.VertexPBR, "pos") },
-            .{ .location = 1, .buffer_slot = 0, .format = .float3, .offset = @offsetOf(mesh_mod.VertexPBR, "normal") },
-            .{ .location = 2, .buffer_slot = 0, .format = .float2, .offset = @offsetOf(mesh_mod.VertexPBR, "uv") },
-            .{ .location = 3, .buffer_slot = 0, .format = .float4, .offset = @offsetOf(mesh_mod.VertexPBR, "color") },
         };
 
         self.pipeline = try device.createGraphicsPipeline(.{
             .vertex_shader = self.vs,
             .fragment_shader = self.fs,
             .vertex_buffers = &vb_layouts,
-            .vertex_attributes = &attrs,
+            .vertex_attributes = &vertex_attributes,
             .topology = .triangle_list,
             .cull_mode = .back,
             .front_face = .ccw,
+            .sample_count = self.target_sample_count,
             .depth_test = true,
             .depth_write = true,
             .depth_compare = .less,
-            .color_format = device.swapchainFormat(),
-            .depth_format = device.depthFormat(),
+            .color_format = self.target_color_format,
+            .depth_format = self.target_depth_format,
             .blend_mode = .opaque_solid,
             .label = "render3d.basic_lit_pipeline",
         });

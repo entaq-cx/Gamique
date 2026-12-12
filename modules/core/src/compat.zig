@@ -69,10 +69,65 @@ pub fn readFileAlloc(
     return out;
 }
 
+/// Returns the file modification timestamp in nanoseconds.
+pub fn fileMtimeNs(io: Io, file_path: []const u8) !i96 {
+    var file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+    defer file.close(io);
+    const st = try file.stat(io);
+    return st.mtime.toNanoseconds();
+}
+
+/// Creates or truncates `file_path` relative to CWD and writes `bytes`.
+pub fn writeFileAll(io: Io, file_path: []const u8, bytes: []const u8) !void {
+    var file = try std.Io.Dir.cwd().createFile(io, file_path, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+}
+
+pub const RunOutput = struct {
+    exited_ok: bool,
+    stdout: []u8,
+    stderr: []u8,
+
+    pub fn deinit(self: *RunOutput, gpa: std.mem.Allocator) void {
+        gpa.free(self.stdout);
+        gpa.free(self.stderr);
+    }
+};
+
+/// Executes a child process with explicit `std.Io` and captures stdout/stderr.
+pub fn runCommand(gpa: std.mem.Allocator, io: Io, argv: []const []const u8) !RunOutput {
+    const res = try std.process.run(gpa, io, .{ .argv = argv });
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    return .{
+        .exited_ok = ok,
+        .stdout = res.stdout,
+        .stderr = res.stderr,
+    };
+}
+
 test "compat monotonic clock advances non-negatively" {
     const io = std.testing.io;
     const t0 = now(io);
     const t1 = now(io);
     try std.testing.expect(elapsedNs(t0, t1) >= 0);
     try std.testing.expect(elapsedSeconds(t0, t1) >= 0.0);
+}
+
+test "compat file write, read, and mtime helpers round-trip cleanly" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const tmp_path = ".zig-cache/tmp_compat_test.txt";
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+    try writeFileAll(io, tmp_path, "gamique-0.0.2");
+    const contents = try readFileAlloc(io, std.testing.allocator, tmp_path, 1024);
+    defer std.testing.allocator.free(contents);
+    try std.testing.expectEqualStrings("gamique-0.0.2", contents);
+
+    const mtime = try fileMtimeNs(io, tmp_path);
+    try std.testing.expect(mtime != 0);
 }

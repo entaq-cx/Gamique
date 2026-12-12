@@ -41,6 +41,36 @@ pub const ShaderFormat = enum {
     msl,
 };
 
+/// Bitmask of shader bytecode formats supported by an active GPU backend or host platform.
+pub const ShaderFormatMask = struct {
+    spirv: bool = false,
+    dxil: bool = false,
+    msl: bool = false,
+
+    pub const all: ShaderFormatMask = .{ .spirv = true, .dxil = true, .msl = true };
+
+    /// Returns the shader bytecode formats relevant to the current host OS.
+    pub fn hostDefault() ShaderFormatMask {
+        return switch (@import("builtin").os.tag) {
+            .windows => .{ .spirv = true, .dxil = true, .msl = false },
+            .macos, .ios, .tvos, .visionos => .{ .spirv = false, .dxil = false, .msl = true },
+            else => .{ .spirv = true, .dxil = false, .msl = false },
+        };
+    }
+
+    pub inline fn any(self: ShaderFormatMask) bool {
+        return self.spirv or self.dxil or self.msl;
+    }
+
+    pub inline fn intersect(a: ShaderFormatMask, b: ShaderFormatMask) ShaderFormatMask {
+        return .{
+            .spirv = a.spirv and b.spirv,
+            .dxil = a.dxil and b.dxil,
+            .msl = a.msl and b.msl,
+        };
+    }
+};
+
 /// Cross-platform shader bytecode bundle (produced AOT by `SDL_shadercross`).
 /// The RHI automatically selects whichever bytecode matches the active GPU driver.
 pub const ShaderDesc = struct {
@@ -131,6 +161,9 @@ pub const TextureUploadRegion = struct {
     y: u32 = 0,
     width: u32,
     height: u32,
+    /// When `true`, rotates the underlying GPU texture if it is still bound by in-flight commands.
+    /// Only set `true` when replacing the full texture contents.
+    cycle: bool = false,
 };
 
 pub const TextureUsage = struct {
@@ -272,6 +305,15 @@ pub const BlendMode = enum {
     multiply,
 };
 
+pub const max_color_targets = 4;
+pub const max_vertex_buffers = 8;
+pub const max_vertex_attributes = 16;
+
+pub const ColorTargetDesc = struct {
+    format: TextureFormat = .bgra8_unorm,
+    blend_mode: BlendMode = .opaque_solid,
+};
+
 pub const GraphicsPipelineDesc = struct {
     vertex_shader: ShaderHandle,
     fragment_shader: ShaderHandle,
@@ -289,7 +331,11 @@ pub const GraphicsPipelineDesc = struct {
     stencil_write_mask: u8 = 0xFF,
     front_stencil: StencilOpState = .{},
     back_stencil: StencilOpState = .{},
-    color_format: TextureFormat = .bgra8_unorm,
+    /// Explicit color targets for MRT (up to `max_color_targets`) or depth-only passes (`&.{}`).
+    /// When `null`, a single target is derived from `color_format` + `blend_mode`
+    /// (or zero color targets when `color_format == null`).
+    color_targets: ?[]const ColorTargetDesc = null,
+    color_format: ?TextureFormat = .bgra8_unorm,
     depth_format: ?TextureFormat = null,
     blend_mode: BlendMode = .opaque_solid,
     label: []const u8 = "",
@@ -371,7 +417,15 @@ pub const DrawCounters = struct {
     render_passes: u32 = 0,
 };
 
+/// Fence-based GPU submission completion telemetry.
+///
+/// Note: Because SDL_GPU 3.4 does not expose hardware GPU timestamp queries,
+/// `last_gpu_frame_ns` measures CPU-observed wall latency from command buffer
+/// submission (`submitTimed`) until the fence is observed signaled in
+/// `pollGpuTimings` or a full-queue wait. Under VSync or frame capping this
+/// includes presentation/polling cadence rather than isolated GPU execution time.
 pub const GpuTimingStats = struct {
+    /// CPU-observed submit-to-fence-completion latency (ns) of the most recently completed frame.
     last_gpu_frame_ns: u64 = 0,
     completed_gpu_frames: u64 = 0,
     in_flight_frames: u32 = 0,
@@ -390,3 +444,128 @@ pub const Error = error{
     SubmitFailed,
     OutOfMemory,
 };
+
+/// Returns the texel extent of a 2D texture dimension at `mip_level`: `max(1, base >> mip_level)`.
+pub inline fn mipExtent(base: u32, mip_level: u32) u32 {
+    if (mip_level >= 32) return 1;
+    return @max(@as(u32, 1), base >> @intCast(mip_level));
+}
+
+/// Validates a buffer upload range against `buffer_size` without `u32` overflow.
+pub fn validateBufferUpload(buffer_size: u32, offset: u32, data_len: usize) Error!u32 {
+    if (data_len > std.math.maxInt(u32)) return Error.UploadFailed;
+    const size: u32 = @intCast(data_len);
+    const end = std.math.add(u32, offset, size) catch return Error.UploadFailed;
+    if (end > buffer_size) return Error.UploadFailed;
+    return size;
+}
+
+/// Validates a 2D texture subresource upload against mip-level dimensions, layer,
+/// pixel format, and slice byte length without `u32` overflow.
+pub fn validateTextureUpload(
+    tex_width: u32,
+    tex_height: u32,
+    tex_mip_levels: u32,
+    tex_format: TextureFormat,
+    region: TextureUploadRegion,
+    pixels_len: usize,
+) Error!u32 {
+    if (region.layer != 0) return Error.UploadFailed;
+    if (region.mip_level >= tex_mip_levels) return Error.UploadFailed;
+    const bpp = tex_format.bytesPerPixel() orelse return Error.UploadFailed;
+    const mip_w = mipExtent(tex_width, region.mip_level);
+    const mip_h = mipExtent(tex_height, region.mip_level);
+    const end_x = std.math.add(u32, region.x, region.width) catch return Error.UploadFailed;
+    const end_y = std.math.add(u32, region.y, region.height) catch return Error.UploadFailed;
+    if (end_x > mip_w or end_y > mip_h) return Error.UploadFailed;
+    const texels = std.math.mul(u32, region.width, region.height) catch return Error.UploadFailed;
+    const expected_bytes = std.math.mul(u32, texels, bpp) catch return Error.UploadFailed;
+    if (pixels_len < expected_bytes) return Error.UploadFailed;
+    return expected_bytes;
+}
+
+/// Resolves pipeline color target descriptions from either explicit `color_targets`
+/// (MRT / depth-only) or legacy `color_format` + `blend_mode`.
+pub fn resolvePipelineColorTargets(
+    desc: GraphicsPipelineDesc,
+    out: *[max_color_targets]ColorTargetDesc,
+) Error![]const ColorTargetDesc {
+    if (desc.color_targets) |targets| {
+        if (targets.len > max_color_targets) return Error.ResourceCreationFailed;
+        @memcpy(out[0..targets.len], targets);
+        return out[0..targets.len];
+    }
+    if (desc.color_format) |fmt| {
+        out[0] = .{
+            .format = fmt,
+            .blend_mode = desc.blend_mode,
+        };
+        return out[0..1];
+    }
+    return out[0..0];
+}
+
+/// Returns `true` iff cycling a depth/stencil attachment is safe without discarding
+/// any aspect that uses `.load`.
+pub inline fn shouldCycleDepthTarget(load_op: LoadOp, stencil_load_op: LoadOp, has_stencil: bool) bool {
+    return load_op != .load and (!has_stencil or stencil_load_op != .load);
+}
+
+test "RHI upload validation guards u32 overflow and enforces mip-level bounds" {
+    // Buffer upload overflow & bounds
+    try std.testing.expectEqual(@as(u32, 16), try validateBufferUpload(64, 48, 16));
+    try std.testing.expectError(Error.UploadFailed, validateBufferUpload(64, std.math.maxInt(u32), 1));
+    try std.testing.expectError(Error.UploadFailed, validateBufferUpload(64, 65, 0));
+
+    // Mip extents for a 16x8 texture with 5 mip levels: 16x8, 8x4, 4x2, 2x1, 1x1
+    try std.testing.expectEqual(@as(u32, 16), mipExtent(16, 0));
+    try std.testing.expectEqual(@as(u32, 8), mipExtent(16, 1));
+    try std.testing.expectEqual(@as(u32, 2), mipExtent(8, 2));
+    try std.testing.expectEqual(@as(u32, 1), mipExtent(8, 4));
+    try std.testing.expectEqual(@as(u32, 1), mipExtent(8, 40));
+
+    // Valid mip 2 upload (4x2 RGBA8 = 32 bytes)
+    try std.testing.expectEqual(
+        @as(u32, 32),
+        try validateTextureUpload(16, 8, 5, .rgba8_unorm, .{ .mip_level = 2, .width = 4, .height = 2 }, 32),
+    );
+    // Out-of-bounds for mip 2 (even though <= base 16x8!) must fail
+    try std.testing.expectError(
+        Error.UploadFailed,
+        validateTextureUpload(16, 8, 5, .rgba8_unorm, .{ .mip_level = 2, .width = 8, .height = 2 }, 64),
+    );
+    // Out-of-range mip level must fail
+    try std.testing.expectError(
+        Error.UploadFailed,
+        validateTextureUpload(16, 8, 3, .rgba8_unorm, .{ .mip_level = 3, .width = 1, .height = 1 }, 4),
+    );
+    // Overflowing x + width, y + height, and width * height * bpp must fail safely
+    try std.testing.expectError(
+        Error.UploadFailed,
+        validateTextureUpload(16, 16, 1, .rgba8_unorm, .{ .x = std.math.maxInt(u32), .width = 2, .height = 1 }, 64),
+    );
+    try std.testing.expectError(
+        Error.UploadFailed,
+        validateTextureUpload(std.math.maxInt(u32), std.math.maxInt(u32), 1, .rgba32_float, .{ .width = 65536, .height = 65536 }, 64),
+    );
+}
+
+test "RHI shouldCycleDepthTarget preserves loaded depth or stencil and cycles dont_care" {
+    // Neither loads -> cycle is safe (including .dont_care!)
+    try std.testing.expect(shouldCycleDepthTarget(.clear, .clear, true));
+    try std.testing.expect(shouldCycleDepthTarget(.clear, .dont_care, true));
+    try std.testing.expect(shouldCycleDepthTarget(.dont_care, .dont_care, true));
+    try std.testing.expect(shouldCycleDepthTarget(.dont_care, .clear, true));
+
+    // Loading stencil while clearing depth on a depth-stencil texture MUST NOT cycle!
+    try std.testing.expect(!shouldCycleDepthTarget(.clear, .load, true));
+    try std.testing.expect(!shouldCycleDepthTarget(.dont_care, .load, true));
+
+    // Loading depth MUST NOT cycle regardless of stencil
+    try std.testing.expect(!shouldCycleDepthTarget(.load, .clear, true));
+    try std.testing.expect(!shouldCycleDepthTarget(.load, .dont_care, false));
+
+    // Depth-only format has no stencil aspect, so stencil_load_op does not block cycling
+    try std.testing.expect(shouldCycleDepthTarget(.clear, .load, false));
+    try std.testing.expect(shouldCycleDepthTarget(.dont_care, .dont_care, false));
+}

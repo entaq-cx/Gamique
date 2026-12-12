@@ -266,7 +266,8 @@ pub const TextureAtlas = struct {
     dirty: bool = false,
 
     pub fn init(gpa: Allocator, device: *rhi.Device, config: AtlasConfig) !TextureAtlas {
-        const byte_len: usize = @as(usize, config.width) * @as(usize, config.height) * 4;
+        const pixel_count = std.math.mul(usize, config.width, config.height) catch return error.InvalidAtlasDimensions;
+        const byte_len = std.math.mul(usize, pixel_count, 4) catch return error.InvalidAtlasDimensions;
         const pixels = try gpa.alloc(u8, byte_len);
         errdefer gpa.free(pixels);
         @memset(pixels, 0);
@@ -313,24 +314,48 @@ pub const TextureAtlas = struct {
         height: u32,
         rgba_pixels: []const u8,
     ) !?RegionId {
-        const expected: usize = @as(usize, width) * @as(usize, height) * 4;
+        const pixel_count = std.math.mul(usize, width, height) catch return error.InvalidPixelBuffer;
+        const expected = std.math.mul(usize, pixel_count, 4) catch return error.InvalidPixelBuffer;
         if (rgba_pixels.len < expected) return error.InvalidPixelBuffer;
+        if (width == 0 or height == 0) return null;
 
-        const rect = (try self.packer.pack(width, height)) orelse return null;
-        self.blitRegionAt(rect, rgba_pixels[0..expected], self.config.extrude_border);
+        // Pre-allocate metadata capacity before mutating the packer/pixels/regions
+        // so OOM cannot leave an unnamed region behind and duplicate names reuse
+        // their existing owned key without leaking.
+        try self.regions.ensureUnusedCapacity(self.gpa, 1);
+
+        var owned_name: ?[]u8 = null;
+        errdefer if (owned_name) |owned| self.gpa.free(owned);
+
+        const existing_name_entry: ?*RegionId = if (name) |n| blk: {
+            if (self.names.getPtr(n)) |ptr| {
+                break :blk ptr;
+            }
+            try self.names.ensureUnusedCapacity(self.gpa, 1);
+            owned_name = try self.gpa.dupe(u8, n);
+            break :blk null;
+        } else null;
+
+        const rect = (try self.packer.pack(width, height)) orelse {
+            if (owned_name) |owned| self.gpa.free(owned);
+            return null;
+        };
+
+        try self.blitRegionAt(rect, rgba_pixels[0..expected], self.config.extrude_border);
 
         const id: RegionId = @intCast(self.regions.items.len);
         const uv = UvRect.fromPixelRect(rect, self.config.width, self.config.height, self.config.half_texel_inset);
-        try self.regions.append(self.gpa, .{
+        self.regions.appendAssumeCapacity(.{
             .id = id,
             .pixel_rect = rect,
             .uv = uv,
         });
 
-        if (name) |n| {
-            const owned_name = try self.gpa.dupe(u8, n);
-            errdefer self.gpa.free(owned_name);
-            try self.names.put(self.gpa, owned_name, id);
+        if (existing_name_entry) |ptr| {
+            ptr.* = id;
+        } else if (owned_name) |owned| {
+            self.names.putAssumeCapacityNoClobber(owned, id);
+            owned_name = null;
         }
 
         self.dirty = true;
@@ -344,7 +369,9 @@ pub const TextureAtlas = struct {
         height: u32,
         color: math.Color,
     ) !?RegionId {
-        const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+        if (width == 0 or height == 0) return null;
+        const pixel_count = std.math.mul(usize, width, height) catch return error.InvalidPixelBuffer;
+        const byte_len = std.math.mul(usize, pixel_count, 4) catch return error.InvalidPixelBuffer;
         const buf = try self.gpa.alloc(u8, byte_len);
         defer self.gpa.free(buf);
 
@@ -358,19 +385,33 @@ pub const TextureAtlas = struct {
 
     /// Writes `rgba_pixels` into an explicit pixel rectangle (and optionally extrudes 1px border).
     /// Useful for populating a paired normal-map atlas at identical coordinates to an albedo atlas.
+    /// Validates `rect` against atlas dimensions and `rgba_pixels.len` before mutating pixel memory.
     pub fn blitRegionAt(
         self: *TextureAtlas,
         rect: PixelRect,
         rgba_pixels: []const u8,
         extrude_border: bool,
-    ) void {
+    ) error{ RegionOutOfBounds, InvalidPixelBuffer }!void {
+        const end_x = std.math.add(u32, rect.x, rect.w) catch return error.RegionOutOfBounds;
+        const end_y = std.math.add(u32, rect.y, rect.h) catch return error.RegionOutOfBounds;
+        if (end_x > self.config.width or end_y > self.config.height) {
+            return error.RegionOutOfBounds;
+        }
         if (rect.w == 0 or rect.h == 0) return;
-        const atlas_stride = self.config.width * 4;
-        const src_stride = rect.w * 4;
+
+        const pixel_count = std.math.mul(usize, rect.w, rect.h) catch return error.InvalidPixelBuffer;
+        const expected_bytes = std.math.mul(usize, pixel_count, 4) catch return error.InvalidPixelBuffer;
+        if (rgba_pixels.len < expected_bytes) {
+            return error.InvalidPixelBuffer;
+        }
+
+        const atlas_stride: usize = @as(usize, self.config.width) * 4;
+        const src_stride: usize = @as(usize, rect.w) * 4;
+        const rect_x_bytes: usize = @as(usize, rect.x) * 4;
 
         for (0..rect.h) |row| {
-            const dst_y = rect.y + @as(u32, @intCast(row));
-            const dst_off = dst_y * atlas_stride + rect.x * 4;
+            const dst_y: usize = @as(usize, rect.y) + row;
+            const dst_off = dst_y * atlas_stride + rect_x_bytes;
             const src_off = row * src_stride;
             @memcpy(self.pixels[dst_off .. dst_off + src_stride], rgba_pixels[src_off .. src_off + src_stride]);
         }
@@ -378,33 +419,33 @@ pub const TextureAtlas = struct {
         if (extrude_border and self.config.padding > 0) {
             // Top & bottom border extrusion
             if (rect.y > 0) {
-                const src_y = rect.y;
-                const dst_y = rect.y - 1;
-                const src_off = src_y * atlas_stride + rect.x * 4;
-                const dst_off = dst_y * atlas_stride + rect.x * 4;
+                const src_y: usize = rect.y;
+                const dst_y: usize = rect.y - 1;
+                const src_off = src_y * atlas_stride + rect_x_bytes;
+                const dst_off = dst_y * atlas_stride + rect_x_bytes;
                 @memcpy(self.pixels[dst_off .. dst_off + src_stride], self.pixels[src_off .. src_off + src_stride]);
             }
-            if (rect.y + rect.h < self.config.height) {
-                const src_y = rect.y + rect.h - 1;
-                const dst_y = rect.y + rect.h;
-                const src_off = src_y * atlas_stride + rect.x * 4;
-                const dst_off = dst_y * atlas_stride + rect.x * 4;
+            if (end_y < self.config.height) {
+                const src_y: usize = end_y - 1;
+                const dst_y: usize = end_y;
+                const src_off = src_y * atlas_stride + rect_x_bytes;
+                const dst_off = dst_y * atlas_stride + rect_x_bytes;
                 @memcpy(self.pixels[dst_off .. dst_off + src_stride], self.pixels[src_off .. src_off + src_stride]);
             }
 
             // Left & right border extrusion (including corner texels if top/bottom extruded)
-            const y_start: u32 = if (rect.y > 0) rect.y - 1 else rect.y;
-            const y_end: u32 = if (rect.y + rect.h < self.config.height) rect.y + rect.h + 1 else rect.y + rect.h;
+            const y_start: usize = if (rect.y > 0) rect.y - 1 else rect.y;
+            const y_end: usize = if (end_y < self.config.height) @as(usize, end_y) + 1 else end_y;
             var y = y_start;
             while (y < y_end) : (y += 1) {
                 if (rect.x > 0) {
-                    const src_off = y * atlas_stride + rect.x * 4;
-                    const dst_off = y * atlas_stride + (rect.x - 1) * 4;
+                    const src_off = y * atlas_stride + rect_x_bytes;
+                    const dst_off = y * atlas_stride + @as(usize, rect.x - 1) * 4;
                     @memcpy(self.pixels[dst_off .. dst_off + 4], self.pixels[src_off .. src_off + 4]);
                 }
-                if (rect.x + rect.w < self.config.width) {
-                    const src_off = y * atlas_stride + (rect.x + rect.w - 1) * 4;
-                    const dst_off = y * atlas_stride + (rect.x + rect.w) * 4;
+                if (end_x < self.config.width) {
+                    const src_off = y * atlas_stride + @as(usize, end_x - 1) * 4;
+                    const dst_off = y * atlas_stride + @as(usize, end_x) * 4;
                     @memcpy(self.pixels[dst_off .. dst_off + 4], self.pixels[src_off .. src_off + 4]);
                 }
             }
@@ -431,7 +472,7 @@ pub const TextureAtlas = struct {
         if (!self.dirty) return;
         try copy_pass.uploadTexture(
             self.texture,
-            .{ .width = self.config.width, .height = self.config.height },
+            .{ .width = self.config.width, .height = self.config.height, .cycle = true },
             self.pixels,
         );
         self.dirty = false;
@@ -511,5 +552,124 @@ test "TextureAtlas extrudes borders, computes UvRects, and uploads headlessly" {
     try dev.submit(&cmd);
 
     try std.testing.expectEqual(@as(usize, 64 * 64 * 4), dev.frameCounters().upload_bytes);
+    try std.testing.expectEqual(@as(u64, 1), dev.cycled_texture_uploads);
     try std.testing.expect(!atlas.dirty);
+}
+
+test "TextureAtlas addRegion handles duplicate names without leaking and stays consistent on OOM" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var atlas = try TextureAtlas.init(std.testing.allocator, &dev, .{
+        .width = 64,
+        .height = 64,
+        .padding = 1,
+        .extrude_border = true,
+    });
+    defer atlas.deinit(&dev);
+
+    // Adding the same name multiple times must update the name mapping without leaking old keys.
+    const id0 = (try atlas.addSolidRegion("hero", 12, 12, math.Color.red)).?;
+    const id1 = (try atlas.addSolidRegion("hero", 12, 12, math.Color.blue)).?;
+    const id2 = (try atlas.addSolidRegion("hero", 8, 8, math.Color.green)).?;
+
+    try std.testing.expect(id0 != id1 and id1 != id2);
+    try std.testing.expectEqual(@as(usize, 1), atlas.names.count());
+    try std.testing.expectEqual(@as(usize, 3), atlas.regions.items.len);
+    try std.testing.expectEqual(id2, atlas.findRegion("hero").?.id);
+    try std.testing.expect(atlas.getRegion(id0) != null);
+    try std.testing.expect(atlas.getRegion(id1) != null);
+
+    // Oversized duplicate or new name returns null without leaking or clobbering existing entry.
+    const big_pixels = try std.testing.allocator.alloc(u8, 128 * 128 * 4);
+    defer std.testing.allocator.free(big_pixels);
+    @memset(big_pixels, 255);
+
+    try std.testing.expect((try atlas.addRegion("hero", 128, 128, big_pixels)) == null);
+    try std.testing.expectEqual(id2, atlas.findRegion("hero").?.id);
+    try std.testing.expectEqual(@as(usize, 3), atlas.regions.items.len);
+
+    try std.testing.expect((try atlas.addRegion("too_big", 128, 128, big_pixels)) == null);
+    try std.testing.expect(atlas.findRegion("too_big") == null);
+    try std.testing.expectEqual(@as(usize, 1), atlas.names.count());
+
+    // Unnamed region does not touch the names map.
+    const unnamed_id = (try atlas.addSolidRegion(null, 8, 8, math.Color.white)).?;
+    try std.testing.expectEqual(@as(RegionId, 3), unnamed_id);
+    try std.testing.expectEqual(@as(usize, 1), atlas.names.count());
+
+    // Verify OOM at every allocation point in addRegion leaves regions and names consistent with zero leaks.
+    const small_pixels: [8 * 8 * 4]u8 = @splat(200);
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_idx,
+        });
+        const fail_alloc = failing.allocator();
+
+        var oom_atlas = TextureAtlas.init(fail_alloc, &dev, .{
+            .width = 64,
+            .height = 64,
+            .padding = 1,
+            .extrude_border = true,
+        }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer oom_atlas.deinit(&dev);
+
+        const res = oom_atlas.addRegion("oom_sprite", 8, 8, &small_pixels);
+        if (res) |opt_id| {
+            const added_id = opt_id.?;
+            try std.testing.expectEqual(@as(usize, 1), oom_atlas.regions.items.len);
+            try std.testing.expectEqual(@as(usize, 1), oom_atlas.names.count());
+            try std.testing.expectEqual(added_id, oom_atlas.findRegion("oom_sprite").?.id);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            // Must never append an unnamed region or insert an orphaned name on OOM.
+            try std.testing.expectEqual(@as(usize, 0), oom_atlas.regions.items.len);
+            try std.testing.expectEqual(@as(usize, 0), oom_atlas.names.count());
+            try std.testing.expect(oom_atlas.findRegion("oom_sprite") == null);
+            try std.testing.expect(!oom_atlas.dirty);
+        }
+    }
+}
+
+test "TextureAtlas blitRegionAt validates atlas bounds, overflow, and pixel buffer length" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var atlas = try TextureAtlas.init(std.testing.allocator, &dev, .{
+        .width = 32,
+        .height = 32,
+        .padding = 1,
+    });
+    defer atlas.deinit(&dev);
+
+    const valid_px: [8 * 8 * 4]u8 = @splat(0xAB);
+
+    // Out-of-bounds rect X / Y and u32 overflow must return RegionOutOfBounds without modifying atlas.
+    try std.testing.expectError(error.RegionOutOfBounds, atlas.blitRegionAt(.{ .x = 28, .y = 0, .w = 8, .h = 8 }, &valid_px, true));
+    try std.testing.expectError(error.RegionOutOfBounds, atlas.blitRegionAt(.{ .x = 0, .y = 28, .w = 8, .h = 8 }, &valid_px, true));
+    try std.testing.expectError(error.RegionOutOfBounds, atlas.blitRegionAt(.{ .x = std.math.maxInt(u32), .y = 0, .w = 2, .h = 2 }, &valid_px, false));
+    try std.testing.expect(!atlas.dirty);
+
+    // Undersized pixel buffer must return InvalidPixelBuffer without modifying atlas.
+    try std.testing.expectError(error.InvalidPixelBuffer, atlas.blitRegionAt(.{ .x = 4, .y = 4, .w = 8, .h = 8 }, valid_px[0 .. 8 * 8 * 4 - 1], true));
+    try std.testing.expect(!atlas.dirty);
+
+    // Valid blit succeeds cleanly and marks dirty.
+    try atlas.blitRegionAt(.{ .x = 4, .y = 4, .w = 8, .h = 8 }, &valid_px, true);
+    try std.testing.expect(atlas.dirty);
+    const sample_off = (4 * 32 + 4) * 4;
+    try std.testing.expectEqual(@as(u8, 0xAB), atlas.pixels[sample_off]);
 }

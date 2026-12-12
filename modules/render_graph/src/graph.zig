@@ -191,11 +191,67 @@ pub const RenderGraph = struct {
         return false;
     }
 
+    const ResourceAccess = enum {
+        read_only,
+        write_only,
+        read_write,
+    };
+
+    const ResourceTouch = struct {
+        pass_idx: u16,
+        access: ResourceAccess,
+    };
+
     fn passReadsResource(pass: GraphicsPassDesc, res: ResourceId) bool {
         for (pass.reads) |r| {
             if (r == res) return true;
         }
         return false;
+    }
+
+    fn passLoadsResource(pass: GraphicsPassDesc, res: ResourceId) bool {
+        for (pass.color_targets) |ct| {
+            if (ct.load_op == .load) {
+                if (targetToResourceId(ct.target)) |id| {
+                    if (id == res) return true;
+                }
+            }
+        }
+        if (pass.depth_target) |dt| {
+            if (dt.load_op == .load or dt.stencil_load_op == .load) {
+                if (targetToResourceId(dt.target)) |id| {
+                    if (id == res) return true;
+                }
+            }
+        }
+        if (pass.color_targets.len == 0 and pass.depth_target == null) {
+            if (pass.pass_desc) |pd| {
+                for (pd.color_attachments) |ca| {
+                    if (ca.load_op == .load and ca.target == .swapchain and res == builtin_resources.swapchain) {
+                        return true;
+                    }
+                }
+                if (pd.depth_attachment) |da| {
+                    if ((da.load_op == .load or da.stencil_load_op == .load) and da.use_default_depth and res == builtin_resources.default_depth) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    fn addUniqueEdge(
+        arena: Allocator,
+        adj: []std.ArrayList(u16),
+        in_degree: []u16,
+        from: u16,
+        to: u16,
+    ) CompileError!void {
+        if (from == to) return;
+        if (std.mem.indexOfScalar(u16, adj[from].items, to) != null) return;
+        try adj[from].append(arena, to);
+        in_degree[to] += 1;
     }
 
     fn markTransientUse(self: *RenderGraph, id: ResourceId, exec_idx: u16) void {
@@ -232,66 +288,84 @@ pub const RenderGraph = struct {
         const adj = try self.arena.alloc(std.ArrayList(u16), n);
         @memset(adj, .empty);
 
-        for (self.passes.items, 0..) |pass_a, a| {
-            for (self.passes.items, 0..) |pass_b, b| {
-                if (a == b) continue;
+        var touches: std.ArrayList(ResourceTouch) = .empty;
+        var readers: std.ArrayList(u16) = .empty;
 
-                var a_before_b = false;
+        var r_id: ResourceId = 0;
+        while (r_id < self.next_resource_id) : (r_id += 1) {
+            touches.clearRetainingCapacity();
 
-                var r_id: ResourceId = 0;
-                while (r_id < self.next_resource_id) : (r_id += 1) {
-                    const a_writes = passWritesResource(pass_a, r_id);
-                    const b_writes = passWritesResource(pass_b, r_id);
-                    const a_reads = passReadsResource(pass_a, r_id);
-                    const b_reads = passReadsResource(pass_b, r_id);
+            for (self.passes.items, 0..) |pass, idx| {
+                const writes = passWritesResource(pass, r_id);
+                const reads = passReadsResource(pass, r_id) or passLoadsResource(pass, r_id);
+                if (!writes and !reads) continue;
 
-                    // 1. Read-After-Write (RAW): A writes R, B reads R.
-                    if (a_writes and b_reads) {
-                        if (a < b) {
-                            a_before_b = true;
-                            break;
-                        } else {
-                            // B was declared before A: only treat A as B's producer if no earlier
-                            // pass w < b already wrote R (otherwise A is a later additive/in-place write).
-                            var has_earlier_writer = false;
-                            for (self.passes.items[0..b]) |prev_pass| {
-                                if (passWritesResource(prev_pass, r_id)) {
-                                    has_earlier_writer = true;
-                                    break;
-                                }
-                            }
-                            if (!has_earlier_writer) {
-                                a_before_b = true;
-                                break;
-                            }
-                        }
-                    }
+                const access: ResourceAccess = if (writes and reads)
+                    .read_write
+                else if (writes)
+                    .write_only
+                else
+                    .read_only;
 
-                    // 2. Write-After-Read (WAR): A reads an earlier version of R before B updates R.
-                    if (a < b and a_reads and b_writes) {
-                        var has_earlier_writer = false;
-                        for (self.passes.items[0..a]) |prev_pass| {
-                            if (passWritesResource(prev_pass, r_id)) {
-                                has_earlier_writer = true;
-                                break;
-                            }
-                        }
-                        if (has_earlier_writer) {
-                            a_before_b = true;
-                            break;
-                        }
-                    }
+                try touches.append(self.arena, .{
+                    .pass_idx = @intCast(idx),
+                    .access = access,
+                });
+            }
 
-                    // 3. Write-After-Write (WAW): preserve declaration order for sequential writers.
-                    if (a < b and a_writes and b_writes) {
-                        a_before_b = true;
+            if (touches.items.len <= 1) continue;
+
+            // If the first pass touching R reads it (pure consumer or in-place RMW),
+            // promote the first out-of-order producer to the front of R's timeline:
+            // - Prefer the first pure producer (`write_only`) so an early RMW pass runs
+            //   after its producer without generating a false WAW cycle.
+            // - Otherwise, if the first touch is `read_only`, promote the first `read_write` pass.
+            if (touches.items[0].access != .write_only) {
+                var promote_idx: ?usize = null;
+                for (touches.items[1..], 1..) |t, i| {
+                    if (t.access == .write_only) {
+                        promote_idx = i;
                         break;
                     }
                 }
+                if (promote_idx == null and touches.items[0].access == .read_only) {
+                    for (touches.items[1..], 1..) |t, i| {
+                        if (t.access == .read_write) {
+                            promote_idx = i;
+                            break;
+                        }
+                    }
+                }
+                if (promote_idx) |pi| {
+                    const producer = touches.items[pi];
+                    var j = pi;
+                    while (j > 0) : (j -= 1) {
+                        touches.items[j] = touches.items[j - 1];
+                    }
+                    touches.items[0] = producer;
+                }
+            }
 
-                if (a_before_b) {
-                    try adj[a].append(self.arena, @intCast(b));
-                    in_degree[b] += 1;
+            readers.clearRetainingCapacity();
+            var last_writer: ?u16 = null;
+            for (touches.items) |entry| {
+                switch (entry.access) {
+                    .read_only => {
+                        if (last_writer) |w| {
+                            try addUniqueEdge(self.arena, adj, in_degree, w, entry.pass_idx);
+                        }
+                        try readers.append(self.arena, entry.pass_idx);
+                    },
+                    .write_only, .read_write => {
+                        for (readers.items) |r| {
+                            try addUniqueEdge(self.arena, adj, in_degree, r, entry.pass_idx);
+                        }
+                        readers.clearRetainingCapacity();
+                        if (last_writer) |w| {
+                            try addUniqueEdge(self.arena, adj, in_degree, w, entry.pass_idx);
+                        }
+                        last_writer = entry.pass_idx;
+                    },
                 }
             }
         }
@@ -357,11 +431,12 @@ pub const RenderGraph = struct {
         profiler: ?*core.Profiler,
         io: ?core.Io,
     ) !void {
-        var color_buf: [4]rhi.ColorAttachment = undefined;
+        var color_buf: [rhi.max_color_targets]rhi.ColorAttachment = undefined;
         var depth_buf: rhi.DepthAttachment = .{};
 
         const resolved_desc: rhi.RenderPassDesc = if (pass.color_targets.len > 0 or pass.depth_target != null) blk: {
-            const count = @min(pass.color_targets.len, color_buf.len);
+            if (pass.color_targets.len > color_buf.len) return rhi.Error.PassFailed;
+            const count = pass.color_targets.len;
             for (0..count) |i| {
                 const ct = pass.color_targets[i];
                 color_buf[i] = .{
@@ -676,4 +751,135 @@ test "RenderGraph aliases disjoint transient targets and executes MSAA resolve" 
     try std.testing.expectEqual(@as(u32, 4), stats.physical_textures_used);
     try std.testing.expectEqual(@as(u32, 1), stats.aliased_count);
     try std.testing.expect(graph.resolveTexture(temp_a).?.eql(graph.resolveTexture(temp_b).?));
+}
+
+test "RenderGraph schedules out-of-order in-place read+write passes after producer without false cycle" {
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const dummy_att = [_]rhi.ColorAttachment{.{}};
+    const noop = struct {
+        fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
+    }.run;
+
+    // 1. Explicit RMW pass (reads + writes R) declared BEFORE pure producer (writes R) -> [1, 0].
+    {
+        arena_state.reset();
+        var g = RenderGraph.init(arena_state.allocator());
+        const res = g.declareResource();
+        _ = try g.addGraphicsPass(.{
+            .name = "overlay_rmw",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .reads = &.{res},
+            .writes = &.{res},
+            .execute = noop,
+        });
+        _ = try g.addGraphicsPass(.{
+            .name = "producer",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .writes = &.{res},
+            .execute = noop,
+        });
+        try g.compile();
+        try std.testing.expectEqualSlices(u16, &.{ 1, 0 }, g.execution_order.items);
+    }
+
+    // 2. Multiple RMW passes declared before pure producer -> [2, 0, 1] preserving RMW order.
+    {
+        arena_state.reset();
+        var g = RenderGraph.init(arena_state.allocator());
+        const res = g.declareResource();
+        _ = try g.addGraphicsPass(.{
+            .name = "rmw_1",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .reads = &.{res},
+            .writes = &.{res},
+            .execute = noop,
+        });
+        _ = try g.addGraphicsPass(.{
+            .name = "rmw_2",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .reads = &.{res},
+            .writes = &.{res},
+            .execute = noop,
+        });
+        _ = try g.addGraphicsPass(.{
+            .name = "producer",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .writes = &.{res},
+            .execute = noop,
+        });
+        try g.compile();
+        try std.testing.expectEqualSlices(u16, &.{ 2, 0, 1 }, g.execution_order.items);
+    }
+
+    // 3. Implicit load_op = .load color target declared before load_op = .clear producer -> [1, 0].
+    {
+        arena_state.reset();
+        var g = RenderGraph.init(arena_state.allocator());
+        const rt = try g.createTransientTexture("hdr_rt", .{
+            .width = 128,
+            .height = 128,
+            .format = .rgba16_float,
+            .usage = .{ .color_target = true, .sampler = true },
+        });
+        _ = try g.addGraphicsPass(.{
+            .name = "additive_overlay",
+            .color_targets = &.{.{ .target = .{ .transient = rt }, .load_op = .load, .store_op = .store }},
+            .execute = noop,
+        });
+        _ = try g.addGraphicsPass(.{
+            .name = "base_scene",
+            .color_targets = &.{.{ .target = .{ .transient = rt }, .load_op = .clear, .store_op = .store }},
+            .execute = noop,
+        });
+        try g.compile();
+        try std.testing.expectEqualSlices(u16, &.{ 1, 0 }, g.execution_order.items);
+    }
+
+    // 4. Two in-place RMW passes with no pure producer preserve declaration order [0, 1].
+    {
+        arena_state.reset();
+        var g = RenderGraph.init(arena_state.allocator());
+        const res = g.declareResource();
+        _ = try g.addGraphicsPass(.{
+            .name = "rmw_a",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .reads = &.{res},
+            .writes = &.{res},
+            .execute = noop,
+        });
+        _ = try g.addGraphicsPass(.{
+            .name = "rmw_b",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .reads = &.{res},
+            .writes = &.{res},
+            .execute = noop,
+        });
+        try g.compile();
+        try std.testing.expectEqualSlices(u16, &.{ 0, 1 }, g.execution_order.items);
+    }
+
+    // 5. Genuine cross-resource cycle involving an RMW pass must still fail with CyclicDependency.
+    {
+        arena_state.reset();
+        var g = RenderGraph.init(arena_state.allocator());
+        const res_a = g.declareResource();
+        const res_b = g.declareResource();
+        _ = try g.addGraphicsPass(.{
+            .name = "p0_rmw_a_writes_b",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .reads = &.{res_a},
+            .writes = &.{ res_a, res_b },
+            .execute = noop,
+        });
+        _ = try g.addGraphicsPass(.{
+            .name = "p1_writes_a_reads_b",
+            .pass_desc = .{ .color_attachments = &dummy_att },
+            .reads = &.{res_b},
+            .writes = &.{res_a},
+            .execute = noop,
+        });
+        try std.testing.expectError(CompileError.CyclicDependency, g.compile());
+    }
 }

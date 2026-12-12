@@ -11,11 +11,16 @@ const Camera3D = @import("camera3d.zig").Camera3D;
 const MeshTag = struct {};
 pub const MeshHandle = core.Handle(MeshTag);
 
-/// Vertex stage uniform payload (128 bytes, std140 aligned).
+/// Vertex stage uniform payload (192 bytes, std140 aligned).
 pub const VertexUniform3D = extern struct {
     mvp: math.Mat4,
     model: math.Mat4,
+    normal_matrix: math.Mat4,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(VertexUniform3D) == 192);
+}
 
 /// Fragment stage uniform payload (48 bytes, std140 aligned).
 pub const FragmentUniform3D = extern struct {
@@ -109,50 +114,67 @@ pub const Render3D = struct {
             return;
         }
         device.waitIdle();
+        if (self.vs.isValid() and self.fs.isValid()) {
+            const new_pipe = try buildPipeline(device, self.vs, self.fs, color_format, depth_format, sample_count);
+            if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
+            self.pipeline = new_pipe;
+        }
         self.target_color_format = color_format;
         self.target_depth_format = depth_format;
         self.target_sample_count = sample_count;
-        if (self.vs.isValid() and self.fs.isValid()) {
-            try self.rebuildPipeline(device);
-        }
     }
 
     pub fn setShaders(self: *Render3D, device: *rhi.Device, bundle: ShaderBundle) !void {
-        if (self.pipeline.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline);
-            self.pipeline = .invalid;
-        }
+        const new_vs = try device.createShader(bundle.vertex);
+        errdefer device.destroyShader(new_vs);
+
+        const new_fs = try device.createShader(bundle.fragment);
+        errdefer device.destroyShader(new_fs);
+
+        const new_pipe = try buildPipeline(
+            device,
+            new_vs,
+            new_fs,
+            self.target_color_format,
+            self.target_depth_format,
+            self.target_sample_count,
+        );
+
+        if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
         if (self.vs.isValid()) device.destroyShader(self.vs);
         if (self.fs.isValid()) device.destroyShader(self.fs);
 
-        self.vs = try device.createShader(bundle.vertex);
-        self.fs = try device.createShader(bundle.fragment);
-        try self.rebuildPipeline(device);
+        self.vs = new_vs;
+        self.fs = new_fs;
+        self.pipeline = new_pipe;
     }
 
-    fn rebuildPipeline(self: *Render3D, device: *rhi.Device) !void {
-        if (self.pipeline.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline);
-            self.pipeline = .invalid;
-        }
+    fn buildPipeline(
+        device: *rhi.Device,
+        vs: rhi.ShaderHandle,
+        fs: rhi.ShaderHandle,
+        color_format: rhi.TextureFormat,
+        depth_format: rhi.TextureFormat,
+        sample_count: rhi.SampleCount,
+    ) !rhi.PipelineHandle {
         const vb_layouts = [_]rhi.VertexBufferLayout{
             .{ .slot = 0, .stride = @sizeOf(mesh_mod.VertexPBR), .input_rate = .vertex },
         };
 
-        self.pipeline = try device.createGraphicsPipeline(.{
-            .vertex_shader = self.vs,
-            .fragment_shader = self.fs,
+        return device.createGraphicsPipeline(.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
             .vertex_buffers = &vb_layouts,
             .vertex_attributes = &vertex_attributes,
             .topology = .triangle_list,
             .cull_mode = .back,
             .front_face = .ccw,
-            .sample_count = self.target_sample_count,
+            .sample_count = sample_count,
             .depth_test = true,
             .depth_write = true,
             .depth_compare = .less,
-            .color_format = self.target_color_format,
-            .depth_format = self.target_depth_format,
+            .color_format = color_format,
+            .depth_format = depth_format,
             .blend_mode = .opaque_solid,
             .label = "render3d.basic_lit_pipeline",
         });
@@ -173,9 +195,18 @@ pub const Render3D = struct {
         self.meshes.deinit(self.gpa);
         self.draws.deinit(self.gpa);
 
-        if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
-        if (self.vs.isValid()) device.destroyShader(self.vs);
-        if (self.fs.isValid()) device.destroyShader(self.fs);
+        if (self.pipeline.isValid()) {
+            device.destroyGraphicsPipeline(self.pipeline);
+            self.pipeline = .invalid;
+        }
+        if (self.vs.isValid()) {
+            device.destroyShader(self.vs);
+            self.vs = .invalid;
+        }
+        if (self.fs.isValid()) {
+            device.destroyShader(self.fs);
+            self.fs = .invalid;
+        }
     }
 
     /// Creates a GPU mesh from owned `MeshData` (taking ownership until uploaded in the next CopyPass).
@@ -261,15 +292,30 @@ pub const Render3D = struct {
     pub fn uploadPending(self: *Render3D, copy_pass: *rhi.CopyPass) !void {
         if (self.pending_uploads.items.len == 0) return;
 
+        var processed: usize = 0;
+        defer if (processed > 0) {
+            const remaining = self.pending_uploads.items.len - processed;
+            if (remaining == 0) {
+                self.pending_uploads.clearRetainingCapacity();
+            } else {
+                std.mem.copyForwards(
+                    PendingUpload,
+                    self.pending_uploads.items[0..remaining],
+                    self.pending_uploads.items[processed..],
+                );
+                self.pending_uploads.items.len = remaining;
+            }
+        };
+
         for (self.pending_uploads.items) |*item| {
-            defer item.data.deinit(self.gpa);
             if (self.meshes.get(item.mesh)) |m| {
                 try copy_pass.uploadBuffer(m.vertex_buffer, 0, std.mem.sliceAsBytes(item.data.vertices));
                 try copy_pass.uploadBuffer(m.index_buffer, 0, std.mem.sliceAsBytes(item.data.indices));
                 m.uploaded = true;
             }
+            item.data.deinit(self.gpa);
+            processed += 1;
         }
-        self.pending_uploads.clearRetainingCapacity();
     }
 
     /// Frustum-culls queued draws and sorts survivors by mesh handle to minimize buffer rebinds.
@@ -320,6 +366,7 @@ pub const Render3D = struct {
             const v_uniform: VertexUniform3D = .{
                 .mvp = vp.mul(item.model),
                 .model = item.model,
+                .normal_matrix = item.model.normalMatrix(),
             };
             const f_uniform: FragmentUniform3D = .{
                 .base_color = item.color,
@@ -373,4 +420,163 @@ test "Render3D uploads meshes, culls off-screen draws, and submits visible geome
     const stats = dev.frameCounters();
     try std.testing.expectEqual(@as(u32, 1), stats.draw_calls);
     try std.testing.expectEqual(@as(u32, 12), stats.triangles);
+}
+
+test "Render3D uploadPending preserves pending data and avoids corruption after partial upload error" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    // Case 1: item 0 succeeds, item 1 fails on index buffer upload after vertex buffer succeeds,
+    // item 2 is unattempted. Next frame must retry items 1 and 2 with full data without re-uploading item 0.
+    {
+        var r3d = try Render3D.init(std.testing.allocator, &dev, null);
+        defer r3d.deinit(&dev);
+
+        const cube = try r3d.createCubeMesh(&dev, 1.0);
+        const plane = try r3d.createPlaneMesh(&dev, 4.0, 4.0);
+        const sphere = try r3d.createSphereMesh(&dev, 1.0, 4, 6);
+
+        const plane_mesh = r3d.meshes.get(plane).?;
+        const plane_ib_rec = dev.buffers.get(plane_mesh.index_buffer).?;
+        const orig_plane_ib_size = plane_ib_rec.size;
+
+        const cube_bytes = 24 * @sizeOf(mesh_mod.VertexPBR) + 36 * @sizeOf(u32);
+        const plane_vb_bytes = 4 * @sizeOf(mesh_mod.VertexPBR);
+        const plane_ib_bytes = 6 * @sizeOf(u32);
+        const sphere_bytes = (4 + 1) * (6 + 1) * @sizeOf(mesh_mod.VertexPBR) + 4 * 6 * 6 * @sizeOf(u32);
+
+        // Induce UploadFailed on plane's index buffer upload.
+        plane_ib_rec.size = 4;
+
+        dev.resetFrameCounters();
+        var cmd1 = try dev.beginCommandBuffer();
+        var cp1 = try dev.beginCopyPass(&cmd1);
+        try std.testing.expectError(rhi.Error.UploadFailed, r3d.uploadPending(&cp1));
+        cp1.end();
+        try dev.submit(&cmd1);
+
+        // Cube completed and was removed; plane & sphere remain intact and un-uploaded.
+        try std.testing.expectEqual(cube_bytes + plane_vb_bytes, dev.frameCounters().upload_bytes);
+        try std.testing.expect(r3d.meshes.getConst(cube).?.uploaded);
+        try std.testing.expect(!r3d.meshes.getConst(plane).?.uploaded);
+        try std.testing.expect(!r3d.meshes.getConst(sphere).?.uploaded);
+        try std.testing.expectEqual(@as(usize, 2), r3d.pending_uploads.items.len);
+        try std.testing.expect(r3d.pending_uploads.items[0].mesh.eql(plane));
+        try std.testing.expectEqual(@as(usize, 4), r3d.pending_uploads.items[0].data.vertices.len);
+        try std.testing.expectEqual(@as(usize, 6), r3d.pending_uploads.items[0].data.indices.len);
+        try std.testing.expect(r3d.pending_uploads.items[1].mesh.eql(sphere));
+        try std.testing.expect(r3d.pending_uploads.items[1].data.vertices.len > 0);
+        try std.testing.expect(r3d.pending_uploads.items[1].data.indices.len > 0);
+
+        // Resolve transient error and retry on the next frame.
+        plane_ib_rec.size = orig_plane_ib_size;
+
+        dev.resetFrameCounters();
+        var cmd2 = try dev.beginCommandBuffer();
+        var cp2 = try dev.beginCopyPass(&cmd2);
+        try r3d.uploadPending(&cp2);
+        cp2.end();
+        try dev.submit(&cmd2);
+
+        try std.testing.expectEqual(@as(usize, 0), r3d.pending_uploads.items.len);
+        try std.testing.expect(r3d.meshes.getConst(plane).?.uploaded);
+        try std.testing.expect(r3d.meshes.getConst(sphere).?.uploaded);
+        try std.testing.expectEqual(plane_vb_bytes + plane_ib_bytes + sphere_bytes, dev.frameCounters().upload_bytes);
+    }
+
+    // Case 2: first item fails (processed == 0), then is destroyed before retry; remaining item uploads cleanly.
+    {
+        var r3d = try Render3D.init(std.testing.allocator, &dev, null);
+        defer r3d.deinit(&dev);
+
+        const m0 = try r3d.createCubeMesh(&dev, 1.0);
+        const m1 = try r3d.createPlaneMesh(&dev, 2.0, 2.0);
+        const m0_vb_rec = dev.buffers.get(r3d.meshes.get(m0).?.vertex_buffer).?;
+        m0_vb_rec.size = 4;
+
+        var cmd1 = try dev.beginCommandBuffer();
+        var cp1 = try dev.beginCopyPass(&cmd1);
+        try std.testing.expectError(rhi.Error.UploadFailed, r3d.uploadPending(&cp1));
+        cp1.end();
+        dev.cancel(&cmd1);
+
+        try std.testing.expectEqual(@as(usize, 2), r3d.pending_uploads.items.len);
+        try std.testing.expect(!r3d.meshes.getConst(m0).?.uploaded);
+        try std.testing.expect(!r3d.meshes.getConst(m1).?.uploaded);
+
+        r3d.destroyMesh(&dev, m0);
+
+        dev.resetFrameCounters();
+        var cmd2 = try dev.beginCommandBuffer();
+        var cp2 = try dev.beginCopyPass(&cmd2);
+        try r3d.uploadPending(&cp2);
+        cp2.end();
+        try dev.submit(&cmd2);
+
+        try std.testing.expectEqual(@as(usize, 0), r3d.pending_uploads.items.len);
+        try std.testing.expect(r3d.meshes.getConst(m1).?.uploaded);
+        try std.testing.expectEqual(4 * @sizeOf(mesh_mod.VertexPBR) + 6 * @sizeOf(u32), dev.frameCounters().upload_bytes);
+    }
+
+    // Case 3: partial upload error immediately followed by deinit (no double-free or leak).
+    {
+        var r3d = try Render3D.init(std.testing.allocator, &dev, null);
+        defer r3d.deinit(&dev);
+
+        _ = try r3d.createCubeMesh(&dev, 1.0);
+        const m1 = try r3d.createPlaneMesh(&dev, 2.0, 2.0);
+        dev.buffers.get(r3d.meshes.get(m1).?.vertex_buffer).?.size = 4;
+
+        var cmd = try dev.beginCommandBuffer();
+        var cp = try dev.beginCopyPass(&cmd);
+        try std.testing.expectError(rhi.Error.UploadFailed, r3d.uploadPending(&cp));
+        cp.end();
+        dev.cancel(&cmd);
+
+        try std.testing.expectEqual(@as(usize, 1), r3d.pending_uploads.items.len);
+    }
+}
+
+test "Render3D preserves valid GPU handles on shader reload and configureTarget failures" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const good_bundle: ShaderBundle = .{
+        .vertex = .{ .stage = .vertex, .spirv = "vs3d" },
+        .fragment = .{ .stage = .fragment, .spirv = "fs3d" },
+    };
+
+    var r3d = try Render3D.init(std.testing.allocator, &dev, good_bundle);
+    defer r3d.deinit(&dev);
+
+    const orig_vs = r3d.vs;
+    const orig_fs = r3d.fs;
+    const orig_pipe = r3d.pipeline;
+    const orig_fmt = r3d.target_color_format;
+
+    // setShaders failure on fragment stage keeps prior valid shaders & pipeline intact.
+    try std.testing.expectError(rhi.Error.UnsupportedShaderFormat, r3d.setShaders(&dev, .{
+        .vertex = .{ .stage = .vertex, .spirv = "vs3d_v2" },
+        .fragment = .{ .stage = .fragment },
+    }));
+    try std.testing.expect(r3d.vs.eql(orig_vs) and dev.shaders.isValid(r3d.vs));
+    try std.testing.expect(r3d.fs.eql(orig_fs) and dev.shaders.isValid(r3d.fs));
+    try std.testing.expect(r3d.pipeline.eql(orig_pipe) and dev.pipelines.isValid(r3d.pipeline));
+    try std.testing.expectEqual(@as(u32, 2), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 1), dev.pipelines.live_count);
+
+    // configureTarget pipeline failure preserves previous target format and valid pipeline.
+    dev.fail_pipeline_create_countdown = 1;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, r3d.configureTarget(&dev, .rgba16_float, .d24_unorm_s8_uint, .x4));
+    try std.testing.expectEqual(orig_fmt, r3d.target_color_format);
+    try std.testing.expect(r3d.pipeline.eql(orig_pipe) and dev.pipelines.isValid(r3d.pipeline));
+    try std.testing.expectEqual(@as(u32, 1), dev.pipelines.live_count);
 }

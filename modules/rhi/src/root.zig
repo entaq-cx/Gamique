@@ -23,6 +23,7 @@ pub const PresentMode = types.PresentMode;
 pub const DeviceConfig = types.DeviceConfig;
 pub const ShaderStage = types.ShaderStage;
 pub const ShaderFormat = types.ShaderFormat;
+pub const ShaderFormatMask = types.ShaderFormatMask;
 pub const ShaderDesc = types.ShaderDesc;
 pub const BufferUsage = types.BufferUsage;
 pub const BufferDesc = types.BufferDesc;
@@ -48,6 +49,10 @@ pub const CompareOp = types.CompareOp;
 pub const StencilOp = types.StencilOp;
 pub const StencilOpState = types.StencilOpState;
 pub const BlendMode = types.BlendMode;
+pub const max_color_targets = types.max_color_targets;
+pub const max_vertex_buffers = types.max_vertex_buffers;
+pub const max_vertex_attributes = types.max_vertex_attributes;
+pub const ColorTargetDesc = types.ColorTargetDesc;
 pub const GraphicsPipelineDesc = types.GraphicsPipelineDesc;
 pub const LoadOp = types.LoadOp;
 pub const StoreOp = types.StoreOp;
@@ -86,6 +91,7 @@ pub const RenderPass = ActiveBackend.RenderPass;
 test {
     _ = types;
     _ = backend_null;
+    _ = backend_sdl3;
     _ = shader_reflection;
     _ = shader_hot_reload;
 }

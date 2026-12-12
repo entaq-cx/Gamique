@@ -76,10 +76,24 @@ pub const DebugDraw = struct {
 
     pub fn deinit(self: *DebugDraw, device: *rhi.Device) void {
         self.destroyPipelines(device);
-        if (self.vs.isValid()) device.destroyShader(self.vs);
-        if (self.fs.isValid()) device.destroyShader(self.fs);
-        if (self.vb_2d.isValid()) device.destroyBuffer(self.vb_2d);
-        if (self.vb_3d.isValid()) device.destroyBuffer(self.vb_3d);
+        if (self.vs.isValid()) {
+            device.destroyShader(self.vs);
+            self.vs = .invalid;
+        }
+        if (self.fs.isValid()) {
+            device.destroyShader(self.fs);
+            self.fs = .invalid;
+        }
+        if (self.vb_2d.isValid()) {
+            device.destroyBuffer(self.vb_2d);
+            self.vb_2d = .invalid;
+            self.cap_2d = 0;
+        }
+        if (self.vb_3d.isValid()) {
+            device.destroyBuffer(self.vb_3d);
+            self.vb_3d = .invalid;
+            self.cap_3d = 0;
+        }
 
         self.verts_2d.deinit(self.gpa);
         self.verts_3d.deinit(self.gpa);
@@ -97,13 +111,63 @@ pub const DebugDraw = struct {
     }
 
     pub fn setShaders(self: *DebugDraw, device: *rhi.Device, bundle: ShaderBundle) !void {
+        const new_vs = try device.createShader(bundle.vertex);
+        errdefer device.destroyShader(new_vs);
+
+        const new_fs = try device.createShader(bundle.fragment);
+        errdefer device.destroyShader(new_fs);
+
+        const new_p2d = try buildPipeline2D(
+            device,
+            new_vs,
+            new_fs,
+            self.target_2d_color_format,
+            self.target_2d_depth_format,
+            self.target_2d_sample_count,
+        );
+        errdefer device.destroyGraphicsPipeline(new_p2d);
+
+        const new_p3d = try buildPipeline3D(
+            device,
+            new_vs,
+            new_fs,
+            self.target_3d_color_format,
+            self.target_3d_depth_format,
+            self.target_3d_sample_count,
+        );
+
         self.destroyPipelines(device);
         if (self.vs.isValid()) device.destroyShader(self.vs);
         if (self.fs.isValid()) device.destroyShader(self.fs);
 
-        self.vs = try device.createShader(bundle.vertex);
-        self.fs = try device.createShader(bundle.fragment);
-        try self.rebuildPipelines(device);
+        self.vs = new_vs;
+        self.fs = new_fs;
+        self.pipeline_2d = new_p2d;
+        self.pipeline_3d = new_p3d;
+    }
+
+    pub fn configure2DTarget(
+        self: *DebugDraw,
+        device: *rhi.Device,
+        color_format: rhi.TextureFormat,
+        depth_format: ?rhi.TextureFormat,
+        sample_count: rhi.SampleCount,
+    ) !void {
+        if (color_format == self.target_2d_color_format and
+            depth_format == self.target_2d_depth_format and
+            sample_count == self.target_2d_sample_count)
+        {
+            return;
+        }
+        device.waitIdle();
+        if (self.vs.isValid() and self.fs.isValid()) {
+            const new_p2d = try buildPipeline2D(device, self.vs, self.fs, color_format, depth_format, sample_count);
+            if (self.pipeline_2d.isValid()) device.destroyGraphicsPipeline(self.pipeline_2d);
+            self.pipeline_2d = new_p2d;
+        }
+        self.target_2d_color_format = color_format;
+        self.target_2d_depth_format = depth_format;
+        self.target_2d_sample_count = sample_count;
     }
 
     pub fn configure3DTarget(
@@ -120,49 +184,68 @@ pub const DebugDraw = struct {
             return;
         }
         device.waitIdle();
+        if (self.vs.isValid() and self.fs.isValid()) {
+            const new_p3d = try buildPipeline3D(device, self.vs, self.fs, color_format, depth_format, sample_count);
+            if (self.pipeline_3d.isValid()) device.destroyGraphicsPipeline(self.pipeline_3d);
+            self.pipeline_3d = new_p3d;
+        }
         self.target_3d_color_format = color_format;
         self.target_3d_depth_format = depth_format;
         self.target_3d_sample_count = sample_count;
-        if (self.vs.isValid() and self.fs.isValid()) {
-            try self.rebuildPipelines(device);
-        }
     }
 
-    fn rebuildPipelines(self: *DebugDraw, device: *rhi.Device) !void {
-        self.destroyPipelines(device);
+    fn buildPipeline2D(
+        device: *rhi.Device,
+        vs: rhi.ShaderHandle,
+        fs: rhi.ShaderHandle,
+        color_format: rhi.TextureFormat,
+        depth_format: ?rhi.TextureFormat,
+        sample_count: rhi.SampleCount,
+    ) !rhi.PipelineHandle {
         const vb_layouts = [_]rhi.VertexBufferLayout{
             .{ .slot = 0, .stride = @sizeOf(DebugVertex), .input_rate = .vertex },
         };
-
-        self.pipeline_2d = try device.createGraphicsPipeline(.{
-            .vertex_shader = self.vs,
-            .fragment_shader = self.fs,
+        return device.createGraphicsPipeline(.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
             .vertex_buffers = &vb_layouts,
             .vertex_attributes = &vertex_attributes,
             .topology = .line_list,
             .cull_mode = .none,
-            .sample_count = self.target_2d_sample_count,
+            .sample_count = sample_count,
             .depth_test = false,
             .depth_write = false,
-            .color_format = self.target_2d_color_format,
-            .depth_format = self.target_2d_depth_format,
+            .color_format = color_format,
+            .depth_format = depth_format,
             .blend_mode = .alpha_blend,
             .label = "debug_draw.pipeline_2d",
         });
+    }
 
-        self.pipeline_3d = try device.createGraphicsPipeline(.{
-            .vertex_shader = self.vs,
-            .fragment_shader = self.fs,
+    fn buildPipeline3D(
+        device: *rhi.Device,
+        vs: rhi.ShaderHandle,
+        fs: rhi.ShaderHandle,
+        color_format: rhi.TextureFormat,
+        depth_format: rhi.TextureFormat,
+        sample_count: rhi.SampleCount,
+    ) !rhi.PipelineHandle {
+        const vb_layouts = [_]rhi.VertexBufferLayout{
+            .{ .slot = 0, .stride = @sizeOf(DebugVertex), .input_rate = .vertex },
+        };
+        return device.createGraphicsPipeline(.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
             .vertex_buffers = &vb_layouts,
             .vertex_attributes = &vertex_attributes,
             .topology = .line_list,
             .cull_mode = .none,
-            .sample_count = self.target_3d_sample_count,
+            .sample_count = sample_count,
             .depth_test = true,
             .depth_write = false,
             .depth_compare = .less_or_equal,
-            .color_format = self.target_3d_color_format,
-            .depth_format = self.target_3d_depth_format,
+            .color_format = color_format,
+            .depth_format = depth_format,
             .blend_mode = .alpha_blend,
             .label = "debug_draw.pipeline_3d",
         });
@@ -170,25 +253,31 @@ pub const DebugDraw = struct {
 
     fn ensureBuffer2D(self: *DebugDraw, device: *rhi.Device, needed: u32) !void {
         if (needed <= self.cap_2d) return;
-        const new_cap = @max(needed, @max(self.cap_2d * 2, 2048));
-        if (self.vb_2d.isValid()) device.destroyBuffer(self.vb_2d);
-        self.vb_2d = try device.createBuffer(.{
-            .size = new_cap * @sizeOf(DebugVertex),
+        const doubled = std.math.mul(u32, self.cap_2d, 2) catch needed;
+        const new_cap = @max(needed, @max(doubled, 2048));
+        const byte_size = std.math.mul(u32, new_cap, @sizeOf(DebugVertex)) catch return rhi.Error.ResourceCreationFailed;
+        const new_vb = try device.createBuffer(.{
+            .size = byte_size,
             .usage = .{ .vertex = true },
             .label = "debug_draw.vb_2d",
         });
+        if (self.vb_2d.isValid()) device.destroyBuffer(self.vb_2d);
+        self.vb_2d = new_vb;
         self.cap_2d = new_cap;
     }
 
     fn ensureBuffer3D(self: *DebugDraw, device: *rhi.Device, needed: u32) !void {
         if (needed <= self.cap_3d) return;
-        const new_cap = @max(needed, @max(self.cap_3d * 2, 2048));
-        if (self.vb_3d.isValid()) device.destroyBuffer(self.vb_3d);
-        self.vb_3d = try device.createBuffer(.{
-            .size = new_cap * @sizeOf(DebugVertex),
+        const doubled = std.math.mul(u32, self.cap_3d, 2) catch needed;
+        const new_cap = @max(needed, @max(doubled, 2048));
+        const byte_size = std.math.mul(u32, new_cap, @sizeOf(DebugVertex)) catch return rhi.Error.ResourceCreationFailed;
+        const new_vb = try device.createBuffer(.{
+            .size = byte_size,
             .usage = .{ .vertex = true },
             .label = "debug_draw.vb_3d",
         });
+        if (self.vb_3d.isValid()) device.destroyBuffer(self.vb_3d);
+        self.vb_3d = new_vb;
         self.cap_3d = new_cap;
     }
 
@@ -218,8 +307,10 @@ pub const DebugDraw = struct {
     // -----------------------------------------------------------------------
 
     pub fn line2D(self: *DebugDraw, a: math.Vec2, b: math.Vec2, color: math.Color) void {
-        self.verts_2d.append(self.gpa, .{ .pos = .{ a.x, a.y, 0.0 }, .color = color }) catch return;
-        self.verts_2d.append(self.gpa, .{ .pos = .{ b.x, b.y, 0.0 }, .color = color }) catch {};
+        self.verts_2d.appendSlice(self.gpa, &.{
+            .{ .pos = .{ a.x, a.y, 0.0 }, .color = color },
+            .{ .pos = .{ b.x, b.y, 0.0 }, .color = color },
+        }) catch return;
     }
 
     pub fn rect2D(self: *DebugDraw, rect: math.Rect, color: math.Color) void {
@@ -324,8 +415,10 @@ pub const DebugDraw = struct {
     // -----------------------------------------------------------------------
 
     pub fn line3D(self: *DebugDraw, a: math.Vec3, b: math.Vec3, color: math.Color) void {
-        self.verts_3d.append(self.gpa, .{ .pos = a.toArray(), .color = color }) catch return;
-        self.verts_3d.append(self.gpa, .{ .pos = b.toArray(), .color = color }) catch {};
+        self.verts_3d.appendSlice(self.gpa, &.{
+            .{ .pos = a.toArray(), .color = color },
+            .{ .pos = b.toArray(), .color = color },
+        }) catch return;
     }
 
     pub fn box3D(self: *DebugDraw, box: math.Aabb, color: math.Color) void {
@@ -467,11 +560,11 @@ pub const DebugDraw = struct {
     pub fn upload(self: *DebugDraw, device: *rhi.Device, copy_pass: *rhi.CopyPass) !void {
         if (self.verts_2d.items.len > 0) {
             try self.ensureBuffer2D(device, @intCast(self.verts_2d.items.len));
-            try copy_pass.uploadBuffer(self.vb_2d, 0, std.mem.sliceAsBytes(self.verts_2d.items));
+            try copy_pass.uploadBufferWithCycle(self.vb_2d, 0, std.mem.sliceAsBytes(self.verts_2d.items), true);
         }
         if (self.verts_3d.items.len > 0) {
             try self.ensureBuffer3D(device, @intCast(self.verts_3d.items.len));
-            try copy_pass.uploadBuffer(self.vb_3d, 0, std.mem.sliceAsBytes(self.verts_3d.items));
+            try copy_pass.uploadBufferWithCycle(self.vb_3d, 0, std.mem.sliceAsBytes(self.verts_3d.items), true);
         }
     }
 
@@ -570,4 +663,113 @@ test "DebugDraw emits exact line counts for 2D/3D primitives and frustum3D" {
     try dev.submit(&cmd);
 
     try std.testing.expectEqual(@as(u32, 2), dev.frameCounters().draw_calls);
+}
+
+test "DebugDraw preserves valid GPU handles on buffer growth and shader reload failures" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const good_bundle: ShaderBundle = .{
+        .vertex = .{ .stage = .vertex, .spirv = "vs" },
+        .fragment = .{ .stage = .fragment, .spirv = "fs" },
+    };
+
+    var dd = try DebugDraw.init(std.testing.allocator, &dev, good_bundle);
+    defer dd.deinit(&dev);
+
+    const orig_vb2d = dd.vb_2d;
+    const orig_cap2d = dd.cap_2d;
+    const orig_vb3d = dd.vb_3d;
+    const orig_cap3d = dd.cap_3d;
+    const orig_vs = dd.vs;
+    const orig_fs = dd.fs;
+    const orig_p2d = dd.pipeline_2d;
+    const orig_p3d = dd.pipeline_3d;
+
+    // 2D & 3D buffer growth failures preserve prior valid handles and capacities.
+    dev.fail_next_buffer_create = true;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, dd.ensureBuffer2D(&dev, orig_cap2d + 512));
+    try std.testing.expect(dd.vb_2d.eql(orig_vb2d) and dev.buffers.isValid(dd.vb_2d));
+    try std.testing.expectEqual(orig_cap2d, dd.cap_2d);
+
+    dev.fail_next_buffer_create = true;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, dd.ensureBuffer3D(&dev, orig_cap3d + 512));
+    try std.testing.expect(dd.vb_3d.eql(orig_vb3d) and dev.buffers.isValid(dd.vb_3d));
+    try std.testing.expectEqual(orig_cap3d, dd.cap_3d);
+
+    // Partial setShaders failure (fragment shader fails, or 2nd pipeline fails) keeps everything intact.
+    try std.testing.expectError(rhi.Error.UnsupportedShaderFormat, dd.setShaders(&dev, .{
+        .vertex = .{ .stage = .vertex, .spirv = "vs2" },
+        .fragment = .{ .stage = .fragment },
+    }));
+    try std.testing.expect(dd.vs.eql(orig_vs) and dev.shaders.isValid(dd.vs));
+    try std.testing.expect(dd.fs.eql(orig_fs) and dev.shaders.isValid(dd.fs));
+    try std.testing.expectEqual(@as(u32, 2), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 2), dev.pipelines.live_count);
+
+    dev.fail_pipeline_create_countdown = 2;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, dd.setShaders(&dev, good_bundle));
+    try std.testing.expect(dd.pipeline_2d.eql(orig_p2d) and dev.pipelines.isValid(dd.pipeline_2d));
+    try std.testing.expect(dd.pipeline_3d.eql(orig_p3d) and dev.pipelines.isValid(dd.pipeline_3d));
+    try std.testing.expectEqual(@as(u32, 2), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 2), dev.pipelines.live_count);
+}
+
+test "DebugDraw configure2DTarget rebuilds pipeline safely and line2D/line3D keep even vertex counts on OOM" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const good_bundle: ShaderBundle = .{
+        .vertex = .{ .stage = .vertex, .spirv = "vs" },
+        .fragment = .{ .stage = .fragment, .spirv = "fs" },
+    };
+
+    var dd = try DebugDraw.init(std.testing.allocator, &dev, good_bundle);
+    defer dd.deinit(&dev);
+
+    // 1. configure2DTarget preserves valid state on failure and succeeds on valid rebuild.
+    const orig_p2d = dd.pipeline_2d;
+    const orig_fmt = dd.target_2d_color_format;
+    dev.fail_pipeline_create_countdown = 1;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, dd.configure2DTarget(&dev, .rgba16_float, .d32_float, .x4));
+    try std.testing.expectEqual(orig_fmt, dd.target_2d_color_format);
+    try std.testing.expect(dd.pipeline_2d.eql(orig_p2d) and dev.pipelines.isValid(dd.pipeline_2d));
+
+    try dd.configure2DTarget(&dev, .rgba16_float, .d32_float, .x4);
+    try std.testing.expectEqual(rhi.TextureFormat.rgba16_float, dd.target_2d_color_format);
+    try std.testing.expectEqual(@as(?rhi.TextureFormat, .d32_float), dd.target_2d_depth_format);
+    try std.testing.expectEqual(rhi.SampleCount.x4, dd.target_2d_sample_count);
+    try std.testing.expect(dev.pipelines.isValid(dd.pipeline_2d));
+
+    // 2. Even under OOM at any allocation boundary, line2D & line3D never leave an odd vertex count.
+    for (0..8) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_idx,
+        });
+        var oom_dd: DebugDraw = .{ .gpa = failing.allocator() };
+        defer {
+            oom_dd.verts_2d.deinit(oom_dd.gpa);
+            oom_dd.verts_3d.deinit(oom_dd.gpa);
+        }
+
+        // Force exact odd-boundary capacity (1 vertex) where two separate appends would leave len == 1.
+        oom_dd.verts_2d.ensureTotalCapacityPrecise(oom_dd.gpa, 1) catch {};
+        oom_dd.verts_3d.ensureTotalCapacityPrecise(oom_dd.gpa, 1) catch {};
+
+        for (0..16) |i| {
+            const f: f32 = @floatFromInt(i);
+            oom_dd.line2D(math.Vec2.init(f, 0.0), math.Vec2.init(f, 10.0), math.Color.white);
+            oom_dd.line3D(math.Vec3.init(f, 0.0, 0.0), math.Vec3.init(f, 10.0, 0.0), math.Color.red);
+            try std.testing.expectEqual(@as(usize, 0), oom_dd.vertexCount2D() % 2);
+            try std.testing.expectEqual(@as(usize, 0), oom_dd.vertexCount3D() % 2);
+        }
+    }
 }

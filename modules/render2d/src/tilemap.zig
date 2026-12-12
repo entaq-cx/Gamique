@@ -131,8 +131,8 @@ pub const Tilemap = struct {
     }
 
     pub fn fillRect(self: *Tilemap, tx: u32, ty: u32, w: u32, h: u32, tile: Tile) void {
-        const x_end = @min(tx + w, self.config.width_tiles);
-        const y_end = @min(ty + h, self.config.height_tiles);
+        const x_end = @min(tx +| w, self.config.width_tiles);
+        const y_end = @min(ty +| h, self.config.height_tiles);
         var y = ty;
         while (y < y_end) : (y += 1) {
             var x = tx;
@@ -152,7 +152,14 @@ pub const Tilemap = struct {
         const total_chunks: u32 = self.chunks_x * self.chunks_y;
         var stats: TilemapCullStats = .{ .total_chunks = total_chunks };
 
-        const ts = @max(self.config.tile_size, 0.001);
+        const ts = self.config.tile_size;
+        if (!std.math.isFinite(ts) or ts <= 0.0 or
+            !std.math.isFinite(view_rect.x) or !std.math.isFinite(view_rect.y) or
+            !std.math.isFinite(view_rect.w) or !std.math.isFinite(view_rect.h))
+        {
+            stats.culled_chunks = total_chunks;
+            return stats;
+        }
         const chunk_px = @as(f32, @floatFromInt(chunk_dim)) * ts;
 
         const min_cx_f = @floor((view_rect.x - self.config.origin.x) / chunk_px);
@@ -245,7 +252,11 @@ pub const Tilemap = struct {
     ) !void {
         out.clearRetainingCapacity();
         const ts = self.config.tile_size;
-        if (self.config.width_tiles == 0 or self.config.height_tiles == 0) return;
+        if (self.config.width_tiles == 0 or self.config.height_tiles == 0 or
+            !std.math.isFinite(ts) or ts <= 0.0)
+        {
+            return;
+        }
 
         var x0: u32 = 0;
         var y0: u32 = 0;
@@ -253,10 +264,24 @@ pub const Tilemap = struct {
         var y1: u32 = self.config.height_tiles - 1;
 
         if (view_rect) |vr| {
-            const min_xf = @floor((vr.x - self.config.origin.x) / ts);
-            const max_xf = @floor(((vr.x + vr.w) - self.config.origin.x) / ts);
-            const min_yf = @floor((vr.y - self.config.origin.y) / ts);
-            const max_yf = @floor(((vr.y + vr.h) - self.config.origin.y) / ts);
+            if (!std.math.isFinite(vr.x) or !std.math.isFinite(vr.y) or
+                !std.math.isFinite(vr.w) or !std.math.isFinite(vr.h))
+            {
+                return;
+            }
+            const vr_min_x = @min(vr.x, vr.x + vr.w);
+            const vr_max_x = @max(vr.x, vr.x + vr.w);
+            const vr_min_y = @min(vr.y, vr.y + vr.h);
+            const vr_max_y = @max(vr.y, vr.y + vr.h);
+            const min_xf = @floor((vr_min_x - self.config.origin.x) / ts);
+            const max_xf = @floor((vr_max_x - self.config.origin.x) / ts);
+            const min_yf = @floor((vr_min_y - self.config.origin.y) / ts);
+            const max_yf = @floor((vr_max_y - self.config.origin.y) / ts);
+            if (!std.math.isFinite(min_xf) or !std.math.isFinite(max_xf) or
+                !std.math.isFinite(min_yf) or !std.math.isFinite(max_yf))
+            {
+                return;
+            }
             if (max_xf < 0 or max_yf < 0 or
                 min_xf >= @as(f32, @floatFromInt(self.config.width_tiles)) or
                 min_yf >= @as(f32, @floatFromInt(self.config.height_tiles)))
@@ -299,7 +324,7 @@ pub const Tilemap = struct {
                 });
             }
 
-            // Top edges (neighbor y + 1 is empty)
+            // Top edges (neighbor y + 1 is empty; CCW winding: right -> left so outward normal points +Y)
             run_start = null;
             x = x0;
             while (x <= x1) : (x += 1) {
@@ -309,16 +334,16 @@ pub const Tilemap = struct {
                     if (run_start == null) run_start = x;
                 } else if (run_start) |sx| {
                     try out.append(gpa, .{
-                        .a = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(sx)) * ts, .y = wy_top },
-                        .b = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(x)) * ts, .y = wy_top },
+                        .a = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(x)) * ts, .y = wy_top },
+                        .b = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(sx)) * ts, .y = wy_top },
                     });
                     run_start = null;
                 }
             }
             if (run_start) |sx| {
                 try out.append(gpa, .{
-                    .a = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(sx)) * ts, .y = wy_top },
-                    .b = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(x1 + 1)) * ts, .y = wy_top },
+                    .a = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(x1 + 1)) * ts, .y = wy_top },
+                    .b = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(sx)) * ts, .y = wy_top },
                 });
             }
         }
@@ -330,7 +355,7 @@ pub const Tilemap = struct {
             const wx_left = self.config.origin.x + @as(f32, @floatFromInt(x)) * ts;
             const wx_right = wx_left + ts;
 
-            // Left edges (neighbor x - 1 is empty)
+            // Left edges (neighbor x - 1 is empty; CCW winding: top -> bottom so outward normal points -X)
             var run_start: ?u32 = null;
             var cy = y0;
             while (cy <= y1) : (cy += 1) {
@@ -340,16 +365,16 @@ pub const Tilemap = struct {
                     if (run_start == null) run_start = cy;
                 } else if (run_start) |sy| {
                     try out.append(gpa, .{
-                        .a = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(sy)) * ts },
-                        .b = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(cy)) * ts },
+                        .a = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(cy)) * ts },
+                        .b = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(sy)) * ts },
                     });
                     run_start = null;
                 }
             }
             if (run_start) |sy| {
                 try out.append(gpa, .{
-                    .a = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(sy)) * ts },
-                    .b = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(y1 + 1)) * ts },
+                    .a = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(y1 + 1)) * ts },
+                    .b = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(sy)) * ts },
                 });
             }
 
@@ -430,4 +455,50 @@ test "Tilemap extractShadowOccluders merges contiguous wall edges cleanly" {
     try map.extractShadowOccluders(std.testing.allocator, null, &segs);
     // A solid 3x2 rectangle has 4 merged exterior edges (top, bottom, left, right)
     try std.testing.expectEqual(@as(usize, 4), segs.items.len);
+
+    // Every extracted edge must have outward-facing CCW winding (pointing away from rectangle center).
+    const center = math.Vec2.init(5.5 * 32.0, 5.0 * 32.0);
+    for (segs.items) |seg| {
+        const edge = seg.b.sub(seg.a);
+        const out_n = math.Vec2.init(edge.y, -edge.x);
+        const mid = seg.a.add(seg.b).scale(0.5);
+        try std.testing.expect(out_n.dot(mid.sub(center)) > 0.0);
+    }
+
+    // Pairing with computeShadowVolumes from a light to the left must extrude 3 back-facing edges.
+    var quads: std.ArrayList([4]math.Vec2) = .empty;
+    defer quads.deinit(std.testing.allocator);
+    try lighting_mod.computeShadowVolumes(std.testing.allocator, math.Vec2.init(0.0, 5.0 * 32.0), 400.0, segs.items, &quads);
+    try std.testing.expectEqual(@as(usize, 3), quads.items.len);
+}
+
+test "Tilemap guards fillRect u32 overflow and non-positive tile_size in extractShadowOccluders" {
+    var map = try Tilemap.init(std.testing.allocator, .{
+        .width_tiles = 8,
+        .height_tiles = 8,
+        .tile_size = 0.0,
+    });
+    defer map.deinit();
+
+    // Overflowing tx + w and ty + h must clamp safely without wrapping or panicking.
+    map.fillRect(6, 6, std.math.maxInt(u32), std.math.maxInt(u32), .{
+        .region_id = 0,
+        .flags = .{ .blocks_light = true },
+    });
+    try std.testing.expect(!map.getTile(7, 7).?.isEmpty());
+    try std.testing.expect(map.getTile(5, 5).?.isEmpty());
+
+    // Out-of-bounds start + huge extent must safely do nothing.
+    map.fillRect(100, 100, std.math.maxInt(u32), std.math.maxInt(u32), .{ .region_id = 0 });
+
+    // Non-positive tile_size must return cleanly (no division by zero or @intFromFloat panic).
+    var segs: std.ArrayList(lighting_mod.ShadowSegment) = .empty;
+    defer segs.deinit(std.testing.allocator);
+
+    try map.extractShadowOccluders(std.testing.allocator, math.Rect.init(0, 0, 256, 256), &segs);
+    try std.testing.expectEqual(@as(usize, 0), segs.items.len);
+
+    map.config.tile_size = -16.0;
+    try map.extractShadowOccluders(std.testing.allocator, math.Rect.init(0, 0, 256, 256), &segs);
+    try std.testing.expectEqual(@as(usize, 0), segs.items.len);
 }

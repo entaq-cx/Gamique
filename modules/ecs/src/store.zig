@@ -67,7 +67,7 @@ pub fn ComponentStore(comptime T: type) type {
         }
 
         pub fn set(self: *Self, gpa: Allocator, entity: Entity, value: T) !void {
-            std.debug.assert(entity.isValid());
+            if (!entity.isValid()) return error.InvalidEntity;
             if (entity.index >= self.sparse.items.len) {
                 const old_len = self.sparse.items.len;
                 const new_len = @as(usize, entity.index) + 1;
@@ -77,7 +77,9 @@ pub fn ComponentStore(comptime T: type) type {
 
             const existing_idx = self.sparse.items[entity.index];
             if (existing_idx != empty_slot) {
-                self.dense_entities.items[existing_idx] = entity;
+                if (!self.dense_entities.items[existing_idx].eql(entity)) {
+                    return error.StaleEntity;
+                }
                 self.dense_values.items[existing_idx] = value;
                 return;
             }
@@ -129,4 +131,29 @@ test "ComponentStore maintains dense packing across swap-removes" {
     try std.testing.expectEqual(@as(usize, 2), store.len());
     try std.testing.expectApproxEqAbs(@as(f32, 3.0), store.get(e1).?.x, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), store.get(e2).?.x, 1e-6);
+}
+
+test "ComponentStore set rejects invalid and mismatched-generation entity handles" {
+    const Pos = struct { x: f32, y: f32 };
+    var store: ComponentStore(Pos) = .{};
+    defer store.deinit(std.testing.allocator);
+
+    try std.testing.expectError(error.InvalidEntity, store.set(std.testing.allocator, Entity.invalid, .{ .x = 0, .y = 0 }));
+
+    const live: Entity = .{ .index = 3, .generation = 2 };
+    const stale: Entity = .{ .index = 3, .generation = 1 };
+    try store.set(std.testing.allocator, live, .{ .x = 42, .y = 99 });
+
+    // Stale handle with matching index but different generation must NOT overwrite live entry!
+    try std.testing.expectError(error.StaleEntity, store.set(std.testing.allocator, stale, .{ .x = -1, .y = -1 }));
+    try std.testing.expectEqual(@as(usize, 1), store.len());
+    try std.testing.expect(store.has(live));
+    try std.testing.expect(!store.has(stale));
+    try std.testing.expectApproxEqAbs(@as(f32, 42.0), store.get(live).?.x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 99.0), store.get(live).?.y, 1e-6);
+
+    // Updating with exact same generation still succeeds in-place.
+    try store.set(std.testing.allocator, live, .{ .x = 7, .y = 8 });
+    try std.testing.expectEqual(@as(usize, 1), store.len());
+    try std.testing.expectApproxEqAbs(@as(f32, 7.0), store.get(live).?.x, 1e-6);
 }

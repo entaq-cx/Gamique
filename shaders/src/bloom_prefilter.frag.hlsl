@@ -14,27 +14,27 @@ struct PSInput {
 };
 
 float karisWeight(float3 c) {
-    float luma = max(c.r, max(c.g, c.b));
+    float luma = max(0.0, max(c.r, max(c.g, c.b)));
     return 1.0 / (1.0 + luma);
 }
 
 float4 main(PSInput input) : SV_Target0 {
     float2 ts = texel_size_thresh.xy;
-    float3 s0 = scene_tex.Sample(linear_sampler, input.uv + float2(-ts.x, -ts.y) * 0.5).rgb;
-    float3 s1 = scene_tex.Sample(linear_sampler, input.uv + float2( ts.x, -ts.y) * 0.5).rgb;
-    float3 s2 = scene_tex.Sample(linear_sampler, input.uv + float2(-ts.x,  ts.y) * 0.5).rgb;
-    float3 s3 = scene_tex.Sample(linear_sampler, input.uv + float2( ts.x,  ts.y) * 0.5).rgb;
+    float3 s0 = max(scene_tex.Sample(linear_sampler, input.uv + float2(-ts.x, -ts.y) * 0.5).rgb, 0.0);
+    float3 s1 = max(scene_tex.Sample(linear_sampler, input.uv + float2( ts.x, -ts.y) * 0.5).rgb, 0.0);
+    float3 s2 = max(scene_tex.Sample(linear_sampler, input.uv + float2(-ts.x,  ts.y) * 0.5).rgb, 0.0);
+    float3 s3 = max(scene_tex.Sample(linear_sampler, input.uv + float2( ts.x,  ts.y) * 0.5).rgb, 0.0);
 
     float w0 = karisWeight(s0);
     float w1 = karisWeight(s1);
     float w2 = karisWeight(s2);
     float w3 = karisWeight(s3);
     float3 color = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
-    color = min(color, knee_clamp.xxx);
+    color = clamp(color, 0.0, max(knee_clamp.xxx, 0.0));
 
-    float brightness = max(color.r, max(color.g, color.b));
-    float threshold = texel_size_thresh.z;
-    float knee = max(threshold * texel_size_thresh.w, 1e-4);
+    float brightness = max(0.0, max(color.r, max(color.g, color.b)));
+    float threshold = max(texel_size_thresh.z, 0.0);
+    float knee = max(threshold * max(texel_size_thresh.w, 0.0), 1e-4);
 
     float soft = clamp(brightness - threshold + knee, 0.0, 2.0 * knee);
     soft = (soft * soft) / (4.0 * knee + 1e-5);

@@ -15,6 +15,9 @@ pub const FrameStats = struct {
     frame_time_ns: u64 = 0,
     cpu_update_ns: u64 = 0,
     cpu_render_ns: u64 = 0,
+    /// Fence-based submit-to-completion wall latency (ns) observed on the CPU.
+    /// Includes VSync/presentation wait and polling cadence until hardware GPU
+    /// timestamp queries are available.
     gpu_frame_time_ns: u64 = 0,
     draw_calls: u32 = 0,
     instances: u32 = 0,

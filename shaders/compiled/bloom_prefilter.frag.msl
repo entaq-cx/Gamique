@@ -22,22 +22,23 @@ struct main0_in
 fragment main0_out main0(main0_in in [[stage_in]], constant type_BloomPrefilterUniform& BloomPrefilterUniform [[buffer(0)]], texture2d<float> scene_tex [[texture(0)]], sampler linear_sampler [[sampler(0)]])
 {
     main0_out out = {};
-    float _44 = -BloomPrefilterUniform.texel_size_thresh.x;
-    float _46 = -BloomPrefilterUniform.texel_size_thresh.y;
-    float4 _51 = scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(_44, _46) * 0.5)));
-    float4 _59 = scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(BloomPrefilterUniform.texel_size_thresh.x, _46) * 0.5)));
-    float4 _67 = scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(_44, BloomPrefilterUniform.texel_size_thresh.y) * 0.5)));
-    float4 _75 = scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(BloomPrefilterUniform.texel_size_thresh.xy) * 0.5)));
-    float _83 = 1.0 / (1.0 + precise::max(_51.x, precise::max(_51.y, _51.z)));
-    float _90 = 1.0 / (1.0 + precise::max(_59.x, precise::max(_59.y, _59.z)));
-    float _97 = 1.0 / (1.0 + precise::max(_67.x, precise::max(_67.y, _67.z)));
-    float _104 = 1.0 / (1.0 + precise::max(_75.x, precise::max(_75.y, _75.z)));
-    float3 _121 = precise::min(((((_51.xyz * _83) + (_59.xyz * _90)) + (_67.xyz * _97)) + (_75.xyz * _104)) / float3(precise::max(((_83 + _90) + _97) + _104, 9.9999997473787516355514526367188e-06)), BloomPrefilterUniform.knee_clamp.xxx);
-    float _126 = precise::max(_121.x, precise::max(_121.y, _121.z));
-    float _132 = precise::max(BloomPrefilterUniform.texel_size_thresh.z * BloomPrefilterUniform.texel_size_thresh.w, 9.9999997473787516355514526367188e-05);
-    float _133 = _126 - BloomPrefilterUniform.texel_size_thresh.z;
-    float _136 = fast::clamp(_133 + _132, 0.0, 2.0 * _132);
-    out.out_var_SV_Target0 = float4(_121 * precise::max(precise::max((_136 * _136) / ((4.0 * _132) + 9.9999997473787516355514526367188e-06), _133) / precise::max(_126, 9.9999997473787516355514526367188e-06), 0.0), 1.0);
+    float _45 = -BloomPrefilterUniform.texel_size_thresh.x;
+    float _47 = -BloomPrefilterUniform.texel_size_thresh.y;
+    float3 _54 = precise::max(scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(_45, _47) * 0.5))).xyz, float3(0.0));
+    float3 _63 = precise::max(scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(BloomPrefilterUniform.texel_size_thresh.x, _47) * 0.5))).xyz, float3(0.0));
+    float3 _72 = precise::max(scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(_45, BloomPrefilterUniform.texel_size_thresh.y) * 0.5))).xyz, float3(0.0));
+    float3 _81 = precise::max(scene_tex.sample(linear_sampler, (in.in_var_TEXCOORD0 + (float2(BloomPrefilterUniform.texel_size_thresh.xy) * 0.5))).xyz, float3(0.0));
+    float _89 = 1.0 / (1.0 + precise::max(0.0, precise::max(_54.x, precise::max(_54.y, _54.z))));
+    float _97 = 1.0 / (1.0 + precise::max(0.0, precise::max(_63.x, precise::max(_63.y, _63.z))));
+    float _105 = 1.0 / (1.0 + precise::max(0.0, precise::max(_72.x, precise::max(_72.y, _72.z))));
+    float _113 = 1.0 / (1.0 + precise::max(0.0, precise::max(_81.x, precise::max(_81.y, _81.z))));
+    float3 _131 = fast::clamp(((((_54 * _89) + (_63 * _97)) + (_72 * _105)) + (_81 * _113)) / float3(precise::max(((_89 + _97) + _105) + _113, 9.9999997473787516355514526367188e-06)), float3(0.0), precise::max(BloomPrefilterUniform.knee_clamp.xxx, float3(0.0)));
+    float _137 = precise::max(0.0, precise::max(_131.x, precise::max(_131.y, _131.z)));
+    float _140 = precise::max(BloomPrefilterUniform.texel_size_thresh.z, 0.0);
+    float _145 = precise::max(_140 * precise::max(BloomPrefilterUniform.texel_size_thresh.w, 0.0), 9.9999997473787516355514526367188e-05);
+    float _146 = _137 - _140;
+    float _149 = fast::clamp(_146 + _145, 0.0, 2.0 * _145);
+    out.out_var_SV_Target0 = float4(_131 * precise::max(precise::max((_149 * _149) / ((4.0 * _145) + 9.9999997473787516355514526367188e-06), _146) / precise::max(_137, 9.9999997473787516355514526367188e-06), 0.0), 1.0);
     return out;
 }
 

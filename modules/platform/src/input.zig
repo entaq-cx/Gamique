@@ -114,11 +114,25 @@ pub const InputState = struct {
         }
     }
 
+    pub fn setMousePos(self: *InputState, x: f32, y: f32) void {
+        self.mouse_x = x;
+        self.mouse_y = y;
+    }
+
     pub fn onMouseMove(self: *InputState, x: f32, y: f32, dx: f32, dy: f32) void {
         self.mouse_x = x;
         self.mouse_y = y;
         self.mouse_dx += dx;
         self.mouse_dy += dy;
+    }
+
+    /// Releases all currently held keys and mouse buttons (e.g. on OS focus loss or
+    /// window minimization) so inputs do not remain stuck after Alt+Tab.
+    pub fn onFocusLost(self: *InputState) void {
+        self.keys_down = .empty;
+        self.mouse_down = .empty;
+        self.mouse_dx = 0.0;
+        self.mouse_dy = 0.0;
     }
 
     pub fn onMouseButton(self: *InputState, button: u8, down: bool) void {
@@ -178,4 +192,23 @@ test "InputState tracks just_pressed, down, and just_released across frames" {
     input.onKeyEvent(@backingInt(Key.space), false);
     try std.testing.expect(!input.isKeyDown(.space));
     try std.testing.expect(input.isKeyJustReleased(.space));
+}
+
+test "InputState onFocusLost releases held keys and mouse buttons cleanly" {
+    var input: InputState = .{};
+
+    input.beginFrame();
+    input.onKeyEvent(@backingInt(Key.w), true);
+    input.onMouseButton(@backingInt(MouseButton.left), true);
+    input.onMouseMove(100.0, 200.0, 12.0, -5.0);
+    try std.testing.expect(input.isKeyDown(.w));
+    try std.testing.expect(input.isMouseDown(.left));
+
+    input.beginFrame();
+    input.onFocusLost();
+    try std.testing.expect(!input.isKeyDown(.w));
+    try std.testing.expect(input.isKeyJustReleased(.w));
+    try std.testing.expect(!input.isMouseDown(.left));
+    try std.testing.expectEqual(@as(f32, 0.0), input.mouse_dx);
+    try std.testing.expectEqual(@as(f32, 0.0), input.mouse_dy);
 }

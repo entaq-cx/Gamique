@@ -84,29 +84,39 @@ pub fn toShaderDesc(
     };
 }
 
-/// Maps an HLSL/shadercross JSON type string to `rhi.VertexFormat` at comptime.
+/// Maps an HLSL/shadercross JSON type string to its canonical `rhi.VertexFormat` at comptime.
 pub fn hlslTypeToVertexFormat(comptime hlsl_type: []const u8) types.VertexFormat {
-    if (std.mem.eql(u8, hlsl_type, "float")) return .float;
-    if (std.mem.eql(u8, hlsl_type, "float2")) return .float2;
-    if (std.mem.eql(u8, hlsl_type, "float3")) return .float3;
-    if (std.mem.eql(u8, hlsl_type, "float4")) return .float4;
-    if (std.mem.eql(u8, hlsl_type, "uint")) return .uint;
-    @compileError("Unsupported reflected HLSL vertex input type: " ++ hlsl_type);
+    return comptime blk: {
+        if (std.mem.eql(u8, hlsl_type, "float")) break :blk .float;
+        if (std.mem.eql(u8, hlsl_type, "float2")) break :blk .float2;
+        if (std.mem.eql(u8, hlsl_type, "float3")) break :blk .float3;
+        if (std.mem.eql(u8, hlsl_type, "float4")) break :blk .float4;
+        if (std.mem.eql(u8, hlsl_type, "uint")) break :blk .uint;
+        @compileError("Unsupported reflected HLSL vertex input type: " ++ hlsl_type);
+    };
+}
+
+/// Returns `true` if a pipeline `rhi.VertexFormat` is compatible with the reflected
+/// HLSL vertex shader input type (for example, normalized `.ubyte4_norm` unpacks to `"float4"`).
+pub fn isVertexFormatCompatible(comptime hlsl_type: []const u8, format: types.VertexFormat) bool {
+    const canonical = comptime hlslTypeToVertexFormat(hlsl_type);
+    if (format == canonical) return true;
+    if (canonical == .float4 and format == .ubyte4_norm) return true;
+    return false;
 }
 
 /// Comptime-verifies that every reflected vertex input location is matched by `attrs`
-/// with the exact expected `VertexFormat`.
+/// with a compatible `VertexFormat`.
 pub fn assertVertexLayout(comptime meta: ShaderReflection, comptime attrs: []const types.VertexAttribute) void {
     inline for (meta.inputs) |inp| {
-        const expected_fmt = hlslTypeToVertexFormat(inp.hlsl_type);
         var found = false;
         inline for (attrs) |attr| {
             if (attr.location == inp.location) {
                 found = true;
-                if (attr.format != expected_fmt) {
+                if (!isVertexFormatCompatible(inp.hlsl_type, attr.format)) {
                     @compileError(std.fmt.comptimePrint(
-                        "Vertex attribute location {d} ({s}) format mismatch: shader expects {s}, pipeline provides {s}",
-                        .{ inp.location, inp.name, @tagName(expected_fmt), @tagName(attr.format) },
+                        "Vertex attribute location {d} ({s}) format mismatch: shader expects HLSL '{s}', pipeline provides {s}",
+                        .{ inp.location, inp.name, inp.hlsl_type, @tagName(attr.format) },
                     ));
                 }
             }
@@ -120,24 +130,65 @@ pub fn assertVertexLayout(comptime meta: ShaderReflection, comptime attrs: []con
     }
 }
 
-/// Comptime-verifies expected uniform buffer and sampler slot counts against reflection.
+pub const ExpectedBindings = struct {
+    uniform_buffers: u32 = 0,
+    samplers: u32 = 0,
+    storage_textures: u32 = 0,
+    storage_buffers: u32 = 0,
+};
+
+/// Returns `true` iff all reflected resource binding counts match `expected`.
+pub fn bindingsMatch(meta: ShaderReflection, expected: ExpectedBindings) bool {
+    return meta.uniform_buffers == expected.uniform_buffers and
+        meta.samplers == expected.samplers and
+        meta.storage_textures == expected.storage_textures and
+        meta.storage_buffers == expected.storage_buffers;
+}
+
+/// Comptime-verifies uniform buffers, samplers, storage textures, and storage buffers against reflection.
+pub fn assertResourceBindings(
+    comptime meta: ShaderReflection,
+    comptime expected: ExpectedBindings,
+) void {
+    if (meta.uniform_buffers != expected.uniform_buffers) {
+        @compileError(std.fmt.comptimePrint(
+            "Shader uniform_buffers mismatch: expected {d}, reflected {d}",
+            .{ expected.uniform_buffers, meta.uniform_buffers },
+        ));
+    }
+    if (meta.samplers != expected.samplers) {
+        @compileError(std.fmt.comptimePrint(
+            "Shader samplers mismatch: expected {d}, reflected {d}",
+            .{ expected.samplers, meta.samplers },
+        ));
+    }
+    if (meta.storage_textures != expected.storage_textures) {
+        @compileError(std.fmt.comptimePrint(
+            "Shader storage_textures mismatch: expected {d}, reflected {d}",
+            .{ expected.storage_textures, meta.storage_textures },
+        ));
+    }
+    if (meta.storage_buffers != expected.storage_buffers) {
+        @compileError(std.fmt.comptimePrint(
+            "Shader storage_buffers mismatch: expected {d}, reflected {d}",
+            .{ expected.storage_buffers, meta.storage_buffers },
+        ));
+    }
+}
+
+/// Comptime-verifies uniform buffer and sampler slot counts (and asserts zero storage
+/// textures / storage buffers). Use `assertResourceBindings` when storage resources are used.
 pub fn assertBindings(
     comptime meta: ShaderReflection,
     comptime expected_uniforms: u32,
     comptime expected_samplers: u32,
 ) void {
-    if (meta.uniform_buffers != expected_uniforms) {
-        @compileError(std.fmt.comptimePrint(
-            "Shader uniform_buffers mismatch: expected {d}, reflected {d}",
-            .{ expected_uniforms, meta.uniform_buffers },
-        ));
-    }
-    if (meta.samplers != expected_samplers) {
-        @compileError(std.fmt.comptimePrint(
-            "Shader samplers mismatch: expected {d}, reflected {d}",
-            .{ expected_samplers, meta.samplers },
-        ));
-    }
+    assertResourceBindings(meta, .{
+        .uniform_buffers = expected_uniforms,
+        .samplers = expected_samplers,
+        .storage_textures = 0,
+        .storage_buffers = 0,
+    });
 }
 
 test "parseJson extracts resource counts and vertex attributes cleanly" {
@@ -168,24 +219,63 @@ test "parseJson extracts resource counts and vertex attributes cleanly" {
     try std.testing.expectEqual(@as(u32, 1), v.inputs[1].location);
 }
 
-test "comptime assertVertexLayout and assertBindings validate matching descriptors" {
+test "comptime assertVertexLayout and assertBindings validate matching descriptors including ubyte4_norm and storage bindings" {
     const test_meta: ShaderReflection = .{
         .samplers = 1,
         .uniform_buffers = 1,
         .inputs = &.{
             .{ .name = "pos", .hlsl_type = "float3", .location = 0 },
             .{ .name = "uv", .hlsl_type = "float2", .location = 1 },
+            .{ .name = "color", .hlsl_type = "float4", .location = 2 },
         },
     };
     const test_attrs = [_]types.VertexAttribute{
         .{ .location = 0, .buffer_slot = 0, .format = .float3, .offset = 0 },
         .{ .location = 1, .buffer_slot = 0, .format = .float2, .offset = 12 },
+        .{ .location = 2, .buffer_slot = 0, .format = .ubyte4_norm, .offset = 20 },
+    };
+
+    const storage_meta: ShaderReflection = .{
+        .samplers = 1,
+        .storage_textures = 2,
+        .storage_buffers = 3,
+        .uniform_buffers = 1,
     };
 
     comptime {
         assertVertexLayout(test_meta, &test_attrs);
         assertBindings(test_meta, 1, 1);
+        assertResourceBindings(storage_meta, .{
+            .uniform_buffers = 1,
+            .samplers = 1,
+            .storage_textures = 2,
+            .storage_buffers = 3,
+        });
     }
+
+    try std.testing.expect(isVertexFormatCompatible("float4", .float4));
+    try std.testing.expect(isVertexFormatCompatible("float4", .ubyte4_norm));
+    try std.testing.expect(!isVertexFormatCompatible("float3", .ubyte4_norm));
+    try std.testing.expect(!isVertexFormatCompatible("uint", .ubyte4_norm));
+
+    try std.testing.expect(bindingsMatch(storage_meta, .{
+        .uniform_buffers = 1,
+        .samplers = 1,
+        .storage_textures = 2,
+        .storage_buffers = 3,
+    }));
+    try std.testing.expect(!bindingsMatch(storage_meta, .{
+        .uniform_buffers = 1,
+        .samplers = 1,
+        .storage_textures = 0,
+        .storage_buffers = 3,
+    }));
+    try std.testing.expect(!bindingsMatch(storage_meta, .{
+        .uniform_buffers = 1,
+        .samplers = 1,
+        .storage_textures = 2,
+        .storage_buffers = 0,
+    }));
 
     const desc = toShaderDesc(test_meta, .vertex, "spv", null, null);
     try std.testing.expectEqual(@as(u32, 1), desc.num_uniform_buffers);

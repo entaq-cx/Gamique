@@ -19,18 +19,75 @@ struct main0_in
 {
     float3 in_var_TEXCOORD0 [[user(locn0)]];
     float3 in_var_TEXCOORD1 [[user(locn1)]];
-    float2 in_var_TEXCOORD2 [[user(locn2)]];
     float4 in_var_TEXCOORD3 [[user(locn3)]];
 };
 
 fragment main0_out main0(main0_in in [[stage_in]], constant type_FragmentUniform3D& FragmentUniform3D [[buffer(0)]])
 {
     main0_out out = {};
-    float3 _60 = fast::normalize(in.in_var_TEXCOORD1);
-    float3 _64 = fast::normalize(FragmentUniform3D.light_dir_ambient.xyz);
-    float3 _69 = fast::normalize(FragmentUniform3D.camera_pos.xyz - in.in_var_TEXCOORD0);
-    float2 _84 = abs(fract((in.in_var_TEXCOORD2 * 4.0) - float2(0.5)) - float2(0.5));
-    out.out_var_SV_Target0 = float4(precise::max(((((FragmentUniform3D.base_color.xyz * in.in_var_TEXCOORD3.xyz) * mix(1.0, 0.87999999523162841796875, smoothstep(0.449999988079071044921875, 0.4900000095367431640625, precise::max(_84.x, _84.y)))) * ((mix(float3(0.180000007152557373046875, 0.1599999964237213134765625, 0.2199999988079071044921875), float3(0.550000011920928955078125, 0.7200000286102294921875, 1.0), float3((_60.y * 0.5) + 0.5)) * FragmentUniform3D.light_dir_ambient.w) + (float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * precise::max(dot(_60, _64), 0.0)))) + ((float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * powr(precise::max(dot(_60, fast::normalize(_64 + _69)), 0.0), mix(64.0, 12.0, fast::clamp(FragmentUniform3D.camera_pos.w, 0.0, 1.0)))) * 1.35000002384185791015625)) + ((float3(0.3499999940395355224609375, 0.64999997615814208984375, 1.0) * powr(1.0 - precise::max(dot(_60, _69), 0.0), 3.0)) * 0.449999988079071044921875), float3(0.0)), FragmentUniform3D.base_color.w * in.in_var_TEXCOORD3.w);
+    float _55 = dot(in.in_var_TEXCOORD1, in.in_var_TEXCOORD1);
+    float3 _62;
+    if (_55 > 9.9999999600419720025001879548654e-13)
+    {
+        _62 = in.in_var_TEXCOORD1 * rsqrt(_55);
+    }
+    else
+    {
+        _62 = float3(0.0, 1.0, 0.0);
+    }
+    float _66 = dot(FragmentUniform3D.light_dir_ambient.xyz, FragmentUniform3D.light_dir_ambient.xyz);
+    float3 _73;
+    if (_66 > 9.9999999600419720025001879548654e-13)
+    {
+        _73 = FragmentUniform3D.light_dir_ambient.xyz * rsqrt(_66);
+    }
+    else
+    {
+        _73 = float3(0.0, 1.0, 0.0);
+    }
+    float3 _77 = FragmentUniform3D.camera_pos.xyz - in.in_var_TEXCOORD0;
+    float _78 = dot(_77, _77);
+    float3 _85;
+    if (_78 > 9.9999999600419720025001879548654e-13)
+    {
+        _85 = _77 * rsqrt(_78);
+    }
+    else
+    {
+        _85 = _62;
+    }
+    float3 _86 = _73 + _85;
+    float _87 = dot(_86, _86);
+    float _89 = precise::max(dot(_62, _73), 0.0);
+    float _98;
+    if (_87 > 9.9999999600419720025001879548654e-13)
+    {
+        _98 = precise::max(dot(_62, _86 * rsqrt(_87)), 0.0);
+    }
+    else
+    {
+        _98 = 0.0;
+    }
+    float _102 = fast::clamp(1.0 - precise::max(dot(_62, _85), 0.0), 0.0, 1.0);
+    bool _127;
+    if (_89 > 0.0)
+    {
+        _127 = _98 > 0.0;
+    }
+    else
+    {
+        _127 = false;
+    }
+    float _132;
+    if (_127)
+    {
+        _132 = powr(_98, mix(64.0, 12.0, fast::clamp(FragmentUniform3D.camera_pos.w, 0.0, 1.0)));
+    }
+    else
+    {
+        _132 = 0.0;
+    }
+    out.out_var_SV_Target0 = float4(precise::max((((FragmentUniform3D.base_color.xyz * in.in_var_TEXCOORD3.xyz) * ((mix(float3(0.180000007152557373046875, 0.1599999964237213134765625, 0.2199999988079071044921875), float3(0.550000011920928955078125, 0.7200000286102294921875, 1.0), float3((_62.y * 0.5) + 0.5)) * FragmentUniform3D.light_dir_ambient.w) + (float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * _89))) + ((float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * _132) * 1.35000002384185791015625)) + ((float3(0.3499999940395355224609375, 0.64999997615814208984375, 1.0) * ((_102 * _102) * _102)) * 0.449999988079071044921875), float3(0.0)), FragmentUniform3D.base_color.w * in.in_var_TEXCOORD3.w);
     return out;
 }
 

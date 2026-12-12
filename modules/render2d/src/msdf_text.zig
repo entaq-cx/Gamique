@@ -125,7 +125,7 @@ pub const MsdfFont = struct {
         if (!self.dirty) return;
         try copy_pass.uploadTexture(
             self.texture,
-            .{ .width = self.metrics.atlas_width, .height = self.metrics.atlas_height },
+            .{ .width = self.metrics.atlas_width, .height = self.metrics.atlas_height, .cycle = true },
             self.pixels,
         );
         self.dirty = false;
@@ -225,6 +225,13 @@ pub const MsdfFont = struct {
         return font;
     }
 
+    fn validateJsonCodepoint(raw: u32) !u21 {
+        if (raw > 0x10FFFF) return error.InvalidCodepoint;
+        const cp: u21 = @intCast(raw);
+        if (cp >= 0xD800 and cp <= 0xDFFF) return error.InvalidCodepoint;
+        return cp;
+    }
+
     /// Parses an external `msdf-atlas-gen` JSON descriptor + preloaded RGBA8 pixel buffer.
     pub fn loadFromMsdfJson(
         gpa: Allocator,
@@ -234,7 +241,9 @@ pub const MsdfFont = struct {
         atlas_width: u32,
         atlas_height: u32,
     ) !MsdfFont {
-        const expected_len = @as(usize, atlas_width) * @as(usize, atlas_height) * 4;
+        if (atlas_width == 0 or atlas_height == 0) return error.InvalidAtlasDimensions;
+        const pixel_count = std.math.mul(usize, atlas_width, atlas_height) catch return error.InvalidPixelBuffer;
+        const expected_len = std.math.mul(usize, pixel_count, 4) catch return error.InvalidPixelBuffer;
         if (rgba_pixels.len < expected_len) return error.InvalidPixelBuffer;
 
         const JsonBounds = struct {
@@ -278,10 +287,26 @@ pub const MsdfFont = struct {
         defer parsed.deinit();
         const root = parsed.value;
 
-        const aw = if (root.atlas.width > 0) root.atlas.width else atlas_width;
-        const ah = if (root.atlas.height > 0) root.atlas.height else atlas_height;
-        const fw: f32 = @floatFromInt(@max(aw, 1));
-        const fh: f32 = @floatFromInt(@max(ah, 1));
+        if ((root.atlas.width != 0 and root.atlas.width != atlas_width) or
+            (root.atlas.height != 0 and root.atlas.height != atlas_height))
+        {
+            return error.AtlasDimensionMismatch;
+        }
+        if (!std.math.isFinite(root.atlas.distanceRange) or root.atlas.distanceRange <= 0.0) {
+            return error.InvalidFontMetrics;
+        }
+
+        // Validate all glyph and kerning codepoints before allocating pixels or GPU textures.
+        for (root.glyphs) |g| {
+            _ = try validateJsonCodepoint(g.unicode);
+        }
+        for (root.kerning) |k| {
+            _ = try validateJsonCodepoint(k.unicode1);
+            _ = try validateJsonCodepoint(k.unicode2);
+        }
+
+        const fw: f32 = @floatFromInt(atlas_width);
+        const fh: f32 = @floatFromInt(atlas_height);
         const y_bottom = std.mem.eql(u8, root.atlas.yOrigin, "bottom");
 
         const owned_pixels = try gpa.dupe(u8, rgba_pixels[0..expected_len]);
@@ -316,6 +341,7 @@ pub const MsdfFont = struct {
         }
 
         for (root.glyphs) |g| {
+            const cp = try validateJsonCodepoint(g.unicode);
             const pb = g.planeBounds orelse JsonBounds{};
             const ab = g.atlasBounds orelse JsonBounds{};
             const uv: atlas_mod.UvRect = if (y_bottom) .{
@@ -330,8 +356,8 @@ pub const MsdfFont = struct {
                 .v1 = ab.bottom / fh,
             };
 
-            try font.glyphs.put(gpa, @intCast(g.unicode), .{
-                .codepoint = @intCast(g.unicode),
+            try font.glyphs.put(gpa, cp, .{
+                .codepoint = cp,
                 .advance = g.advance,
                 .plane_bounds = .{ pb.left, pb.bottom, pb.right, pb.top },
                 .uv_rect = uv,
@@ -339,9 +365,11 @@ pub const MsdfFont = struct {
         }
 
         for (root.kerning) |k| {
+            const left_cp = try validateJsonCodepoint(k.unicode1);
+            const right_cp = try validateJsonCodepoint(k.unicode2);
             try font.kerning.put(gpa, .{
-                .left = @intCast(k.unicode1),
-                .right = @intCast(k.unicode2),
+                .left = left_cp,
+                .right = right_cp,
             }, k.advance);
         }
 
@@ -433,13 +461,35 @@ pub const MsdfTextRenderer = struct {
     }
 
     pub fn deinit(self: *MsdfTextRenderer, device: *rhi.Device) void {
-        if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
-        if (self.vs.isValid()) device.destroyShader(self.vs);
-        if (self.fs.isValid()) device.destroyShader(self.fs);
-        if (self.sampler.isValid()) device.destroySampler(self.sampler);
-        if (self.instance_vb.isValid()) device.destroyBuffer(self.instance_vb);
-        if (self.quad_ib.isValid()) device.destroyBuffer(self.quad_ib);
-        if (self.quad_vb.isValid()) device.destroyBuffer(self.quad_vb);
+        if (self.pipeline.isValid()) {
+            device.destroyGraphicsPipeline(self.pipeline);
+            self.pipeline = .invalid;
+        }
+        if (self.vs.isValid()) {
+            device.destroyShader(self.vs);
+            self.vs = .invalid;
+        }
+        if (self.fs.isValid()) {
+            device.destroyShader(self.fs);
+            self.fs = .invalid;
+        }
+        if (self.sampler.isValid()) {
+            device.destroySampler(self.sampler);
+            self.sampler = .invalid;
+        }
+        if (self.instance_vb.isValid()) {
+            device.destroyBuffer(self.instance_vb);
+            self.instance_vb = .invalid;
+            self.instance_capacity = 0;
+        }
+        if (self.quad_ib.isValid()) {
+            device.destroyBuffer(self.quad_ib);
+            self.quad_ib = .invalid;
+        }
+        if (self.quad_vb.isValid()) {
+            device.destroyBuffer(self.quad_vb);
+            self.quad_vb = .invalid;
+        }
 
         self.instances.deinit(self.gpa);
         self.batches.deinit(self.gpa);
@@ -447,16 +497,28 @@ pub const MsdfTextRenderer = struct {
     }
 
     pub fn setShaders(self: *MsdfTextRenderer, device: *rhi.Device, bundle: MsdfShaderBundle) !void {
-        if (self.pipeline.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline);
-            self.pipeline = .invalid;
-        }
+        const new_vs = try device.createShader(bundle.vertex);
+        errdefer device.destroyShader(new_vs);
+
+        const new_fs = try device.createShader(bundle.fragment);
+        errdefer device.destroyShader(new_fs);
+
+        const new_pipe = try buildPipeline(
+            device,
+            new_vs,
+            new_fs,
+            self.target_color_format,
+            self.target_depth_format,
+            self.target_sample_count,
+        );
+
+        if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
         if (self.vs.isValid()) device.destroyShader(self.vs);
         if (self.fs.isValid()) device.destroyShader(self.fs);
 
-        self.vs = try device.createShader(bundle.vertex);
-        self.fs = try device.createShader(bundle.fragment);
-        try self.rebuildPipeline(device);
+        self.vs = new_vs;
+        self.fs = new_fs;
+        self.pipeline = new_pipe;
     }
 
     pub fn configureTarget(
@@ -473,35 +535,40 @@ pub const MsdfTextRenderer = struct {
             return;
         }
         device.waitIdle();
+        if (self.vs.isValid() and self.fs.isValid()) {
+            const new_pipe = try buildPipeline(device, self.vs, self.fs, color_format, depth_format, sample_count);
+            if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
+            self.pipeline = new_pipe;
+        }
         self.target_color_format = color_format;
         self.target_depth_format = depth_format;
         self.target_sample_count = sample_count;
-        if (self.vs.isValid() and self.fs.isValid()) {
-            try self.rebuildPipeline(device);
-        }
     }
 
-    fn rebuildPipeline(self: *MsdfTextRenderer, device: *rhi.Device) !void {
-        if (self.pipeline.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline);
-            self.pipeline = .invalid;
-        }
+    fn buildPipeline(
+        device: *rhi.Device,
+        vs: rhi.ShaderHandle,
+        fs: rhi.ShaderHandle,
+        color_format: rhi.TextureFormat,
+        depth_format: ?rhi.TextureFormat,
+        sample_count: rhi.SampleCount,
+    ) !rhi.PipelineHandle {
         const vb_layouts = [_]rhi.VertexBufferLayout{
             .{ .slot = 0, .stride = @sizeOf(batcher_mod.QuadVertex), .input_rate = .vertex },
             .{ .slot = 1, .stride = @sizeOf(GlyphInstance), .input_rate = .instance },
         };
-        self.pipeline = try device.createGraphicsPipeline(.{
-            .vertex_shader = self.vs,
-            .fragment_shader = self.fs,
+        return device.createGraphicsPipeline(.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
             .vertex_buffers = &vb_layouts,
             .vertex_attributes = &vertex_attributes,
             .topology = .triangle_list,
             .cull_mode = .none,
-            .sample_count = self.target_sample_count,
+            .sample_count = sample_count,
             .depth_test = false,
             .depth_write = false,
-            .color_format = self.target_color_format,
-            .depth_format = self.target_depth_format,
+            .color_format = color_format,
+            .depth_format = depth_format,
             .blend_mode = .alpha_blend,
             .label = "render2d.msdf_text_pipeline",
         });
@@ -509,13 +576,16 @@ pub const MsdfTextRenderer = struct {
 
     fn ensureInstanceCapacity(self: *MsdfTextRenderer, device: *rhi.Device, needed: u32) !void {
         if (needed <= self.instance_capacity) return;
-        const new_cap = @max(needed, @max(self.instance_capacity * 2, 1024));
-        if (self.instance_vb.isValid()) device.destroyBuffer(self.instance_vb);
-        self.instance_vb = try device.createBuffer(.{
-            .size = new_cap * @sizeOf(GlyphInstance),
+        const doubled = std.math.mul(u32, self.instance_capacity, 2) catch needed;
+        const new_cap = @max(needed, @max(doubled, 1024));
+        const byte_size = std.math.mul(u32, new_cap, @sizeOf(GlyphInstance)) catch return rhi.Error.ResourceCreationFailed;
+        const new_vb = try device.createBuffer(.{
+            .size = byte_size,
             .usage = .{ .vertex = true },
             .label = "render2d.msdf_instance_vb",
         });
+        if (self.instance_vb.isValid()) device.destroyBuffer(self.instance_vb);
+        self.instance_vb = new_vb;
         self.instance_capacity = new_cap;
     }
 
@@ -616,9 +686,12 @@ pub const MsdfTextRenderer = struct {
             var prev_cp: ?u21 = null;
 
             const slice = text[line.start..line.end];
-            var view = std.unicode.Utf8View.initUnchecked(slice);
-            var it = view.iterator();
-            while (it.nextCodepoint()) |cp| {
+            var idx: usize = 0;
+            while (idx < slice.len) {
+                const decoded = nextUtf8Codepoint(slice, idx);
+                const cp = decoded.cp;
+                idx = decoded.next_idx;
+
                 if (cp == '\r') continue;
                 if (prev_cp) |p| {
                     pen_x += font.getKerning(p, cp) * fs;
@@ -692,10 +765,11 @@ pub const MsdfTextRenderer = struct {
         if (self.instances.items.len == 0) return;
 
         try self.ensureInstanceCapacity(device, @intCast(self.instances.items.len));
-        try copy_pass.uploadBuffer(
+        try copy_pass.uploadBufferWithCycle(
             self.instance_vb,
             0,
             std.mem.sliceAsBytes(self.instances.items),
+            true,
         );
     }
 
@@ -767,6 +841,27 @@ const LineSpan = struct {
     glyph_count: u32,
 };
 
+const DecodedCodepoint = struct {
+    cp: u21,
+    next_idx: usize,
+};
+
+/// Decodes a single UTF-8 codepoint starting at `bytes[idx]`, replacing any
+/// malformed or truncated sequence with `'?'` and advancing by 1 byte so
+/// subsequent valid ASCII/UTF-8 bytes (such as spaces or newlines) are never swallowed.
+fn nextUtf8Codepoint(bytes: []const u8, idx: usize) DecodedCodepoint {
+    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[idx]) catch {
+        return .{ .cp = '?', .next_idx = idx + 1 };
+    };
+    if (seq_len > bytes.len - idx) {
+        return .{ .cp = '?', .next_idx = idx + 1 };
+    }
+    const cp = std.unicode.utf8Decode(bytes[idx .. idx + seq_len]) catch {
+        return .{ .cp = '?', .next_idx = idx + 1 };
+    };
+    return .{ .cp = cp, .next_idx = idx + seq_len };
+}
+
 fn layoutLines(
     gpa: Allocator,
     font: *const MsdfFont,
@@ -789,9 +884,9 @@ fn layoutLines(
 
     var idx: usize = 0;
     while (idx < text.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(text[idx]) catch 1;
-        const next_idx = @min(idx + seq_len, text.len);
-        const cp = std.unicode.utf8Decode(text[idx..next_idx]) catch '?';
+        const decoded = nextUtf8Codepoint(text, idx);
+        const cp = decoded.cp;
+        const next_idx = decoded.next_idx;
 
         if (cp == '\n') {
             try out.append(gpa, .{
@@ -1507,4 +1602,202 @@ test "MsdfTextRenderer maps glyph top to visual top in both y_down and world Y-u
         const line1_top = projectCorner(main_l, MsdfTextRenderer.unit_quad_verts[3], vp);
         try std.testing.expect(w3.ndc_y > line1_top.ndc_y);
     }
+}
+
+test "MsdfTextRenderer safely decodes invalid UTF-8 without panicking and matches layout metrics" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 800, .height = 600 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var font = try MsdfFont.initBuiltinAscii(std.testing.allocator, &dev);
+    defer font.deinit(&dev);
+
+    var text_r = try MsdfTextRenderer.init(std.testing.allocator, &dev, null);
+    defer text_r.deinit(&dev);
+
+    const uv_a = font.getGlyph('A').?.uv_rect.toArray();
+    const uv_b = font.getGlyph('B').?.uv_rect.toArray();
+    const uv_q = font.getGlyph('?').?.uv_rect.toArray();
+
+    // Truncated 2-byte lead byte before ASCII must emit '?' without swallowing 'B'.
+    {
+        const s_bad = "A\xC3B";
+        const m = text_r.measureText(&font, s_bad, .{ .font_size = 24.0 });
+        try std.testing.expectEqual(@as(u32, 1), m.line_count);
+        try std.testing.expectEqual(@as(u32, 3), m.glyph_count);
+
+        text_r.beginFrame();
+        text_r.drawText(&font, s_bad, math.Vec2.zero, .{ .font_size = 24.0 });
+        try std.testing.expectEqual(@as(usize, 3), text_r.queuedCount());
+        try std.testing.expectEqualSlices(f32, &uv_a, &text_r.instances.items[0].uv_rect);
+        try std.testing.expectEqualSlices(f32, &uv_q, &text_r.instances.items[1].uv_rect);
+        try std.testing.expectEqualSlices(f32, &uv_b, &text_r.instances.items[2].uv_rect);
+    }
+
+    // Truncated 2-byte lead byte before newline must preserve the newline break.
+    {
+        const s_nl = "A\xC3\nB";
+        const m = text_r.measureText(&font, s_nl, .{ .font_size = 24.0 });
+        try std.testing.expectEqual(@as(u32, 2), m.line_count);
+        try std.testing.expectEqual(@as(u32, 3), m.glyph_count);
+
+        text_r.beginFrame();
+        text_r.drawText(&font, s_nl, math.Vec2.zero, .{ .font_size = 24.0 });
+        try std.testing.expectEqual(@as(usize, 3), text_r.queuedCount());
+        try std.testing.expectEqualSlices(f32, &uv_a, &text_r.instances.items[0].uv_rect);
+        try std.testing.expectEqualSlices(f32, &uv_q, &text_r.instances.items[1].uv_rect);
+        try std.testing.expectEqualSlices(f32, &uv_b, &text_r.instances.items[2].uv_rect);
+        try std.testing.expect(text_r.instances.items[2].pos_size[1] > text_r.instances.items[0].pos_size[1]);
+    }
+
+    // Valid multi-byte UTF-8 decodes as a single codepoint (not 2 raw bytes).
+    {
+        const s_utf8 = "Caf\xC3\xA9"; // "Café"
+        const m = text_r.measureText(&font, s_utf8, .{ .font_size = 24.0 });
+        try std.testing.expectEqual(@as(u32, 4), m.glyph_count);
+
+        text_r.beginFrame();
+        text_r.drawText(&font, s_utf8, math.Vec2.zero, .{ .font_size = 24.0 });
+        try std.testing.expectEqual(@as(usize, 4), text_r.queuedCount());
+        try std.testing.expectEqualSlices(f32, &uv_q, &text_r.instances.items[3].uv_rect);
+    }
+
+    // Comprehensive malformed UTF-8 torture corpus across wrapping, shadows, and Y-up world space.
+    const malformed_cases = [_][]const u8{
+        "\xFF",
+        "\x80\xBFok",
+        "\xC0\xAF", // overlong '/'
+        "AB\xC3", // truncated 2-byte at EOF
+        "X\xE2\x82", // truncated 3-byte at EOF
+        "\xF0\x9F\x98", // truncated 4-byte at EOF
+        "S\xED\xA0\x80T", // UTF-16 surrogate half
+        "O\xF4\x90\x80\x80P", // > U+10FFFF
+        "Caf\xC3\xA9 \xFF\xC3\nWorld \xE2\x82\xAC \x80 end",
+    };
+
+    for (malformed_cases) |sample| {
+        const style: TextStyle = .{
+            .font_size = 20.0,
+            .max_width = 90.0,
+            .align_mode = .center,
+            .y_down = false,
+            .shadow_offset = math.Vec2.init(1.0, -1.0),
+            .shadow_color = math.Color.black,
+        };
+        const m = text_r.measureText(&font, sample, style);
+        text_r.beginFrame();
+        text_r.drawWorldText(&font, sample, math.Vec2.init(10.0, 20.0), style);
+        // Shadow + main pass emit 2 * glyph_count instances for the built-in ASCII font.
+        try std.testing.expectEqual(@as(usize, m.glyph_count) * 2, text_r.queuedCount());
+    }
+}
+
+test "MsdfTextRenderer preserves valid GPU handles on growth, shader, and pipeline failures" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 360 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const good_bundle: MsdfShaderBundle = .{
+        .vertex = .{ .stage = .vertex, .spirv = "msdf_vs" },
+        .fragment = .{ .stage = .fragment, .spirv = "msdf_fs" },
+    };
+
+    var tr = try MsdfTextRenderer.init(std.testing.allocator, &dev, good_bundle);
+    defer tr.deinit(&dev);
+
+    const orig_vb = tr.instance_vb;
+    const orig_cap = tr.instance_capacity;
+    const orig_vs = tr.vs;
+    const orig_fs = tr.fs;
+    const orig_pipe = tr.pipeline;
+
+    // Growth failure leaves original buffer valid & intact.
+    dev.fail_next_buffer_create = true;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, tr.ensureInstanceCapacity(&dev, orig_cap + 256));
+    try std.testing.expect(tr.instance_vb.eql(orig_vb) and dev.buffers.isValid(tr.instance_vb));
+    try std.testing.expectEqual(orig_cap, tr.instance_capacity);
+
+    // Shader reload failure leaves original shaders & pipeline valid without leaks.
+    try std.testing.expectError(rhi.Error.UnsupportedShaderFormat, tr.setShaders(&dev, .{
+        .vertex = .{ .stage = .vertex, .spirv = "v2" },
+        .fragment = .{ .stage = .fragment },
+    }));
+    try std.testing.expect(tr.vs.eql(orig_vs) and dev.shaders.isValid(tr.vs));
+    try std.testing.expect(tr.fs.eql(orig_fs) and dev.shaders.isValid(tr.fs));
+    try std.testing.expect(tr.pipeline.eql(orig_pipe) and dev.pipelines.isValid(tr.pipeline));
+    try std.testing.expectEqual(@as(u32, 2), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 1), dev.pipelines.live_count);
+
+    // Pipeline build failure during setShaders rolls back new shaders cleanly.
+    dev.fail_pipeline_create_countdown = 1;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, tr.setShaders(&dev, good_bundle));
+    try std.testing.expect(tr.vs.eql(orig_vs) and dev.shaders.isValid(tr.vs));
+    try std.testing.expect(tr.pipeline.eql(orig_pipe) and dev.pipelines.isValid(tr.pipeline));
+    try std.testing.expectEqual(@as(u32, 2), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 1), dev.pipelines.live_count);
+}
+
+test "MsdfFont loadFromMsdfJson rejects out-of-range codepoints and atlas dimension mismatches" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const fake_px = try std.testing.allocator.alloc(u8, 64 * 64 * 4);
+    defer std.testing.allocator.free(fake_px);
+    @memset(fake_px, 128);
+
+    // 1. Codepoint > 0x1FFFFF in glyphs must return InvalidCodepoint (not panic on @intCast).
+    const bad_glyph_cp =
+        \\{
+        \\  "atlas": { "width": 64, "height": 64 },
+        \\  "glyphs": [ { "unicode": 2097152, "advance": 0.5 } ]
+        \\}
+    ;
+    try std.testing.expectError(
+        error.InvalidCodepoint,
+        MsdfFont.loadFromMsdfJson(std.testing.allocator, &dev, bad_glyph_cp, fake_px, 64, 64),
+    );
+
+    // 2. Surrogate codepoint in kerning must also return InvalidCodepoint.
+    const bad_kern_cp =
+        \\{
+        \\  "atlas": { "width": 64, "height": 64 },
+        \\  "glyphs": [ { "unicode": 65, "advance": 0.5 } ],
+        \\  "kerning": [ { "unicode1": 65, "unicode2": 55296, "advance": -0.02 } ]
+        \\}
+    ;
+    try std.testing.expectError(
+        error.InvalidCodepoint,
+        MsdfFont.loadFromMsdfJson(std.testing.allocator, &dev, bad_kern_cp, fake_px, 64, 64),
+    );
+
+    // 3. Mismatched JSON atlas dimensions vs caller atlas_width/atlas_height must fail.
+    const dim_mismatch =
+        \\{
+        \\  "atlas": { "width": 128, "height": 64 },
+        \\  "glyphs": [ { "unicode": 65, "advance": 0.5 } ]
+        \\}
+    ;
+    try std.testing.expectError(
+        error.AtlasDimensionMismatch,
+        MsdfFont.loadFromMsdfJson(std.testing.allocator, &dev, dim_mismatch, fake_px, 64, 64),
+    );
+
+    // 4. Zero caller dimensions rejected cleanly.
+    try std.testing.expectError(
+        error.InvalidAtlasDimensions,
+        MsdfFont.loadFromMsdfJson(std.testing.allocator, &dev, "{}", fake_px, 0, 64),
+    );
+
+    // No GPU textures leaked from any failed load attempt!
+    try std.testing.expectEqual(@as(u32, 0), dev.textures.live_count);
 }

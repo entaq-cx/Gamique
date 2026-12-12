@@ -13,7 +13,7 @@ struct type_Lighting2DUniform
     float4 shadow_segs[32];
 };
 
-constant float _67 = {};
+constant float _68 = {};
 
 struct main0_out
 {
@@ -31,70 +31,78 @@ struct main0_in
 fragment main0_out main0(main0_in in [[stage_in]], constant type_Lighting2DUniform& Lighting2DUniform [[buffer(0)]], texture2d<float> albedo_tex [[texture(0)]], texture2d<float> normal_tex [[texture(1)]], sampler albedo_sampler [[sampler(0)]], sampler normal_sampler [[sampler(1)]])
 {
     main0_out out = {};
-    float4 _365;
+    float4 _395;
     do
     {
-        float4 _84 = albedo_tex.sample(albedo_sampler, in.in_var_TEXCOORD0);
-        float4 _88 = normal_tex.sample(normal_sampler, in.in_var_TEXCOORD0);
-        float3 _91 = (_88.xyz * 2.0) - float3(1.0);
-        float4 _119;
+        float4 _85 = albedo_tex.sample(albedo_sampler, in.in_var_TEXCOORD0);
+        float4 _89 = normal_tex.sample(normal_sampler, in.in_var_TEXCOORD0);
+        float3 _92 = (_89.xyz * 2.0) - float3(1.0);
+        float4 _98;
         if (in.in_var_TEXCOORD3.x > 0.5)
         {
-            _119 = _84 * in.in_var_TEXCOORD1;
+            _98 = _85 * in.in_var_TEXCOORD1;
         }
         else
         {
-            bool _103;
-            if ((isunordered(Lighting2DUniform.ambient_and_enable.w, 0.5) || Lighting2DUniform.ambient_and_enable.w >= 0.5))
-            {
-                _103 = in.in_var_TEXCOORD3.y < 0.5;
-            }
-            else
-            {
-                _103 = true;
-            }
-            float4 _118;
-            if (_103)
-            {
-                _118 = float4(in.in_var_TEXCOORD1.xyz * mix(1.059999942779541015625, 0.920000016689300537109375, in.in_var_TEXCOORD0.y), in.in_var_TEXCOORD1.w);
-            }
-            else
-            {
-                _118 = in.in_var_TEXCOORD1;
-            }
-            _119 = _118;
+            _98 = in.in_var_TEXCOORD1;
         }
-        bool _127;
+        bool _106;
         if ((isunordered(Lighting2DUniform.ambient_and_enable.w, 0.5) || Lighting2DUniform.ambient_and_enable.w >= 0.5))
         {
-            _127 = in.in_var_TEXCOORD3.y < 0.5;
+            _106 = in.in_var_TEXCOORD3.y < 0.5;
         }
         else
         {
-            _127 = true;
+            _106 = true;
         }
-        if (_127)
+        if (_106)
         {
-            _365 = _119;
+            _395 = _98;
             break;
         }
-        float _134 = _91.x;
-        float _136 = _91.y;
-        float3 _145 = fast::normalize(float3((_134 * in.in_var_TEXCOORD2.z) - (_136 * in.in_var_TEXCOORD2.w), (_134 * in.in_var_TEXCOORD2.w) + (_136 * in.in_var_TEXCOORD2.z), precise::max(_91.z, 0.0500000007450580596923828125)));
+        float _114 = precise::max(_92.z, 0.0500000007450580596923828125);
+        float3 _156;
         float3 _157;
         if (in.in_var_TEXCOORD3.w > 0.5)
         {
-            _157 = fast::normalize(float3(_145.x, (-0.3499999940395355224609375) + (_145.y * 0.5), precise::max(_145.z, 0.3499999940395355224609375)));
+            float _119 = _92.x;
+            float3 _127 = float3((_119 * in.in_var_TEXCOORD2.z) + (_114 * in.in_var_TEXCOORD2.w), (_119 * in.in_var_TEXCOORD2.w) - (_114 * in.in_var_TEXCOORD2.z), _92.y);
+            float _130 = dot(_127, _127);
+            float3 _137;
+            if (_130 > 9.9999999600419720025001879548654e-13)
+            {
+                _137 = _127 * rsqrt(_130);
+            }
+            else
+            {
+                _137 = float3(in.in_var_TEXCOORD2.w, -in.in_var_TEXCOORD2.z, 0.0);
+            }
+            _156 = fast::normalize(float3(0.0, -0.550000011920928955078125, 0.839999973773956298828125));
+            _157 = _137;
         }
         else
         {
-            _157 = _145;
+            float _139 = _92.x;
+            float _141 = _92.y;
+            float3 _147 = float3((_139 * in.in_var_TEXCOORD2.z) - (_141 * in.in_var_TEXCOORD2.w), (_139 * in.in_var_TEXCOORD2.w) + (_141 * in.in_var_TEXCOORD2.z), _114);
+            float _148 = dot(_147, _147);
+            float3 _155;
+            if (_148 > 9.9999999600419720025001879548654e-13)
+            {
+                _155 = _147 * rsqrt(_148);
+            }
+            else
+            {
+                _155 = float3(0.0, 0.0, 1.0);
+            }
+            _156 = float3(0.0, 0.0, 1.0);
+            _157 = _155;
         }
         float3 _162 = float3(in.in_var_TEXCOORD2.xy, in.in_var_TEXCOORD3.z);
         int _170 = min(int(Lighting2DUniform.counts_and_bias.x), 16);
         int _174 = min(int(Lighting2DUniform.counts_and_bias.y), 32);
         float3 _180;
-        _180 = _119.xyz * Lighting2DUniform.ambient_and_enable.xyz;
+        _180 = _98.xyz * Lighting2DUniform.ambient_and_enable.xyz;
         float3 _181;
         float _184;
         float _183;
@@ -124,185 +132,233 @@ fragment main0_out main0(main0_in in [[stage_in]], constant type_Lighting2DUnifo
             {
                 _220 = false;
             }
-            float _235;
+            float _242;
             if (_220)
             {
-                float _231 = smoothstep(Lighting2DUniform.light_spot[_185].w, Lighting2DUniform.light_spot[_185].z, dot((_162.xy - _202.xy) / float2(_205), Lighting2DUniform.light_spot[_185].xy));
-                if (_231 <= 0.001000000047497451305389404296875)
+                float _229 = dot((_162.xy - _202.xy) / float2(_205), Lighting2DUniform.light_spot[_185].xy);
+                float _238;
+                if (Lighting2DUniform.light_spot[_185].z > (Lighting2DUniform.light_spot[_185].w + 9.9999997473787516355514526367188e-06))
+                {
+                    _238 = smoothstep(Lighting2DUniform.light_spot[_185].w, Lighting2DUniform.light_spot[_185].z, _229);
+                }
+                else
+                {
+                    _238 = step(Lighting2DUniform.light_spot[_185].w, _229);
+                }
+                if (_238 <= 0.001000000047497451305389404296875)
                 {
                     _181 = _180;
                     _184 = _183;
                     continue;
                 }
-                _235 = _231;
+                _242 = _238;
             }
             else
             {
-                _235 = 1.0;
+                _242 = 1.0;
             }
-            bool _241;
+            bool _248;
             if (Lighting2DUniform.light_col_int[_185].w >= 0.0)
             {
-                _241 = _174 > 0;
+                _248 = _174 > 0;
             }
             else
             {
-                _241 = false;
+                _248 = false;
             }
-            float _338;
-            float _339;
-            if (_241)
+            float _345;
+            float _346;
+            if (_248)
             {
-                float2 _244 = _202.xy;
-                float _334;
+                float2 _251 = _202.xy;
+                float _341;
                 do
                 {
-                    float2 _248 = _162.xy - _244;
-                    float _249 = length(_248);
-                    bool _254;
-                    if ((isunordered(_249, 0.001000000047497451305389404296875) || _249 > 0.001000000047497451305389404296875))
+                    float2 _255 = _162.xy - _251;
+                    float _256 = length(_255);
+                    bool _261;
+                    if ((isunordered(_256, 0.001000000047497451305389404296875) || _256 > 0.001000000047497451305389404296875))
                     {
-                        _254 = _174 <= 0;
+                        _261 = _174 <= 0;
                     }
                     else
                     {
-                        _254 = true;
+                        _261 = true;
                     }
-                    if (_254)
+                    if (_261)
                     {
-                        _334 = 1.0;
+                        _341 = 1.0;
                         break;
                     }
-                    float _258;
-                    _258 = 1.0;
-                    float _259;
-                    float _330;
-                    bool _331;
-                    int _261 = 0;
+                    float _265;
+                    _265 = 1.0;
+                    float _266;
+                    float _337;
+                    bool _338;
+                    int _268 = 0;
                     for (;;)
                     {
-                        if (_261 < 32)
+                        if (_268 < 32)
                         {
-                            if (_261 >= _174)
+                            if (_268 >= _174)
                             {
-                                _330 = _183;
-                                _331 = false;
+                                _337 = _183;
+                                _338 = false;
                                 break;
                             }
-                            float2 _273 = Lighting2DUniform.shadow_segs[_261].zw - Lighting2DUniform.shadow_segs[_261].xy;
-                            float _274 = _248.x;
-                            float _275 = _273.y;
-                            float _277 = _248.y;
-                            float _278 = _273.x;
-                            float _280 = (_274 * _275) - (_277 * _278);
-                            if (abs(_280) <= 9.9999999747524270787835121154785e-07)
+                            float2 _280 = Lighting2DUniform.shadow_segs[_268].zw - Lighting2DUniform.shadow_segs[_268].xy;
+                            float _281 = _255.x;
+                            float _282 = _280.y;
+                            float _284 = _255.y;
+                            float _285 = _280.x;
+                            float _287 = (_281 * _282) - (_284 * _285);
+                            if (abs(_287) <= 9.9999999747524270787835121154785e-07)
                             {
-                                _259 = _258;
-                                int _262 = _261 + 1;
-                                _258 = _259;
-                                _261 = _262;
+                                _266 = _265;
+                                int _269 = _268 + 1;
+                                _265 = _266;
+                                _268 = _269;
                                 continue;
                             }
-                            float2 _285 = Lighting2DUniform.shadow_segs[_261].xy - _244;
-                            float _286 = _285.x;
-                            float _288 = _285.y;
-                            float _291 = ((_286 * _275) - (_288 * _278)) / _280;
-                            float _295 = ((_286 * _277) - (_288 * _274)) / _280;
-                            bool _300;
-                            if (_291 > 0.00200000009499490261077880859375)
+                            float2 _292 = Lighting2DUniform.shadow_segs[_268].xy - _251;
+                            float _293 = _292.x;
+                            float _295 = _292.y;
+                            float _298 = ((_293 * _282) - (_295 * _285)) / _287;
+                            float _302 = ((_293 * _284) - (_295 * _281)) / _287;
+                            bool _307;
+                            if (_298 > 0.00200000009499490261077880859375)
                             {
-                                _300 = _291 < 0.995999991893768310546875;
+                                _307 = _298 < 0.995999991893768310546875;
                             }
                             else
                             {
-                                _300 = false;
+                                _307 = false;
                             }
-                            float _329;
-                            if (_300)
+                            float _336;
+                            if (_307)
                             {
-                                bool _307;
-                                if (_295 >= 0.0)
+                                bool _314;
+                                if (_302 >= 0.0)
                                 {
-                                    _307 = _295 <= 1.0;
+                                    _314 = _302 <= 1.0;
                                 }
                                 else
                                 {
-                                    _307 = false;
+                                    _314 = false;
                                 }
-                                if (_307)
+                                if (_314)
                                 {
-                                    _330 = 0.0;
-                                    _331 = true;
+                                    _337 = 0.0;
+                                    _338 = true;
                                     break;
                                 }
-                                float _320;
-                                if (_295 < 0.0)
+                                float _327;
+                                if (_302 < 0.0)
                                 {
-                                    _320 = (-_295) * length(_273);
+                                    _327 = (-_302) * length(_280);
                                 }
                                 else
                                 {
-                                    _320 = (_295 - 1.0) * length(_273);
+                                    _327 = (_302 - 1.0) * length(_280);
                                 }
-                                float _322 = precise::max(Lighting2DUniform.counts_and_bias.z * _291, 0.001000000047497451305389404296875);
-                                float _328;
-                                if (_320 < _322)
+                                float _329 = precise::max(Lighting2DUniform.counts_and_bias.z * _298, 0.001000000047497451305389404296875);
+                                float _335;
+                                if (_327 < _329)
                                 {
-                                    _328 = precise::min(_258, _320 / _322);
+                                    _335 = precise::min(_265, _327 / _329);
                                 }
                                 else
                                 {
-                                    _328 = _258;
+                                    _335 = _265;
                                 }
-                                _329 = _328;
+                                _336 = _335;
                             }
                             else
                             {
-                                _329 = _258;
+                                _336 = _265;
                             }
-                            _259 = _329;
-                            int _262 = _261 + 1;
-                            _258 = _259;
-                            _261 = _262;
+                            _266 = _336;
+                            int _269 = _268 + 1;
+                            _265 = _266;
+                            _268 = _269;
                             continue;
                         }
                         else
                         {
-                            _330 = _183;
-                            _331 = false;
+                            _337 = _183;
+                            _338 = false;
                             break;
                         }
                     }
-                    if (_331)
+                    if (_338)
                     {
-                        _334 = _330;
+                        _341 = _337;
                         break;
                     }
-                    _334 = fast::clamp(_258, 0.0, 1.0);
+                    _341 = fast::clamp(_265, 0.0, 1.0);
                     break;
                 } while(false);
-                if (_334 <= 0.001000000047497451305389404296875)
+                if (_341 <= 0.001000000047497451305389404296875)
                 {
                     _181 = _180;
-                    _184 = _334;
+                    _184 = _341;
                     continue;
                 }
-                _338 = _334;
-                _339 = _334;
+                _345 = _341;
+                _346 = _341;
             }
             else
             {
-                _338 = _183;
-                _339 = 1.0;
+                _345 = _183;
+                _346 = 1.0;
             }
-            float3 _340 = fast::normalize(_203);
-            _181 = _180 + ((((_119.xyz * fast::clamp(dot(_157, _340), 0.0, 1.0)) + float3(powr(fast::clamp(dot(_157, fast::normalize(_340 + float3(0.0, 0.0, 1.0))), 0.0, 1.0), 24.0) * Lighting2DUniform.counts_and_bias.w)) * Lighting2DUniform.light_col_int[_185].xyz) * (((abs(Lighting2DUniform.light_col_int[_185].w) * (_213 * _213)) * _235) * _339));
-            _184 = _338;
+            float _347 = dot(_203, _203);
+            float3 _354;
+            if (_347 > 9.9999999600419720025001879548654e-13)
+            {
+                _354 = _203 * rsqrt(_347);
+            }
+            else
+            {
+                _354 = _157;
+            }
+            float _356 = fast::clamp(dot(_157, _354), 0.0, 1.0);
+            float3 _357 = _354 + _156;
+            float _358 = dot(_357, _357);
+            float _367;
+            if (_358 > 9.9999999600419720025001879548654e-13)
+            {
+                _367 = fast::clamp(dot(_157, _357 * rsqrt(_358)), 0.0, 1.0);
+            }
+            else
+            {
+                _367 = 0.0;
+            }
+            bool _372;
+            if (_356 > 0.0)
+            {
+                _372 = _367 > 0.0;
+            }
+            else
+            {
+                _372 = false;
+            }
+            float _378;
+            if (_372)
+            {
+                _378 = powr(_367, 24.0) * Lighting2DUniform.counts_and_bias.w;
+            }
+            else
+            {
+                _378 = 0.0;
+            }
+            _181 = _180 + ((((_98.xyz * _356) + float3(_378)) * Lighting2DUniform.light_col_int[_185].xyz) * (((abs(Lighting2DUniform.light_col_int[_185].w) * (_213 * _213)) * _242) * _346));
+            _184 = _345;
         }
-        _365 = float4(_180, _119.w);
+        _395 = float4(_180, _98.w);
         break;
     } while(false);
-    out.out_var_SV_Target0 = _365;
+    out.out_var_SV_Target0 = _395;
     return out;
 }
 

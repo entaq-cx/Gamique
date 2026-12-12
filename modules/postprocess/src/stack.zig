@@ -65,7 +65,14 @@ pub const TonemapUniform = extern struct {
 
 pub const FxaaUniform = extern struct {
     inv_res_params: [4]f32,
+    /// `x = 1.0` when targeting an sRGB swapchain (decodes FXAA's perceptual sRGB color
+    /// back to linear so hardware sRGB encoding does not double-apply gamma); `y/z/w` reserved.
+    output_params: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 },
 };
+
+comptime {
+    std.debug.assert(@sizeOf(FxaaUniform) == 32);
+}
 
 pub const PostProcessStack = struct {
     gpa: Allocator,
@@ -155,14 +162,18 @@ pub const PostProcessStack = struct {
     }
 
     pub fn setShaders(self: *PostProcessStack, device: *rhi.Device, bundle: ShaderBundle) !void {
-        self.destroyPipelinesAndShaders(device);
-
-        self.fullscreen_vs = try device.createShader(bundle.fullscreen_vert);
-        self.bloom_prefilter_fs = try device.createShader(bundle.bloom_prefilter_frag);
-        self.kawase_down_fs = try device.createShader(bundle.kawase_down_frag);
-        self.kawase_up_fs = try device.createShader(bundle.kawase_up_frag);
-        self.tonemap_fs = try device.createShader(bundle.tonemap_frag);
-        self.fxaa_fs = try device.createShader(bundle.fxaa_frag);
+        const new_fullscreen_vs = try device.createShader(bundle.fullscreen_vert);
+        errdefer device.destroyShader(new_fullscreen_vs);
+        const new_bloom_prefilter_fs = try device.createShader(bundle.bloom_prefilter_frag);
+        errdefer device.destroyShader(new_bloom_prefilter_fs);
+        const new_kawase_down_fs = try device.createShader(bundle.kawase_down_frag);
+        errdefer device.destroyShader(new_kawase_down_fs);
+        const new_kawase_up_fs = try device.createShader(bundle.kawase_up_frag);
+        errdefer device.destroyShader(new_kawase_up_fs);
+        const new_tonemap_fs = try device.createShader(bundle.tonemap_frag);
+        errdefer device.destroyShader(new_tonemap_fs);
+        const new_fxaa_fs = try device.createShader(bundle.fxaa_frag);
+        errdefer device.destroyShader(new_fxaa_fs);
 
         const makePipe = struct {
             fn build(
@@ -188,16 +199,43 @@ pub const PostProcessStack = struct {
             }
         }.build;
 
-        self.bloom_prefilter_pipe = try makePipe(device, self.fullscreen_vs, self.bloom_prefilter_fs, .rgba16_float, .opaque_solid, "post.bloom_prefilter");
-        self.kawase_down_pipe = try makePipe(device, self.fullscreen_vs, self.kawase_down_fs, .rgba16_float, .opaque_solid, "post.kawase_down");
-        self.kawase_up_pipe = try makePipe(device, self.fullscreen_vs, self.kawase_up_fs, .rgba16_float, .additive, "post.kawase_up");
-        self.tonemap_swapchain_pipe = try makePipe(device, self.fullscreen_vs, self.tonemap_fs, device.swapchainFormat(), .opaque_solid, "post.tonemap_swapchain");
-        self.tonemap_ldr_pipe = try makePipe(device, self.fullscreen_vs, self.tonemap_fs, .rgba8_unorm, .opaque_solid, "post.tonemap_ldr");
-        self.fxaa_pipe = try makePipe(device, self.fullscreen_vs, self.fxaa_fs, device.swapchainFormat(), .opaque_solid, "post.fxaa");
+        const new_bloom_prefilter_pipe = try makePipe(device, new_fullscreen_vs, new_bloom_prefilter_fs, .rgba16_float, .opaque_solid, "post.bloom_prefilter");
+        errdefer device.destroyGraphicsPipeline(new_bloom_prefilter_pipe);
+        const new_kawase_down_pipe = try makePipe(device, new_fullscreen_vs, new_kawase_down_fs, .rgba16_float, .opaque_solid, "post.kawase_down");
+        errdefer device.destroyGraphicsPipeline(new_kawase_down_pipe);
+        const new_kawase_up_pipe = try makePipe(device, new_fullscreen_vs, new_kawase_up_fs, .rgba16_float, .additive, "post.kawase_up");
+        errdefer device.destroyGraphicsPipeline(new_kawase_up_pipe);
+        const new_tonemap_swapchain_pipe = try makePipe(device, new_fullscreen_vs, new_tonemap_fs, device.swapchainFormat(), .opaque_solid, "post.tonemap_swapchain");
+        errdefer device.destroyGraphicsPipeline(new_tonemap_swapchain_pipe);
+        const new_tonemap_ldr_pipe = try makePipe(device, new_fullscreen_vs, new_tonemap_fs, .rgba8_unorm, .opaque_solid, "post.tonemap_ldr");
+        errdefer device.destroyGraphicsPipeline(new_tonemap_ldr_pipe);
+        const new_fxaa_pipe = try makePipe(device, new_fullscreen_vs, new_fxaa_fs, device.swapchainFormat(), .opaque_solid, "post.fxaa");
+
+        self.destroyPipelinesAndShaders(device);
+
+        self.fullscreen_vs = new_fullscreen_vs;
+        self.bloom_prefilter_fs = new_bloom_prefilter_fs;
+        self.kawase_down_fs = new_kawase_down_fs;
+        self.kawase_up_fs = new_kawase_up_fs;
+        self.tonemap_fs = new_tonemap_fs;
+        self.fxaa_fs = new_fxaa_fs;
+
+        self.bloom_prefilter_pipe = new_bloom_prefilter_pipe;
+        self.kawase_down_pipe = new_kawase_down_pipe;
+        self.kawase_up_pipe = new_kawase_up_pipe;
+        self.tonemap_swapchain_pipe = new_tonemap_swapchain_pipe;
+        self.tonemap_ldr_pipe = new_tonemap_ldr_pipe;
+        self.fxaa_pipe = new_fxaa_pipe;
     }
 
     pub fn isActive(self: *const PostProcessStack) bool {
-        return self.config.enabled and self.tonemap_swapchain_pipe.isValid();
+        return self.config.enabled and
+            self.bloom_prefilter_pipe.isValid() and
+            self.kawase_down_pipe.isValid() and
+            self.kawase_up_pipe.isValid() and
+            self.tonemap_swapchain_pipe.isValid() and
+            self.tonemap_ldr_pipe.isValid() and
+            self.fxaa_pipe.isValid();
     }
 
     pub fn fxaaEnabled(self: *const PostProcessStack) bool {
@@ -236,6 +274,7 @@ pub const PostProcessStack = struct {
         dst_w: u32,
         dst_h: u32,
         apply_srgb: bool = true,
+        decode_srgb: bool = false,
         use_ldr_pipe: bool = false,
         bloom_active: bool = false,
     };
@@ -373,6 +412,7 @@ pub const PostProcessStack = struct {
                 .src_h = height,
                 .dst_w = width,
                 .dst_h = height,
+                .decode_srgb = swapchain_fmt.isSrgb(),
             };
             _ = try graph.addGraphicsPass(.{
                 .name = "pass.fxaa",
@@ -474,7 +514,7 @@ pub const PostProcessStack = struct {
             .params0 = .{
                 ctx.stack.config.exposure,
                 if (ctx.bloom_active) ctx.stack.config.bloom_intensity else 0.0,
-                @floatFromInt(@intFromEnum(ctx.stack.config.tonemap)),
+                @floatFromInt(@backingInt(ctx.stack.config.tonemap)),
                 if (ctx.apply_srgb) 1.0 else 0.0,
             },
             .params1 = .{
@@ -500,6 +540,12 @@ pub const PostProcessStack = struct {
                 1.0 / @as(f32, @floatFromInt(ctx.src_h)),
                 ctx.stack.config.fxaa_contrast_threshold,
                 ctx.stack.config.fxaa_relative_threshold,
+            },
+            .output_params = .{
+                if (ctx.decode_srgb) 1.0 else 0.0,
+                0.0,
+                0.0,
+                0.0,
             },
         };
         rp.pushFragmentUniform(0, std.mem.asBytes(&u));
@@ -636,4 +682,150 @@ test "AgX tonemapper with 2.2 EOTF outputs linear LDR without double-gamma washo
         try std.testing.expect(bright_red[i] >= 0.0 and bright_red[i] <= 1.0);
     }
     try std.testing.expect(bright_red[0] > bright_red[1] and bright_red[1] > 0.2);
+}
+
+test "PostProcessStack FXAA avoids double-gamma on sRGB swapchains while preserving UNORM sRGB output" {
+    const core = @import("gamique_core");
+    const platform = @import("gamique_platform");
+
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 360 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var stack = try PostProcessStack.init(
+        std.testing.allocator,
+        &dev,
+        .{ .tonemap = .agx, .bloom_enabled = false, .aa_mode = .fxaa },
+        .{
+            .fullscreen_vert = .{ .stage = .vertex, .spirv = "fvs" },
+            .bloom_prefilter_frag = .{ .stage = .fragment, .spirv = "bpf", .num_samplers = 1, .num_uniform_buffers = 1 },
+            .kawase_down_frag = .{ .stage = .fragment, .spirv = "kd", .num_samplers = 1, .num_uniform_buffers = 1 },
+            .kawase_up_frag = .{ .stage = .fragment, .spirv = "ku", .num_samplers = 1, .num_uniform_buffers = 1 },
+            .tonemap_frag = .{ .stage = .fragment, .spirv = "tm", .num_samplers = 2, .num_uniform_buffers = 1 },
+            .fxaa_frag = .{ .stage = .fragment, .spirv = "fx", .num_samplers = 1, .num_uniform_buffers = 1 },
+        },
+    );
+    defer stack.deinit(&dev);
+
+    var arena = core.FrameArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // 1. sRGB swapchain with FXAA: tonemap encodes sRGB into rgba8_unorm for perceptual FXAA,
+    //    and FXAA decodes back to linear so hardware sRGB encoding does not double-apply gamma.
+    const srgb_formats = [_]rhi.TextureFormat{ .bgra8_srgb, .rgba8_srgb };
+    for (srgb_formats) |fmt| {
+        arena.reset();
+        var rg = graph_mod.RenderGraph.init(arena.allocator());
+        const hdr = try rg.createTransientTexture("hdr", .{
+            .width = 640,
+            .height = 360,
+            .format = .rgba16_float,
+            .usage = .{ .color_target = true, .sampler = true },
+        });
+        try stack.addPasses(&rg, 640, 360, hdr, fmt);
+        try std.testing.expectEqual(@as(usize, 2), rg.passes.items.len);
+
+        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].ctx.?));
+        const fxaa_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[1].ctx.?));
+        try std.testing.expect(tm_ctx.apply_srgb);
+        try std.testing.expect(fxaa_ctx.decode_srgb);
+    }
+
+    // 2. Non-sRGB swapchain with FXAA: tonemap encodes sRGB, FXAA passes it through unmodified.
+    const unorm_formats = [_]rhi.TextureFormat{ .bgra8_unorm, .rgba8_unorm };
+    for (unorm_formats) |fmt| {
+        arena.reset();
+        var rg = graph_mod.RenderGraph.init(arena.allocator());
+        const hdr = try rg.createTransientTexture("hdr", .{
+            .width = 640,
+            .height = 360,
+            .format = .rgba16_float,
+            .usage = .{ .color_target = true, .sampler = true },
+        });
+        try stack.addPasses(&rg, 640, 360, hdr, fmt);
+        try std.testing.expectEqual(@as(usize, 2), rg.passes.items.len);
+
+        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].ctx.?));
+        const fxaa_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[1].ctx.?));
+        try std.testing.expect(tm_ctx.apply_srgb);
+        try std.testing.expect(!fxaa_ctx.decode_srgb);
+    }
+
+    // 3. Verify srgbToLinear in fxaa.frag.hlsl is the inverse of linearToSrgb in tonemap.frag.hlsl.
+    const transfer = struct {
+        fn linearToSrgb(c: f32) f32 {
+            if (c < 0.0031308) return c * 12.92;
+            return 1.055 * std.math.pow(f32, @max(c, 0.0), 1.0 / 2.4) - 0.055;
+        }
+        fn srgbToLinear(c: f32) f32 {
+            const clamped = @max(c, 0.0);
+            if (clamped < 0.04045) return clamped / 12.92;
+            return std.math.pow(f32, (clamped + 0.055) / 1.055, 2.4);
+        }
+    };
+    const samples = [_]f32{ 0.0, 0.001, 0.0031308, 0.05, 0.2142, 0.5, 0.85, 1.0 };
+    for (samples) |lin| {
+        const srgb = transfer.linearToSrgb(lin);
+        const decoded = transfer.srgbToLinear(srgb);
+        try std.testing.expectApproxEqAbs(lin, decoded, 1e-5);
+        // Hardware sRGB encode after FXAA decode restores exact perceptual sRGB value.
+        try std.testing.expectApproxEqAbs(srgb, transfer.linearToSrgb(decoded), 1e-5);
+    }
+}
+
+test "PostProcessStack setShaders rolls back cleanly on partial failure and isActive verifies all pipelines" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 360 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const good_bundle: ShaderBundle = .{
+        .fullscreen_vert = .{ .stage = .vertex, .spirv = "fvs" },
+        .bloom_prefilter_frag = .{ .stage = .fragment, .spirv = "bpf" },
+        .kawase_down_frag = .{ .stage = .fragment, .spirv = "kd" },
+        .kawase_up_frag = .{ .stage = .fragment, .spirv = "ku" },
+        .tonemap_frag = .{ .stage = .fragment, .spirv = "tm" },
+        .fxaa_frag = .{ .stage = .fragment, .spirv = "fx" },
+    };
+
+    // 1. Failure on the 6th pipeline (fxaa_pipe) during initial setShaders must leave
+    //    stack cleanly inactive with zero leaked shaders or pipelines.
+    var stack = try PostProcessStack.init(std.testing.allocator, &dev, .{}, null);
+    defer stack.deinit(&dev);
+    try std.testing.expect(!stack.isActive());
+
+    dev.fail_pipeline_create_countdown = 6;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, stack.setShaders(&dev, good_bundle));
+    try std.testing.expect(!stack.isActive());
+    try std.testing.expectEqual(@as(u32, 0), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 0), dev.pipelines.live_count);
+
+    // 2. Valid setShaders activates stack with 6 shaders + 6 pipelines.
+    try stack.setShaders(&dev, good_bundle);
+    try std.testing.expect(stack.isActive());
+    try std.testing.expectEqual(@as(u32, 6), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 6), dev.pipelines.live_count);
+
+    const orig_tonemap = stack.tonemap_swapchain_pipe;
+    const orig_fxaa = stack.fxaa_pipe;
+
+    // 3. Reload failure on 6th pipeline (fxaa_pipe) preserves existing valid pipelines & leaks nothing.
+    dev.fail_pipeline_create_countdown = 6;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, stack.setShaders(&dev, good_bundle));
+    try std.testing.expect(stack.isActive());
+    try std.testing.expect(stack.tonemap_swapchain_pipe.eql(orig_tonemap));
+    try std.testing.expect(stack.fxaa_pipe.eql(orig_fxaa));
+    try std.testing.expectEqual(@as(u32, 6), dev.shaders.live_count);
+    try std.testing.expectEqual(@as(u32, 6), dev.pipelines.live_count);
+
+    // 4. isActive() must return false if fxaa_pipe (or any other required pipeline) is invalid.
+    const saved_fxaa = stack.fxaa_pipe;
+    stack.fxaa_pipe = .invalid;
+    try std.testing.expect(!stack.isActive());
+    stack.fxaa_pipe = saved_fxaa;
+    try std.testing.expect(stack.isActive());
 }

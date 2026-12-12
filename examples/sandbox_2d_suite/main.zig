@@ -179,15 +179,15 @@ pub fn main(init: std.process.Init) !void {
 
     fillProceduralBrickTile(&tile_alb, &tile_nrm, 32, 72, 82, 102, false);
     const floor_reg = (try albedo_atlas.addRegion("floor", 32, 32, &tile_alb)).?;
-    normal_atlas.blitRegionAt(albedo_atlas.getRegion(floor_reg).?.pixel_rect, &tile_nrm, true);
+    try normal_atlas.blitRegionAt(albedo_atlas.getRegion(floor_reg).?.pixel_rect, &tile_nrm, true);
 
     fillProceduralBrickTile(&tile_alb, &tile_nrm, 32, 155, 102, 78, true);
     const wall_reg = (try albedo_atlas.addRegion("wall", 32, 32, &tile_alb)).?;
-    normal_atlas.blitRegionAt(albedo_atlas.getRegion(wall_reg).?.pixel_rect, &tile_nrm, true);
+    try normal_atlas.blitRegionAt(albedo_atlas.getRegion(wall_reg).?.pixel_rect, &tile_nrm, true);
 
     fillProceduralCharacter(&tile_alb, &tile_nrm, 32);
     const hero_reg = (try albedo_atlas.addRegion("hero", 32, 32, &tile_alb)).?;
-    normal_atlas.blitRegionAt(albedo_atlas.getRegion(hero_reg).?.pixel_rect, &tile_nrm, true);
+    try normal_atlas.blitRegionAt(albedo_atlas.getRegion(hero_reg).?.pixel_rect, &tile_nrm, true);
 
     // 2. Built-in crisp ASCII MSDF Font
     var font = try gq.render2d.MsdfFont.initBuiltinAscii(gpa, &app.device);

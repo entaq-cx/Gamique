@@ -144,40 +144,81 @@ pub const Camera2D = struct {
                 };
             },
             .hd2d => {
-                const corners = [_]math.Vec2{
-                    .{ .x = 0.0, .y = 0.0 },
-                    .{ .x = w, .y = 0.0 },
-                    .{ .x = w, .y = h },
-                    .{ .x = 0.0, .y = h },
-                };
-                var min_x: f32 = std.math.inf(f32);
-                var min_y: f32 = std.math.inf(f32);
-                var max_x: f32 = -std.math.inf(f32);
-                var max_y: f32 = -std.math.inf(f32);
-                var valid_count: u32 = 0;
-
                 if (self.viewProj(w, h).inverse()) |inv_vp| {
-                    for (corners) |sc| {
-                        if (unprojectToZ0(inv_vp, sc, w, h)) |wp| {
-                            min_x = @min(min_x, wp.x);
-                            min_y = @min(min_y, wp.y);
-                            max_x = @max(max_x, wp.x);
-                            max_y = @max(max_y, wp.y);
-                            valid_count += 1;
+                    const ndc_corners = [8]math.Vec4{
+                        math.Vec4.init(-1.0, -1.0, 0.0, 1.0),
+                        math.Vec4.init(1.0, -1.0, 0.0, 1.0),
+                        math.Vec4.init(1.0, 1.0, 0.0, 1.0),
+                        math.Vec4.init(-1.0, 1.0, 0.0, 1.0),
+                        math.Vec4.init(-1.0, -1.0, 1.0, 1.0),
+                        math.Vec4.init(1.0, -1.0, 1.0, 1.0),
+                        math.Vec4.init(1.0, 1.0, 1.0, 1.0),
+                        math.Vec4.init(-1.0, 1.0, 1.0, 1.0),
+                    };
+                    var world_corners: [8]math.Vec3 = undefined;
+                    var corners_ok = true;
+                    for (ndc_corners, 0..) |nc, i| {
+                        const clip = inv_vp.mulVec4(nc);
+                        if (@abs(clip.w) < 1e-12 or !std.math.isFinite(clip.w)) {
+                            corners_ok = false;
+                            break;
+                        }
+                        world_corners[i] = clip.xyz().scale(1.0 / clip.w);
+                    }
+
+                    if (corners_ok) {
+                        const edges = [12][2]usize{
+                            // 4 side rays (near -> far)
+                            .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 },
+                            // 4 near-plane edges
+                            .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 0 },
+                            // 4 far-plane edges
+                            .{ 4, 5 }, .{ 5, 6 }, .{ 6, 7 }, .{ 7, 4 },
+                        };
+                        var min_x: f32 = std.math.inf(f32);
+                        var min_y: f32 = std.math.inf(f32);
+                        var max_x: f32 = -std.math.inf(f32);
+                        var max_y: f32 = -std.math.inf(f32);
+                        var hit_count: u32 = 0;
+
+                        for (world_corners) |p| {
+                            if (@abs(p.z) <= 1e-4) {
+                                min_x = @min(min_x, p.x);
+                                min_y = @min(min_y, p.y);
+                                max_x = @max(max_x, p.x);
+                                max_y = @max(max_y, p.y);
+                                hit_count += 1;
+                            }
+                        }
+                        for (edges) |e| {
+                            const pa = world_corners[e[0]];
+                            const pb = world_corners[e[1]];
+                            if ((pa.z > 0.0 and pb.z < 0.0) or (pa.z < 0.0 and pb.z > 0.0)) {
+                                const t = -pa.z / (pb.z - pa.z);
+                                const ix = pa.x + (pb.x - pa.x) * t;
+                                const iy = pa.y + (pb.y - pa.y) * t;
+                                if (std.math.isFinite(ix) and std.math.isFinite(iy)) {
+                                    min_x = @min(min_x, ix);
+                                    min_y = @min(min_y, iy);
+                                    max_x = @max(max_x, ix);
+                                    max_y = @max(max_y, iy);
+                                    hit_count += 1;
+                                }
+                            }
+                        }
+
+                        if (hit_count >= 3 and max_x > min_x and max_y > min_y) {
+                            return .{
+                                .x = min_x,
+                                .y = min_y,
+                                .w = max_x - min_x,
+                                .h = max_y - min_y,
+                            };
                         }
                     }
                 }
 
-                if (valid_count == 4 and max_x > min_x and max_y > min_y) {
-                    return .{
-                        .x = min_x,
-                        .y = min_y,
-                        .w = max_x - min_x,
-                        .h = max_y - min_y,
-                    };
-                }
-
-                // Conservative fallback when horizon is visible
+                // Conservative fallback when projection is singular or does not intersect z = 0
                 const dist = @max(self.hd2d_distance / @max(self.zoom, 0.05), 10.0);
                 const span = dist * 2.0;
                 return .{
@@ -219,13 +260,17 @@ fn unprojectToZ0(inv_vp: math.Mat4, screen_pos: math.Vec2, w: f32, h: f32) ?math
 
     const p0_clip = inv_vp.mulVec4(math.Vec4.init(ndc_x, ndc_y, 0.0, 1.0));
     const p1_clip = inv_vp.mulVec4(math.Vec4.init(ndc_x, ndc_y, 1.0, 1.0));
-    if (@abs(p0_clip.w) < 1e-6 or @abs(p1_clip.w) < 1e-6) return null;
+    if (@abs(p0_clip.w) < 1e-12 or @abs(p1_clip.w) < 1e-12) return null;
 
     const p0 = p0_clip.xyz().scale(1.0 / p0_clip.w);
     const p1 = p1_clip.xyz().scale(1.0 / p1_clip.w);
     const dz = p1.z - p0.z;
-    if (@abs(dz) < 1e-6) return .{ .x = p0.x, .y = p0.y };
+    if (@abs(dz) < 1e-6) {
+        if (@abs(p0.z) <= 1e-4) return .{ .x = p0.x, .y = p0.y };
+        return null;
+    }
     const t = -p0.z / dz;
+    if (t < -1e-6 or t > 1.0 + 1e-6) return null;
     return .{
         .x = p0.x + (p1.x - p0.x) * t,
         .y = p0.y + (p1.y - p0.y) * t,
@@ -307,4 +352,79 @@ test "Camera2D isYUp matches projected +Y NDC direction across all camera modes"
         const ndc_hi_y = hi.y / hi.w;
         try std.testing.expectEqual(c.expected_y_up, ndc_hi_y > ndc_lo_y);
     }
+}
+
+test "Camera2D hd2d visibleBounds and unprojectToZ0 stay valid when horizon is visible" {
+    // Shallow look angle (pitch = 78 deg -> 12 deg below horizontal; half-FOV = 19 deg -> top rays point above horizon)
+    const cam: Camera2D = .{
+        .mode = .hd2d,
+        .position = math.Vec2.init(100.0, 50.0),
+        .hd2d_fov_y_degrees = 38.0,
+        .hd2d_pitch_degrees = 78.0,
+        .hd2d_distance = 420.0,
+        .hd2d_near = 1.0,
+        .hd2d_far = 3000.0,
+    };
+
+    const inv_vp = cam.viewProj(1280.0, 720.0).inverse().?;
+    // Top screen corners point above the horizon: must return null instead of a behind-camera intersection!
+    try std.testing.expect(unprojectToZ0(inv_vp, math.Vec2.init(0.0, 0.0), 1280.0, 720.0) == null);
+    try std.testing.expect(unprojectToZ0(inv_vp, math.Vec2.init(1280.0, 0.0), 1280.0, 720.0) == null);
+    // Bottom screen corners point into the ground ahead of the camera and must unproject cleanly.
+    const bl = unprojectToZ0(inv_vp, math.Vec2.init(0.0, 720.0), 1280.0, 720.0).?;
+    try std.testing.expect(bl.y > -400.0 and bl.y < cam.position.y);
+
+    // screenToWorld above the horizon must safely fall back to camera position (never behind-camera garbage).
+    const sky_world = cam.screenToWorld(math.Vec2.init(640.0, 0.0), 1280.0, 720.0);
+    try std.testing.expectApproxEqAbs(cam.position.x, sky_world.x, 1e-4);
+    try std.testing.expectApproxEqAbs(cam.position.y, sky_world.y, 1e-4);
+
+    // visibleBounds must contain the camera target AND forward visible ground up to hd2d_far,
+    // and must NOT stretch far behind the camera!
+    const bounds = cam.visibleBounds(1280.0, 720.0);
+    try std.testing.expect(bounds.contains(cam.position));
+    try std.testing.expect(bounds.contains(math.Vec2.init(100.0, 1200.0)));
+    // Camera eye sits at y = 50 - sin(78 deg) * 420 ≈ -360.8; bounds must stay in front of the eye!
+    try std.testing.expect(bounds.y > -360.0);
+    try std.testing.expect(!bounds.contains(math.Vec2.init(100.0, -500.0)));
+
+    // Extreme yaw bringing horizon into view must also produce valid forward bounds covering cam.position.
+    const yaw_cam: Camera2D = .{
+        .mode = .hd2d,
+        .position = math.Vec2.init(-40.0, 25.0),
+        .hd2d_fov_y_degrees = 45.0,
+        .hd2d_pitch_degrees = 32.0,
+        .hd2d_yaw_degrees = 84.0,
+        .hd2d_distance = 400.0,
+        .hd2d_far = 2500.0,
+    };
+    const yaw_bounds = yaw_cam.visibleBounds(1280.0, 720.0);
+    try std.testing.expect(yaw_bounds.contains(yaw_cam.position));
+    try std.testing.expect(yaw_bounds.w > 0.0 and yaw_bounds.h > 0.0);
+}
+
+test "Camera2D world_ortho screenToWorld works when zoomed out (|det| < 1e-10)" {
+    const cam: Camera2D = .{
+        .mode = .world_ortho,
+        .position = math.Vec2.init(250.0, -140.0),
+        .zoom = 0.1,
+    };
+    // 1920x1080 at zoom = 0.1 has half_w = 9600, half_h = 5400 (|det| ≈ 9.65e-11).
+    const target_world = math.Vec2.init(4250.0, 2100.0);
+    const screen = cam.worldToScreen(target_world, 1920.0, 1080.0);
+    const round_trip = cam.screenToWorld(screen, 1920.0, 1080.0);
+    try std.testing.expectApproxEqAbs(target_world.x, round_trip.x, 1e-2);
+    try std.testing.expectApproxEqAbs(target_world.y, round_trip.y, 1e-2);
+
+    // Extreme zoom-out (zoom = 0.005) must also round-trip without collapsing to cam.position.
+    const far_cam: Camera2D = .{
+        .mode = .world_ortho,
+        .position = math.Vec2.init(-1000.0, 500.0),
+        .zoom = 0.005,
+    };
+    const far_world = math.Vec2.init(80_000.0, -40_000.0);
+    const far_screen = far_cam.worldToScreen(far_world, 1920.0, 1080.0);
+    const far_rt = far_cam.screenToWorld(far_screen, 1920.0, 1080.0);
+    try std.testing.expectApproxEqAbs(far_world.x, far_rt.x, 1.0);
+    try std.testing.expectApproxEqAbs(far_world.y, far_rt.y, 1.0);
 }

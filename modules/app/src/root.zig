@@ -209,6 +209,7 @@ pub const App = struct {
         errdefer r3d.deinit(&dev);
 
         var reloader = rhi.ShaderHotReloader.init(gpa, config.shadercross_exe);
+        reloader.target_formats = dev.supportedShaderFormats();
         errdefer reloader.deinit();
 
         var hot_reload_arena = std.heap.ArenaAllocator.init(gpa);
@@ -325,7 +326,6 @@ pub const App = struct {
         }
 
         self.r2d.beginFrame();
-        self.r2d.setCullViewport(self.window.pixel_width, self.window.pixel_height);
         self.text.beginFrame();
         self.debug_draw.beginFrame();
         self.r3d.beginFrame();
@@ -385,12 +385,18 @@ pub const App = struct {
         self.device.pollGpuTimings(self.io);
         self.device.resetFrameCounters();
         var cmd = try self.device.beginCommandBuffer();
+        var finalized = false;
+        errdefer if (!finalized) self.device.cancel(&cmd);
 
         const sc_opt = try self.device.acquireSwapchain(&cmd, &self.window);
         const sc = sc_opt orelse {
+            finalized = true;
             try self.device.submit(&cmd);
             return;
         };
+        // Update 2D cull viewport after the user's frame loop finishes so camera pans,
+        // zooms, teleports, and mode changes are never culled against previous-frame bounds.
+        self.r2d.setCullViewport(sc.width, sc.height);
 
         var graph = graph_mod.RenderGraph.init(frame.arena);
 
@@ -557,6 +563,7 @@ pub const App = struct {
             &self.profiler,
             self.io,
         );
+        finalized = true;
         try self.device.submitTimed(&cmd, self.io);
     }
 
@@ -902,6 +909,9 @@ test "App Milestone 0.3 headless MSDF text + DebugDraw 2D/3D + CopyHook runs wit
     try std.testing.expectEqual(@as(u64, 2), st.frame_index);
     // 3D pass (1 debug3d draw) + 2D pass (1 quad + 1 msdf + 1 debug2d = 3 draws) = 4 draw calls
     try std.testing.expectEqual(@as(u32, 4), st.draw_calls);
+    // Dynamic per-frame buffers (r2d, msdf, debug 2D/3D = 4/frame * 2) and full font atlas upload must cycle.
+    try std.testing.expectEqual(@as(u64, 8), app.device.cycled_buffer_uploads);
+    try std.testing.expectEqual(@as(u64, 1), app.device.cycled_texture_uploads);
 }
 
 test "App shader hot-reload preserves bytecode lifetime across partial, repeated, and >16-shader reloads" {
@@ -1084,4 +1094,94 @@ test "App shader hot-reload preserves bytecode lifetime across partial, repeated
     try std.testing.expectEqualStrings("spv-sprite2d.vert-v1", partial_app.bundle_2d.?.vertex.spirv.?);
     try std.testing.expect(partial_app.bundle_3d == null);
     try std.testing.expect(partial_app.bundle_pp == null);
+}
+
+test "App.renderFrame cancels command buffer on mid-frame error and recovers cleanly" {
+    var app = try App.init(std.testing.allocator, std.testing.io, .{
+        .title = "CommandBuffer Error Cancel Test",
+        .width = 640,
+        .height = 360,
+        .shaders_2d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs2d" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs2d" },
+        },
+        .postprocess = .{ .enabled = false },
+    });
+    defer app.deinit();
+
+    // Inject a mid-frame failure during the CopyPass (after beginCommandBuffer & acquireSwapchain).
+    var fail_once = true;
+    app.copy_hook = .{
+        .ctx = &fail_once,
+        .run = struct {
+            fn run(_: *rhi.CopyPass, raw: ?*anyopaque) !void {
+                const flag: *bool = @ptrCast(@alignCast(raw.?));
+                if (flag.*) {
+                    flag.* = false;
+                    return error.UploadFailed;
+                }
+            }
+        }.run,
+    };
+
+    // Frame 1 fails mid-frame: renderFrame must cancel cmd so zero command buffers remain leaked.
+    const f1 = app.beginFrame().?;
+    app.r2d.drawQuad(.{ .pos = math.Vec2.init(8, 8), .size = math.Vec2.init(32, 32), .color = math.Color.white });
+    try std.testing.expectError(error.UploadFailed, app.renderFrame(f1));
+    app.frame_arena.reset();
+
+    try std.testing.expectEqual(@as(u32, 0), app.device.active_command_buffers);
+    try std.testing.expectEqual(@as(u64, 1), app.device.cancelled_command_buffers);
+    try std.testing.expectEqual(@as(u64, 0), app.device.submitted_frames);
+
+    // Frame 2 succeeds cleanly with zero lingering leaked command buffers.
+    const f2 = app.beginFrame().?;
+    app.r2d.drawQuad(.{ .pos = math.Vec2.init(8, 8), .size = math.Vec2.init(32, 32), .color = math.Color.white });
+    app.endFrame(f2);
+
+    try std.testing.expectEqual(@as(u32, 0), app.device.active_command_buffers);
+    try std.testing.expectEqual(@as(u64, 1), app.device.cancelled_command_buffers);
+    try std.testing.expectEqual(@as(u64, 1), app.device.submitted_frames);
+    try std.testing.expectEqual(@as(u32, 1), app.stats().draw_calls);
+    // Also verifies dynamic 2D instance upload cycled cleanly.
+    try std.testing.expectEqual(@as(u64, 1), app.device.cycled_buffer_uploads);
+}
+
+test "App 2D camera culling uses current frame camera after mid-frame teleport and mode switch" {
+    var app = try App.init(std.testing.allocator, std.testing.io, .{
+        .title = "2D Cull Timing Test",
+        .width = 400,
+        .height = 300,
+        .shaders_2d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs2d" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs2d" },
+        },
+        .postprocess = .{ .enabled = false },
+    });
+    defer app.deinit();
+
+    app.r2d.cull_to_camera = true;
+
+    // Frame 1: switch camera from default screen_pixels to world_ortho at (5000, 0) INSIDE the frame body.
+    // A sprite at (5000, 0) must NOT be culled by the stale screen_pixels bounds from before beginFrame()!
+    const f1 = app.beginFrame().?;
+    app.r2d.camera.mode = .world_ortho;
+    app.r2d.camera.position = math.Vec2.init(5000.0, 0.0);
+    app.r2d.drawQuad(.{ .pos = math.Vec2.init(4990.0, -10.0), .size = math.Vec2.init(20.0, 20.0), .color = math.Color.white });
+    app.r2d.drawQuad(.{ .pos = math.Vec2.init(10.0, 10.0), .size = math.Vec2.init(20.0, 20.0), .color = math.Color.red });
+    app.endFrame(f1);
+
+    try std.testing.expectEqual(@as(u32, 1), app.r2d.culled_count);
+    try std.testing.expectEqual(@as(u32, 1), app.stats().instances);
+
+    // Frame 2: teleport camera to (-3000, 1000) AFTER submitting quads.
+    const f2 = app.beginFrame().?;
+    app.r2d.drawQuad(.{ .pos = math.Vec2.init(4990.0, -10.0), .size = math.Vec2.init(20.0, 20.0), .color = math.Color.white });
+    app.r2d.drawQuad(.{ .pos = math.Vec2.init(-3010.0, 990.0), .size = math.Vec2.init(20.0, 20.0), .color = math.Color.green });
+    app.r2d.camera.position = math.Vec2.init(-3000.0, 1000.0);
+    app.endFrame(f2);
+
+    try std.testing.expectEqual(@as(u32, 1), app.r2d.culled_count);
+    try std.testing.expectEqual(@as(u32, 1), app.stats().instances);
+    try std.testing.expectApproxEqAbs(@as(f32, -3010.0), app.r2d.sorted_instances.items[0].pos_size[0], 1e-5);
 }

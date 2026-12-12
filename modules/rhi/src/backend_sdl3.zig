@@ -22,6 +22,7 @@ const TextureEntry = struct {
     handle: *c.GPUTexture,
     width: u32,
     height: u32,
+    mip_levels: u32,
     format: types.TextureFormat,
 };
 
@@ -44,10 +45,19 @@ pub const CopyPass = struct {
     raw: *c.GPUCopyPass,
 
     pub fn uploadBuffer(self: *CopyPass, handle: types.BufferHandle, offset: u32, data: []const u8) types.Error!void {
-        if (data.len == 0) return;
+        return self.uploadBufferWithCycle(handle, offset, data, false);
+    }
+
+    pub fn uploadBufferWithCycle(
+        self: *CopyPass,
+        handle: types.BufferHandle,
+        offset: u32,
+        data: []const u8,
+        cycle: bool,
+    ) types.Error!void {
         const entry = self.device.buffers.getConst(handle) orelse return types.Error.InvalidHandle;
-        const size: u32 = @intCast(data.len);
-        if (offset + size > entry.size) return types.Error.UploadFailed;
+        if (data.len == 0) return;
+        const size = try types.validateBufferUpload(entry.size, offset, data.len);
 
         const transfer = try self.device.acquireStagingBuffer(size);
         const mapped = c.SDL_MapGPUTransferBuffer(self.device.raw, transfer, true) orelse {
@@ -67,8 +77,8 @@ pub const CopyPass = struct {
             .offset = offset,
             .size = size,
         };
-        c.SDL_UploadToGPUBuffer(self.raw, &src_loc, &dst_region, false);
-        self.device.counters.upload_bytes += data.len;
+        c.SDL_UploadToGPUBuffer(self.raw, &src_loc, &dst_region, cycle);
+        self.device.counters.upload_bytes += size;
     }
 
     pub fn uploadTexture(
@@ -77,14 +87,16 @@ pub const CopyPass = struct {
         region: types.TextureUploadRegion,
         pixels: []const u8,
     ) types.Error!void {
-        if (region.width == 0 or region.height == 0) return;
         const entry = self.device.textures.getConst(handle) orelse return types.Error.InvalidHandle;
-        const bpp = entry.format.bytesPerPixel() orelse return types.Error.UploadFailed;
-        if (region.x + region.width > entry.width or region.y + region.height > entry.height) {
-            return types.Error.UploadFailed;
-        }
-        const expected_bytes: u32 = region.width * region.height * bpp;
-        if (pixels.len < expected_bytes) return types.Error.UploadFailed;
+        if (region.width == 0 or region.height == 0) return;
+        const expected_bytes = try types.validateTextureUpload(
+            entry.width,
+            entry.height,
+            entry.mip_levels,
+            entry.format,
+            region,
+            pixels.len,
+        );
 
         const transfer = try self.device.acquireStagingBuffer(expected_bytes);
         const mapped = c.SDL_MapGPUTransferBuffer(self.device.raw, transfer, true) orelse {
@@ -112,7 +124,7 @@ pub const CopyPass = struct {
             .h = region.height,
             .d = 1,
         };
-        c.SDL_UploadToGPUTexture(self.raw, &src_info, &dst_region, false);
+        c.SDL_UploadToGPUTexture(self.raw, &src_info, &dst_region, region.cycle);
         self.device.counters.upload_bytes += expected_bytes;
     }
 
@@ -129,6 +141,8 @@ pub const RenderPass = struct {
     pub fn bindPipeline(self: *RenderPass, handle: types.PipelineHandle) void {
         if (self.device.pipelines.getConst(handle)) |pipe| {
             c.SDL_BindGPUGraphicsPipeline(self.raw, pipe.*);
+        } else {
+            core.log.rhi.warn("bindPipeline: invalid pipeline handle", .{});
         }
     }
 
@@ -160,35 +174,80 @@ pub const RenderPass = struct {
 
     pub fn bindFragmentSamplers(self: *RenderPass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
         if (bindings.len == 0) return;
-        var sdl_bindings: [8]c.GPUTextureSamplerBinding = undefined;
-        const count = @min(bindings.len, sdl_bindings.len);
-        for (0..count) |i| {
-            const tex = self.device.textures.getConst(bindings[i].texture) orelse return;
-            const smp = self.device.samplers.getConst(bindings[i].sampler) orelse return;
-            sdl_bindings[i] = .{
-                .texture = tex.handle,
-                .sampler = smp.*,
-            };
+        if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
+            core.log.rhi.warn("bindFragmentSamplers: slot range overflow", .{});
+            return;
         }
-        c.SDL_BindGPUFragmentSamplers(self.raw, first_slot, &sdl_bindings, @intCast(count));
+        for (bindings, 0..) |b, i| {
+            if (!self.device.textures.isValid(b.texture) or !self.device.samplers.isValid(b.sampler)) {
+                core.log.rhi.warn("bindFragmentSamplers: invalid texture or sampler handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < bindings.len) {
+            var sdl_bindings: [8]c.GPUTextureSamplerBinding = undefined;
+            const chunk = @min(bindings.len - base, sdl_bindings.len);
+            for (0..chunk) |i| {
+                const tex = self.device.textures.getConst(bindings[base + i].texture).?;
+                const smp = self.device.samplers.getConst(bindings[base + i].sampler).?;
+                sdl_bindings[i] = .{
+                    .texture = tex.handle,
+                    .sampler = smp.*,
+                };
+            }
+            c.SDL_BindGPUFragmentSamplers(
+                self.raw,
+                first_slot + @as(u32, @intCast(base)),
+                &sdl_bindings,
+                @intCast(chunk),
+            );
+            base += chunk;
+        }
     }
 
     pub fn bindVertexBuffers(self: *RenderPass, first_slot: u32, bindings: []const types.BufferBinding) void {
         if (bindings.len == 0) return;
-        var sdl_bindings: [8]c.GPUBufferBinding = undefined;
-        const count = @min(bindings.len, sdl_bindings.len);
-        for (0..count) |i| {
-            const buf = self.device.buffers.getConst(bindings[i].buffer) orelse return;
-            sdl_bindings[i] = .{
-                .buffer = buf.handle,
-                .offset = bindings[i].offset,
-            };
+        if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
+            core.log.rhi.warn("bindVertexBuffers: slot range overflow", .{});
+            return;
         }
-        c.SDL_BindGPUVertexBuffers(self.raw, first_slot, &sdl_bindings, @intCast(count));
+        for (bindings, 0..) |b, i| {
+            if (!self.device.buffers.isValid(b.buffer)) {
+                core.log.rhi.warn("bindVertexBuffers: invalid buffer handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < bindings.len) {
+            var sdl_bindings: [8]c.GPUBufferBinding = undefined;
+            const chunk = @min(bindings.len - base, sdl_bindings.len);
+            for (0..chunk) |i| {
+                const buf = self.device.buffers.getConst(bindings[base + i].buffer).?;
+                sdl_bindings[i] = .{
+                    .buffer = buf.handle,
+                    .offset = bindings[base + i].offset,
+                };
+            }
+            c.SDL_BindGPUVertexBuffers(
+                self.raw,
+                first_slot + @as(u32, @intCast(base)),
+                &sdl_bindings,
+                @intCast(chunk),
+            );
+            base += chunk;
+        }
     }
 
     pub fn bindIndexBuffer(self: *RenderPass, binding: types.BufferBinding, index_type: types.IndexType) void {
-        const buf = self.device.buffers.getConst(binding.buffer) orelse return;
+        const buf = self.device.buffers.getConst(binding.buffer) orelse {
+            core.log.rhi.warn("bindIndexBuffer: invalid buffer handle", .{});
+            return;
+        };
         const sdl_binding: c.GPUBufferBinding = .{
             .buffer = buf.handle,
             .offset = binding.offset,
@@ -229,10 +288,95 @@ pub const RenderPass = struct {
     }
 };
 
-const InFlightFence = struct {
-    fence: *c.GPUFence,
-    submit_ts: core.Timestamp,
-};
+/// Fixed-capacity FIFO ring buffer tracking in-flight GPU fences in strict
+/// submission order (oldest at `head`, newest at `(head + count - 1) % capacity`).
+pub fn FenceQueue(comptime FenceT: type, comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+
+        pub const Entry = struct {
+            fence: FenceT,
+            submit_ts: core.Timestamp,
+        };
+
+        entries: [capacity]Entry = undefined,
+        head: usize = 0,
+        count: usize = 0,
+
+        pub inline fn isEmpty(self: *const Self) bool {
+            return self.count == 0;
+        }
+
+        pub inline fn isFull(self: *const Self) bool {
+            return self.count == capacity;
+        }
+
+        pub inline fn len(self: *const Self) usize {
+            return self.count;
+        }
+
+        pub fn push(self: *Self, entry: Entry) void {
+            std.debug.assert(self.count < capacity);
+            const tail = (self.head + self.count) % capacity;
+            self.entries[tail] = entry;
+            self.count += 1;
+        }
+
+        pub fn popOldest(self: *Self) ?Entry {
+            if (self.count == 0) return null;
+            const entry = self.entries[self.head];
+            self.head = (self.head + 1) % capacity;
+            self.count -= 1;
+            if (self.count == 0) self.head = 0;
+            return entry;
+        }
+
+        /// Polls all queued fences in strict FIFO submission order (oldest -> newest).
+        /// Completed fences are released and removed while preserving FIFO order of
+        /// remaining fences so `stats.last_gpu_frame_ns` always reflects the newest
+        /// completed submission and `stats.in_flight_frames` stays exact.
+        pub fn pollCompleted(
+            self: *Self,
+            now_ts: core.Timestamp,
+            stats: *types.GpuTimingStats,
+            ctx: anytype,
+            comptime queryFn: fn (@TypeOf(ctx), FenceT) bool,
+            comptime releaseFn: fn (@TypeOf(ctx), FenceT) void,
+        ) void {
+            var remaining: [capacity]Entry = undefined;
+            var rem_count: usize = 0;
+
+            var i: usize = 0;
+            while (i < self.count) : (i += 1) {
+                const entry = self.entries[(self.head + i) % capacity];
+                if (queryFn(ctx, entry.fence)) {
+                    stats.last_gpu_frame_ns = core.compat.elapsedNs(entry.submit_ts, now_ts);
+                    stats.completed_gpu_frames += 1;
+                    releaseFn(ctx, entry.fence);
+                } else {
+                    remaining[rem_count] = entry;
+                    rem_count += 1;
+                }
+            }
+
+            if (rem_count != self.count) {
+                for (0..rem_count) |j| {
+                    self.entries[j] = remaining[j];
+                }
+                self.head = 0;
+                self.count = rem_count;
+            }
+            stats.in_flight_frames = @intCast(self.count);
+        }
+    };
+}
+
+fn formatDebugLabel(buf: *[128]u8, label: []const u8) [*:0]const u8 {
+    const n = @min(label.len, buf.len - 1);
+    @memcpy(buf[0..n], label[0..n]);
+    buf[n] = 0;
+    return @ptrCast(buf);
+}
 
 pub const Sdl3Device = struct {
     gpa: Allocator,
@@ -257,7 +401,7 @@ pub const Sdl3Device = struct {
     pipelines: core.HandlePool(types.PipelineHandle.tag_type, *c.GPUGraphicsPipeline) = .{},
     counters: types.DrawCounters = .{},
 
-    in_flight_fences: [8]?InFlightFence = @splat(null),
+    in_flight_fences: FenceQueue(*c.GPUFence, 8) = .{},
     timing_stats: types.GpuTimingStats = .{},
 
     pub fn init(gpa: Allocator, win: *platform.SdlWindow, config: types.DeviceConfig) types.Error!Sdl3Device {
@@ -316,12 +460,10 @@ pub const Sdl3Device = struct {
     pub fn deinit(self: *Sdl3Device) void {
         _ = c.SDL_WaitForGPUIdle(self.raw);
 
-        for (&self.in_flight_fences) |*slot| {
-            if (slot.*) |entry| {
-                c.SDL_ReleaseGPUFence(self.raw, entry.fence);
-                slot.* = null;
-            }
+        while (self.in_flight_fences.popOldest()) |entry| {
+            c.SDL_ReleaseGPUFence(self.raw, entry.fence);
         }
+        self.timing_stats.in_flight_frames = 0;
 
         for (self.pipelines.slots.items) |slot| {
             if (slot.occupied) c.SDL_ReleaseGPUGraphicsPipeline(self.raw, slot.value);
@@ -368,6 +510,14 @@ pub const Sdl3Device = struct {
         return self.depth_stencil_fmt;
     }
 
+    pub fn supportedShaderFormats(self: *const Sdl3Device) types.ShaderFormatMask {
+        return .{
+            .spirv = (self.supported_formats & c.GPU_SHADERFORMAT_SPIRV) != 0,
+            .dxil = (self.supported_formats & c.GPU_SHADERFORMAT_DXIL) != 0,
+            .msl = (self.supported_formats & c.GPU_SHADERFORMAT_MSL) != 0,
+        };
+    }
+
     pub fn supportsTextureFormat(self: *const Sdl3Device, format: types.TextureFormat, usage: types.TextureUsage) bool {
         return c.SDL_GPUTextureSupportsFormat(
             self.raw,
@@ -403,10 +553,11 @@ pub const Sdl3Device = struct {
             if (self.staging_capacity >= needed_bytes) return existing;
             c.SDL_ReleaseGPUTransferBuffer(self.raw, existing);
             self.staging_buffer = null;
-            self.staging_capacity = 0;
         }
 
-        const alloc_size = @max(needed_bytes, @max(self.staging_capacity * 2, 256 * 1024));
+        const prev_cap = self.staging_capacity;
+        self.staging_capacity = 0;
+        const alloc_size = nextStagingCapacity(prev_cap, needed_bytes);
         const info: c.GPUTransferBufferCreateInfo = .{
             .usage = .upload,
             .size = alloc_size,
@@ -427,6 +578,8 @@ pub const Sdl3Device = struct {
         if (self.depth_tex) |old| {
             c.SDL_ReleaseGPUTexture(self.raw, old);
             self.depth_tex = null;
+            self.depth_width = 0;
+            self.depth_height = 0;
         }
 
         const info: c.GPUTextureCreateInfo = .{
@@ -465,6 +618,10 @@ pub const Sdl3Device = struct {
             sdl3.gpu.logLastError("SDL_CreateGPUBuffer");
             return types.Error.ResourceCreationFailed;
         };
+        if (self.debug_markers and desc.label.len > 0) {
+            var name_buf: [128]u8 = undefined;
+            c.SDL_SetGPUBufferName(self.raw, buf, formatDebugLabel(&name_buf, desc.label));
+        }
         return self.buffers.insert(self.gpa, .{ .handle = buf, .size = desc.size }) catch {
             c.SDL_ReleaseGPUBuffer(self.raw, buf);
             return types.Error.OutOfMemory;
@@ -478,6 +635,9 @@ pub const Sdl3Device = struct {
     }
 
     pub fn createTexture(self: *Sdl3Device, desc: types.TextureDesc) types.Error!types.TextureHandle {
+        if (desc.width == 0 or desc.height == 0 or desc.mip_levels == 0) {
+            return types.Error.ResourceCreationFailed;
+        }
         const info: c.GPUTextureCreateInfo = .{
             .type = .@"2d",
             .format = toSdlTextureFormat(desc.format),
@@ -494,15 +654,13 @@ pub const Sdl3Device = struct {
         };
         if (self.debug_markers and desc.label.len > 0) {
             var name_buf: [128]u8 = undefined;
-            const n = @min(desc.label.len, name_buf.len - 1);
-            @memcpy(name_buf[0..n], desc.label[0..n]);
-            name_buf[n] = 0;
-            c.SDL_SetGPUTextureName(self.raw, tex, @ptrCast(&name_buf));
+            c.SDL_SetGPUTextureName(self.raw, tex, formatDebugLabel(&name_buf, desc.label));
         }
         return self.textures.insert(self.gpa, .{
             .handle = tex,
             .width = desc.width,
             .height = desc.height,
+            .mip_levels = desc.mip_levels,
             .format = desc.format,
         }) catch {
             c.SDL_ReleaseGPUTexture(self.raw, tex);
@@ -598,8 +756,23 @@ pub const Sdl3Device = struct {
         const vs = (self.shaders.getConst(desc.vertex_shader) orelse return types.Error.InvalidHandle).*;
         const fs = (self.shaders.getConst(desc.fragment_shader) orelse return types.Error.InvalidHandle).*;
 
-        var vb_descs: [8]c.GPUVertexBufferDescription = undefined;
-        const vb_count = @min(desc.vertex_buffers.len, vb_descs.len);
+        if (desc.vertex_buffers.len > types.max_vertex_buffers) {
+            core.log.rhi.warn("createGraphicsPipeline: vertex_buffers.len ({d}) exceeds max ({d})", .{
+                desc.vertex_buffers.len,
+                types.max_vertex_buffers,
+            });
+            return types.Error.ResourceCreationFailed;
+        }
+        if (desc.vertex_attributes.len > types.max_vertex_attributes) {
+            core.log.rhi.warn("createGraphicsPipeline: vertex_attributes.len ({d}) exceeds max ({d})", .{
+                desc.vertex_attributes.len,
+                types.max_vertex_attributes,
+            });
+            return types.Error.ResourceCreationFailed;
+        }
+
+        var vb_descs: [types.max_vertex_buffers]c.GPUVertexBufferDescription = undefined;
+        const vb_count = desc.vertex_buffers.len;
         for (0..vb_count) |i| {
             vb_descs[i] = .{
                 .slot = desc.vertex_buffers[i].slot,
@@ -612,8 +785,8 @@ pub const Sdl3Device = struct {
             };
         }
 
-        var attrs: [16]c.GPUVertexAttribute = undefined;
-        const attr_count = @min(desc.vertex_attributes.len, attrs.len);
+        var attrs: [types.max_vertex_attributes]c.GPUVertexAttribute = undefined;
+        const attr_count = desc.vertex_attributes.len;
         for (0..attr_count) |i| {
             attrs[i] = .{
                 .location = desc.vertex_attributes[i].location,
@@ -623,10 +796,15 @@ pub const Sdl3Device = struct {
             };
         }
 
-        const color_targets = [_]c.GPUColorTargetDescription{.{
-            .format = toSdlTextureFormat(desc.color_format),
-            .blend_state = toSdlBlendState(desc.blend_mode),
-        }};
+        var resolved_targets_buf: [types.max_color_targets]types.ColorTargetDesc = undefined;
+        const resolved_targets = try types.resolvePipelineColorTargets(desc, &resolved_targets_buf);
+        var color_targets: [types.max_color_targets]c.GPUColorTargetDescription = undefined;
+        for (resolved_targets, 0..) |ct, i| {
+            color_targets[i] = .{
+                .format = toSdlTextureFormat(ct.format),
+                .blend_state = toSdlBlendState(ct.blend_mode),
+            };
+        }
 
         const info: c.GPUGraphicsPipelineCreateInfo = .{
             .vertex_shader = vs,
@@ -670,8 +848,8 @@ pub const Sdl3Device = struct {
                 .enable_stencil_test = desc.stencil_test,
             },
             .target_info = .{
-                .color_target_descriptions = &color_targets,
-                .num_color_targets = 1,
+                .color_target_descriptions = if (resolved_targets.len > 0) &color_targets else null,
+                .num_color_targets = @intCast(resolved_targets.len),
                 .depth_stencil_format = if (desc.depth_format) |df| toSdlTextureFormat(df) else .invalid,
                 .has_depth_stencil_target = desc.depth_format != null,
             },
@@ -710,10 +888,12 @@ pub const Sdl3Device = struct {
             return types.Error.SwapchainAcquireFailed;
         }
         const tex = sc_tex orelse return null;
+        // Record swapchain acquisition immediately so `cancel()` respects SDL_GPU's rule
+        // against calling SDL_CancelGPUCommandBuffer after a swapchain texture is acquired.
+        cmd.swapchain_texture = tex;
         if (w == 0 or h == 0) return null;
 
         try self.ensureDepthTexture(w, h);
-        cmd.swapchain_texture = tex;
         cmd.swapchain_width = w;
         cmd.swapchain_height = h;
         return .{ .width = w, .height = h, .texture = tex };
@@ -728,8 +908,15 @@ pub const Sdl3Device = struct {
     }
 
     pub fn beginRenderPass(self: *Sdl3Device, cmd: *CommandBuffer, desc: types.RenderPassDesc) types.Error!RenderPass {
-        var color_infos: [4]c.GPUColorTargetInfo = undefined;
-        const color_count = @min(desc.color_attachments.len, color_infos.len);
+        if (desc.color_attachments.len > types.max_color_targets) {
+            core.log.rhi.warn("beginRenderPass: color_attachments.len ({d}) exceeds max ({d})", .{
+                desc.color_attachments.len,
+                types.max_color_targets,
+            });
+            return types.Error.PassFailed;
+        }
+        var color_infos: [types.max_color_targets]c.GPUColorTargetInfo = undefined;
+        const color_count = desc.color_attachments.len;
         for (0..color_count) |i| {
             const att = desc.color_attachments[i];
             const tex: *c.GPUTexture = switch (att.target) {
@@ -762,26 +949,29 @@ pub const Sdl3Device = struct {
         var depth_info: c.GPUDepthStencilTargetInfo = undefined;
         var depth_ptr: ?*const c.GPUDepthStencilTargetInfo = null;
         if (desc.depth_attachment) |da| {
-            const dtex: ?*c.GPUTexture = if (da.use_default_depth)
-                self.depth_tex
-            else if (self.textures.getConst(da.texture)) |entry|
-                entry.handle
-            else
-                null;
+            const depth_target: struct { handle: *c.GPUTexture, format: types.TextureFormat } = if (da.use_default_depth) .{
+                .handle = self.depth_tex orelse return types.Error.PassFailed,
+                .format = self.depth_fmt,
+            } else blk: {
+                const entry = self.textures.getConst(da.texture) orelse return types.Error.InvalidHandle;
+                break :blk .{ .handle = entry.handle, .format = entry.format };
+            };
 
-            if (dtex) |tex| {
-                depth_info = .{
-                    .texture = tex,
-                    .clear_depth = da.clear_depth,
-                    .load_op = toSdlLoadOp(da.load_op),
-                    .store_op = toSdlStoreOp(da.store_op),
-                    .stencil_load_op = toSdlLoadOp(da.stencil_load_op),
-                    .stencil_store_op = toSdlStoreOp(da.stencil_store_op),
-                    .cycle = (da.load_op == .clear),
-                    .clear_stencil = da.clear_stencil,
-                };
-                depth_ptr = &depth_info;
-            }
+            const has_stencil = depth_target.format.hasStencil();
+            const effective_stencil_load: types.LoadOp = if (has_stencil) da.stencil_load_op else .dont_care;
+            const effective_stencil_store: types.StoreOp = if (has_stencil) da.stencil_store_op else .dont_care;
+
+            depth_info = .{
+                .texture = depth_target.handle,
+                .clear_depth = da.clear_depth,
+                .load_op = toSdlLoadOp(da.load_op),
+                .store_op = toSdlStoreOp(da.store_op),
+                .stencil_load_op = toSdlLoadOp(effective_stencil_load),
+                .stencil_store_op = toSdlStoreOp(effective_stencil_store),
+                .cycle = types.shouldCycleDepthTarget(da.load_op, effective_stencil_load, has_stencil),
+                .clear_stencil = da.clear_stencil,
+            };
+            depth_ptr = &depth_info;
         }
 
         const raw = c.SDL_BeginGPURenderPass(
@@ -809,22 +999,28 @@ pub const Sdl3Device = struct {
         }
     }
 
+    /// Polls in-flight fences in FIFO submission order and updates `timing_stats`.
+    ///
+    /// Note: Fence polling measures CPU-observed submit-to-completion wall latency
+    /// (which includes presentation/VSync wait and CPU poll cadence) until SDL_GPU
+    /// exposes hardware GPU timestamp queries.
     pub fn pollGpuTimings(self: *Sdl3Device, io: core.Io) void {
         const now_ts = core.compat.now(io);
-        var active: u32 = 0;
-        for (&self.in_flight_fences) |*slot| {
-            if (slot.*) |entry| {
-                if (c.SDL_QueryGPUFence(self.raw, entry.fence)) {
-                    self.timing_stats.last_gpu_frame_ns = core.compat.elapsedNs(entry.submit_ts, now_ts);
-                    self.timing_stats.completed_gpu_frames += 1;
-                    c.SDL_ReleaseGPUFence(self.raw, entry.fence);
-                    slot.* = null;
-                } else {
-                    active += 1;
-                }
+        const Callbacks = struct {
+            fn query(raw: *c.GPUDevice, fence: *c.GPUFence) bool {
+                return c.SDL_QueryGPUFence(raw, fence);
             }
-        }
-        self.timing_stats.in_flight_frames = active;
+            fn release(raw: *c.GPUDevice, fence: *c.GPUFence) void {
+                c.SDL_ReleaseGPUFence(raw, fence);
+            }
+        };
+        self.in_flight_fences.pollCompleted(
+            now_ts,
+            &self.timing_stats,
+            self.raw,
+            Callbacks.query,
+            Callbacks.release,
+        );
     }
 
     pub fn submit(_: *Sdl3Device, cmd: *CommandBuffer) types.Error!void {
@@ -834,26 +1030,20 @@ pub const Sdl3Device = struct {
         }
     }
 
+    /// Submits `cmd` with an attached fence tracked in a FIFO ring buffer (capacity 8).
+    /// When all 8 slots are occupied, blocks on the true oldest submitted fence before
+    /// submitting the new command buffer.
     pub fn submitTimed(self: *Sdl3Device, cmd: *CommandBuffer, io: core.Io) types.Error!void {
         self.pollGpuTimings(io);
 
-        var free_idx: ?usize = null;
-        for (self.in_flight_fences, 0..) |slot, i| {
-            if (slot == null) {
-                free_idx = i;
-                break;
-            }
-        }
-
-        if (free_idx == null) {
-            if (self.in_flight_fences[0]) |oldest| {
+        if (self.in_flight_fences.isFull()) {
+            if (self.in_flight_fences.popOldest()) |oldest| {
+                self.timing_stats.in_flight_frames = @intCast(self.in_flight_fences.len());
                 const fences = [_]*c.GPUFence{oldest.fence};
                 _ = c.SDL_WaitForGPUFences(self.raw, true, &fences, 1);
                 self.timing_stats.last_gpu_frame_ns = core.compat.elapsedNs(oldest.submit_ts, core.compat.now(io));
                 self.timing_stats.completed_gpu_frames += 1;
                 c.SDL_ReleaseGPUFence(self.raw, oldest.fence);
-                self.in_flight_fences[0] = null;
-                free_idx = 0;
             }
         }
 
@@ -862,14 +1052,20 @@ pub const Sdl3Device = struct {
             sdl3.gpu.logLastError("SDL_SubmitGPUCommandBufferAndAcquireFence");
             return types.Error.SubmitFailed;
         };
-        self.in_flight_fences[free_idx.?] = .{
+        self.in_flight_fences.push(.{
             .fence = fence,
             .submit_ts = submit_ts,
-        };
-        self.timing_stats.in_flight_frames += 1;
+        });
+        self.timing_stats.in_flight_frames = @intCast(self.in_flight_fences.len());
     }
 
     pub fn cancel(_: *Sdl3Device, cmd: *CommandBuffer) void {
+        if (cmd.swapchain_texture != null) {
+            // SDL_GPU forbids SDL_CancelGPUCommandBuffer after a swapchain texture has been
+            // acquired; submitting cleanly releases both the command buffer and swapchain image.
+            _ = c.SDL_SubmitGPUCommandBuffer(cmd.raw);
+            return;
+        }
         _ = c.SDL_CancelGPUCommandBuffer(cmd.raw);
     }
 
@@ -1070,4 +1266,97 @@ fn toSdlStoreOp(op: types.StoreOp) c.GPUStoreOp {
         .resolve => .resolve,
         .resolve_and_store => .resolve_and_store,
     };
+}
+
+/// Computes the next transfer staging buffer capacity using exponential 2x growth
+/// (clamped safely against `u32` overflow and floored at 256 KiB).
+pub fn nextStagingCapacity(current_capacity: u32, needed_bytes: u32) u32 {
+    const min_staging_bytes: u32 = 256 * 1024;
+    if (current_capacity >= needed_bytes and current_capacity > 0) return current_capacity;
+    const doubled = std.math.mul(u32, current_capacity, 2) catch needed_bytes;
+    return @max(needed_bytes, @max(doubled, min_staging_bytes));
+}
+
+test "Sdl3Device nextStagingCapacity doubles geometrically without overflow" {
+    // Initial small upload uses 256 KiB floor
+    try std.testing.expectEqual(@as(u32, 256 * 1024), nextStagingCapacity(0, 1024));
+    // Subsequent upload fitting within capacity reuses it
+    try std.testing.expectEqual(@as(u32, 256 * 1024), nextStagingCapacity(256 * 1024, 200 * 1024));
+    // Incrementally larger upload doubles previous capacity (256 KiB -> 512 KiB -> 1 MiB)
+    try std.testing.expectEqual(@as(u32, 512 * 1024), nextStagingCapacity(256 * 1024, 300 * 1024));
+    try std.testing.expectEqual(@as(u32, 1024 * 1024), nextStagingCapacity(512 * 1024, 600 * 1024));
+    // Large jump exceeding 2x allocates exact needed size
+    try std.testing.expectEqual(@as(u32, 4 * 1024 * 1024), nextStagingCapacity(512 * 1024, 4 * 1024 * 1024));
+    // Near-u32-max avoids arithmetic overflow
+    const huge: u32 = 0x9000_0000;
+    try std.testing.expectEqual(huge, nextStagingCapacity(0x8000_0001, huge));
+}
+
+test "Sdl3Device FenceQueue maintains strict FIFO oldest-wait, wrap-around order, and exact in_flight_frames" {
+    const MockCtx = struct {
+        signaled: [32]bool = @splat(false),
+        released_order: [32]u32 = @splat(0),
+        released_count: usize = 0,
+
+        fn query(ctx: *@This(), id: u32) bool {
+            return ctx.signaled[id];
+        }
+        fn release(ctx: *@This(), id: u32) void {
+            ctx.released_order[ctx.released_count] = id;
+            ctx.released_count += 1;
+        }
+    };
+
+    var q: FenceQueue(u32, 8) = .{};
+    var stats: types.GpuTimingStats = .{};
+    var ctx: MockCtx = .{};
+
+    // Submit 8 fences (ids 1..8) with distinct timestamps 10ms, 20ms, ..., 80ms
+    for (1..9) |id| {
+        q.push(.{
+            .fence = @intCast(id),
+            .submit_ts = .{ .nanoseconds = @as(i96, @intCast(id)) * 10_000_000 },
+        });
+    }
+    stats.in_flight_frames = @intCast(q.len());
+    try std.testing.expect(q.isFull());
+    try std.testing.expectEqual(@as(u32, 8), stats.in_flight_frames);
+
+    // Full-queue eviction must pop the TRUE oldest (1), then push 9 at wrapped slot 0,
+    // keeping in_flight_frames == 8 (never 9!).
+    const oldest1 = q.popOldest().?;
+    try std.testing.expectEqual(@as(u32, 1), oldest1.fence);
+    stats.in_flight_frames = @intCast(q.len());
+    try std.testing.expectEqual(@as(u32, 7), stats.in_flight_frames);
+
+    q.push(.{ .fence = 9, .submit_ts = .{ .nanoseconds = 90_000_000 } });
+    stats.in_flight_frames = @intCast(q.len());
+    try std.testing.expectEqual(@as(u32, 8), stats.in_flight_frames);
+
+    // Next full-queue eviction must pop fence 2 (NOT fence 9 which now resides at index 0!).
+    const oldest2 = q.popOldest().?;
+    try std.testing.expectEqual(@as(u32, 2), oldest2.fence);
+    q.push(.{ .fence = 10, .submit_ts = .{ .nanoseconds = 100_000_000 } });
+    stats.in_flight_frames = @intCast(q.len());
+    try std.testing.expectEqual(@as(u32, 8), stats.in_flight_frames);
+
+    // Signal both older fence 3 (higher ring index) and newest fence 10 (lower ring index 1).
+    // Poll at t = 105ms: FIFO poll must visit 3 BEFORE 10, so last_gpu_frame_ns reflects 10 (5ms), NOT 3 (75ms)!
+    ctx.signaled[3] = true;
+    ctx.signaled[10] = true;
+    q.pollCompleted(.{ .nanoseconds = 105_000_000 }, &stats, &ctx, MockCtx.query, MockCtx.release);
+
+    try std.testing.expectEqual(@as(u64, 5_000_000), stats.last_gpu_frame_ns);
+    try std.testing.expectEqual(@as(u64, 2), stats.completed_gpu_frames);
+    try std.testing.expectEqual(@as(u32, 6), stats.in_flight_frames);
+    try std.testing.expectEqual(@as(usize, 2), ctx.released_count);
+    try std.testing.expectEqual(@as(u32, 3), ctx.released_order[0]);
+    try std.testing.expectEqual(@as(u32, 10), ctx.released_order[1]);
+
+    // Remaining fences must still drain in exact FIFO order: 4, 5, 6, 7, 8, 9
+    const expected_rem = [_]u32{ 4, 5, 6, 7, 8, 9 };
+    for (expected_rem) |exp| {
+        try std.testing.expectEqual(exp, q.popOldest().?.fence);
+    }
+    try std.testing.expect(q.isEmpty());
 }

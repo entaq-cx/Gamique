@@ -28,13 +28,17 @@ float cross2(float2 a, float2 b) {
     return a.x * b.y - a.y * b.x;
 }
 
+float3 safeNormalize3(float3 v, float3 fallback) {
+    float len_sq = dot(v, v);
+    return (len_sq > 1e-12) ? (v * rsqrt(len_sq)) : fallback;
+}
+
 float evalShadowOcclusion(float2 light_xy, float2 frag_xy, int seg_count, float penumbra_px) {
     float2 ray_d = frag_xy - light_xy;
     float ray_len = length(ray_d);
     if (ray_len <= 1e-3 || seg_count <= 0) return 1.0;
 
     float min_vis = 1.0;
-    float soft_scale = max(penumbra_px, 0.5) / max(ray_len, 1.0);
 
     for (int s = 0; s < 32; ++s) {
         if (s >= seg_count) break;
@@ -61,7 +65,7 @@ float evalShadowOcclusion(float2 light_xy, float2 frag_xy, int seg_count, float 
             }
         }
     }
-    return saturate(min_vis + soft_scale * 0.0);
+    return saturate(min_vis);
 }
 
 float4 main(PSInput input) : SV_Target0 {
@@ -72,15 +76,7 @@ float4 main(PSInput input) : SV_Target0 {
     float4 texel = albedo_tex.Sample(albedo_sampler, input.uv);
     float3 normal_sample = normal_tex.Sample(normal_sampler, input.uv).xyz * 2.0 - 1.0;
 
-    float4 base_col;
-    if (has_tex > 0.5) {
-        base_col = texel * input.color;
-    } else if (ambient_and_enable.w < 0.5 || lit_factor < 0.5) {
-        float grad = lerp(1.06, 0.92, input.uv.y);
-        base_col = float4(input.color.rgb * grad, input.color.a);
-    } else {
-        base_col = input.color;
-    }
+    float4 base_col = (has_tex > 0.5) ? (texel * input.color) : input.color;
 
     if (ambient_and_enable.w < 0.5 || lit_factor < 0.5) {
         return base_col;
@@ -88,17 +84,29 @@ float4 main(PSInput input) : SV_Target0 {
 
     float c = input.world_and_rot.z;
     float s = input.world_and_rot.w;
-    float2 n_rot = float2(
-        normal_sample.x * c - normal_sample.y * s,
-        normal_sample.x * s + normal_sample.y * c
-    );
-    float3 N = normalize(float3(n_rot.x, n_rot.y, max(normal_sample.z, 0.05)));
+    float nz = max(normal_sample.z, 0.05);
+    float3 N;
+    float3 V;
     if (is_upright > 0.5) {
-        N = normalize(float3(N.x, -0.35 + N.y * 0.5, max(N.z, 0.35)));
+        // Upright HD-2D sprite stands vertically in the rotated XZ plane facing (s, -c, 0) (-Y when rot = 0):
+        // Tangent T = (c, s, 0), Bitangent B = (0, 0, 1) (+Z), Front Normal N_face = (s, -c, 0).
+        float3 n_world = float3(
+            normal_sample.x * c + nz * s,
+            normal_sample.x * s - nz * c,
+            normal_sample.y
+        );
+        N = safeNormalize3(n_world, float3(s, -c, 0.0));
+        V = normalize(float3(0.0, -0.55, 0.84));
+    } else {
+        float2 n_rot = float2(
+            normal_sample.x * c - normal_sample.y * s,
+            normal_sample.x * s + normal_sample.y * c
+        );
+        N = safeNormalize3(float3(n_rot.x, n_rot.y, nz), float3(0.0, 0.0, 1.0));
+        V = float3(0.0, 0.0, 1.0);
     }
 
     float3 world_pos = float3(input.world_and_rot.xy, input.flags.z);
-    float3 V = float3(0.0, 0.0, 1.0);
 
     float3 accum = base_col.rgb * ambient_and_enable.rgb;
     int light_count = min((int)counts_and_bias.x, 16);
@@ -127,7 +135,7 @@ float4 main(PSInput input) : SV_Target0 {
         if (lsp.w > -1.5 && dist_2d > 1e-4) {
             float2 frag_from_light = (world_pos.xy - light_pos.xy) / dist_2d;
             float cos_theta = dot(frag_from_light, lsp.xy);
-            spot_atten = smoothstep(lsp.w, lsp.z, cos_theta);
+            spot_atten = (lsp.z > lsp.w + 1e-5) ? smoothstep(lsp.w, lsp.z, cos_theta) : step(lsp.w, cos_theta);
             if (spot_atten <= 0.001) continue;
         }
 
@@ -137,10 +145,12 @@ float4 main(PSInput input) : SV_Target0 {
             if (shadow <= 0.001) continue;
         }
 
-        float3 L = normalize(to_light);
+        float3 L = safeNormalize3(to_light, N);
         float ndotl = saturate(dot(N, L));
-        float3 H = normalize(L + V);
-        float spec = pow(saturate(dot(N, H)), 24.0) * spec_strength;
+        float3 half_vec = L + V;
+        float half_len_sq = dot(half_vec, half_vec);
+        float ndoth = (half_len_sq > 1e-12) ? saturate(dot(N, half_vec * rsqrt(half_len_sq))) : 0.0;
+        float spec = (ndotl > 0.0 && ndoth > 0.0) ? pow(ndoth, 24.0) * spec_strength : 0.0;
 
         float intensity = abs(lci.w);
         accum += (base_col.rgb * ndotl + spec) * lci.rgb * (intensity * atten * spot_atten * shadow);

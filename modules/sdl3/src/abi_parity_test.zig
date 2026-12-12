@@ -58,11 +58,18 @@ test "SDL3 c_api.zig matches <SDL3/SDL.h> enum ordinals, bitflags, and struct la
 
         // EventType
         eEnum("SDL_EVENT_QUIT", c.EventType.quit),
+        eEnum("SDL_EVENT_WINDOW_SHOWN", c.EventType.window_shown),
+        eEnum("SDL_EVENT_WINDOW_HIDDEN", c.EventType.window_hidden),
         eEnum("SDL_EVENT_WINDOW_RESIZED", c.EventType.window_resized),
         eEnum("SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED", c.EventType.window_pixel_size_changed),
         eEnum("SDL_EVENT_WINDOW_MINIMIZED", c.EventType.window_minimized),
+        eEnum("SDL_EVENT_WINDOW_MAXIMIZED", c.EventType.window_maximized),
         eEnum("SDL_EVENT_WINDOW_RESTORED", c.EventType.window_restored),
+        eEnum("SDL_EVENT_WINDOW_FOCUS_GAINED", c.EventType.window_focus_gained),
+        eEnum("SDL_EVENT_WINDOW_FOCUS_LOST", c.EventType.window_focus_lost),
         eEnum("SDL_EVENT_WINDOW_CLOSE_REQUESTED", c.EventType.window_close_requested),
+        eEnum("SDL_EVENT_WINDOW_DISPLAY_CHANGED", c.EventType.window_display_changed),
+        eEnum("SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED", c.EventType.window_display_scale_changed),
         eEnum("SDL_EVENT_KEY_DOWN", c.EventType.key_down),
         eEnum("SDL_EVENT_KEY_UP", c.EventType.key_up),
         eEnum("SDL_EVENT_MOUSE_MOTION", c.EventType.mouse_motion),

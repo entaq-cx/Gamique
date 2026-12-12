@@ -67,11 +67,18 @@ pub const Rect = extern struct {
 
 pub const EventType = enum(u32) {
     quit = 0x100,
+    window_shown = 0x202,
+    window_hidden = 0x203,
     window_resized = 0x206,
     window_pixel_size_changed = 0x207,
     window_minimized = 0x209,
+    window_maximized = 0x20a,
     window_restored = 0x20b,
+    window_focus_gained = 0x20e,
+    window_focus_lost = 0x20f,
     window_close_requested = 0x210,
+    window_display_changed = 0x213,
+    window_display_scale_changed = 0x214,
     key_down = 0x300,
     key_up = 0x301,
     mouse_motion = 0x400,
@@ -694,14 +701,21 @@ pub const GPUStorageTextureReadWriteBinding = extern struct {
 // ---------------------------------------------------------------------------
 
 pub extern "c" fn SDL_Init(flags: InitFlags) bool;
+pub extern "c" fn SDL_InitSubSystem(flags: InitFlags) bool;
+pub extern "c" fn SDL_QuitSubSystem(flags: InitFlags) void;
+pub extern "c" fn SDL_WasInit(flags: InitFlags) InitFlags;
 pub extern "c" fn SDL_Quit() void;
 pub extern "c" fn SDL_GetError() [*:0]const u8;
 pub extern "c" fn SDL_SetAppMetadata(appname: ?[*:0]const u8, appversion: ?[*:0]const u8, appidentifier: ?[*:0]const u8) bool;
 
 pub extern "c" fn SDL_CreateWindow(title: [*:0]const u8, w: c_int, h: c_int, flags: WindowFlags) ?*Window;
 pub extern "c" fn SDL_DestroyWindow(window: *Window) void;
+pub extern "c" fn SDL_GetWindowID(window: *Window) WindowID;
 pub extern "c" fn SDL_SetWindowTitle(window: *Window, title: [*:0]const u8) bool;
+pub extern "c" fn SDL_GetWindowSize(window: *Window, w: *c_int, h: *c_int) bool;
 pub extern "c" fn SDL_GetWindowSizeInPixels(window: *Window, w: *c_int, h: *c_int) bool;
+pub extern "c" fn SDL_GetWindowPixelDensity(window: *Window) f32;
+pub extern "c" fn SDL_GetWindowDisplayScale(window: *Window) f32;
 pub extern "c" fn SDL_PollEvent(event: *Event) bool;
 
 // SDL_GPU

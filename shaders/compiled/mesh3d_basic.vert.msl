@@ -7,6 +7,7 @@ struct type_VertexUniform3D
 {
     float4x4 mvp;
     float4x4 model;
+    float4x4 normal_matrix;
 };
 
 struct main0_out
@@ -29,10 +30,21 @@ struct main0_in
 vertex main0_out main0(main0_in in [[stage_in]], constant type_VertexUniform3D& VertexUniform3D [[buffer(0)]])
 {
     main0_out out = {};
-    float4 _44 = float4(in.in_var_TEXCOORD0, 1.0);
-    out.gl_Position = VertexUniform3D.mvp * _44;
-    out.out_var_TEXCOORD0 = (VertexUniform3D.model * _44).xyz;
-    out.out_var_TEXCOORD1 = fast::normalize(in.in_var_TEXCOORD1 * float3x3(float4(VertexUniform3D.model[0][0], VertexUniform3D.model[1][0], VertexUniform3D.model[2][0], VertexUniform3D.model[3][0]).xyz, float4(VertexUniform3D.model[0][1], VertexUniform3D.model[1][1], VertexUniform3D.model[2][1], VertexUniform3D.model[3][1]).xyz, float4(VertexUniform3D.model[0][2], VertexUniform3D.model[1][2], VertexUniform3D.model[2][2], VertexUniform3D.model[3][2]).xyz));
+    float4 _49 = float4(in.in_var_TEXCOORD0, 1.0);
+    float3 _64 = in.in_var_TEXCOORD1 * float3x3(float4(VertexUniform3D.normal_matrix[0][0], VertexUniform3D.normal_matrix[1][0], VertexUniform3D.normal_matrix[2][0], VertexUniform3D.normal_matrix[3][0]).xyz, float4(VertexUniform3D.normal_matrix[0][1], VertexUniform3D.normal_matrix[1][1], VertexUniform3D.normal_matrix[2][1], VertexUniform3D.normal_matrix[3][1]).xyz, float4(VertexUniform3D.normal_matrix[0][2], VertexUniform3D.normal_matrix[1][2], VertexUniform3D.normal_matrix[2][2], VertexUniform3D.normal_matrix[3][2]).xyz);
+    float _65 = dot(_64, _64);
+    float3 _72;
+    if (_65 > 9.9999999600419720025001879548654e-13)
+    {
+        _72 = _64 * rsqrt(_65);
+    }
+    else
+    {
+        _72 = float3(0.0, 1.0, 0.0);
+    }
+    out.gl_Position = VertexUniform3D.mvp * _49;
+    out.out_var_TEXCOORD0 = (VertexUniform3D.model * _49).xyz;
+    out.out_var_TEXCOORD1 = _72;
     out.out_var_TEXCOORD2 = in.in_var_TEXCOORD2;
     out.out_var_TEXCOORD3 = in.in_var_TEXCOORD3;
     return out;

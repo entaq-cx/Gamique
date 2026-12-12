@@ -5,12 +5,27 @@ SamplerState linear_sampler : register(s0, space2);
 
 cbuffer FxaaUniform : register(b0, space3) {
     float4 inv_res_params; // xy = 1/viewport_size, z = contrast_threshold, w = relative_threshold
+    float4 output_params;  // x = decode_srgb_to_linear (1.0 for sRGB swapchain, 0.0 for UNORM), yzw = reserved
 };
 
 struct PSInput {
     float4 clip_pos : SV_Position;
     float2 uv       : TEXCOORD0;
 };
+
+float3 srgbToLinear(float3 c) {
+    float3 clamped = max(c, 0.0);
+    float3 lo = clamped / 12.92;
+    float3 hi = pow((clamped + 0.055) / 1.055, 2.4);
+    return lerp(lo, hi, step(0.04045, clamped));
+}
+
+float3 finalizeOutput(float3 srgb_rgb) {
+    if (output_params.x > 0.5) {
+        return srgbToLinear(srgb_rgb);
+    }
+    return srgb_rgb;
+}
 
 float sampleLuma(float2 uv) {
     float4 s = ldr_tex.Sample(linear_sampler, uv);
@@ -33,7 +48,7 @@ float4 main(PSInput input) : SV_Target0 {
     float luma_range = luma_max - luma_min;
 
     if (luma_range < max(inv_res_params.z, luma_max * inv_res_params.w)) {
-        return float4(center.rgb, 1.0);
+        return float4(finalizeOutput(center.rgb), 1.0);
     }
 
     float luma_nw = sampleLuma(uv + float2(-rcp.x, -rcp.y));
@@ -121,5 +136,5 @@ float4 main(PSInput input) : SV_Target0 {
         final_uv.x += final_offset * step_len;
     }
 
-    return float4(ldr_tex.Sample(linear_sampler, final_uv).rgb, 1.0);
+    return float4(finalizeOutput(ldr_tex.Sample(linear_sampler, final_uv).rgb), 1.0);
 }

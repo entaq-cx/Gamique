@@ -92,9 +92,12 @@ pub fn main(init: std.process.Init) !void {
         \\const rhi = @import("gamique_rhi");
         \\
         \\pub const ShaderReflection = rhi.ShaderReflection;
+        \\pub const ExpectedBindings = rhi.shader_reflection.ExpectedBindings;
         \\pub const toShaderDesc = rhi.shader_reflection.toShaderDesc;
+        \\pub const isVertexFormatCompatible = rhi.shader_reflection.isVertexFormatCompatible;
         \\pub const assertVertexLayout = rhi.shader_reflection.assertVertexLayout;
         \\pub const assertBindings = rhi.shader_reflection.assertBindings;
+        \\pub const assertResourceBindings = rhi.shader_reflection.assertResourceBindings;
         \\
         \\
     );

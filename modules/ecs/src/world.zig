@@ -127,8 +127,10 @@ pub const World = struct {
     }
 
     /// Attaches or updates a component on a live entity.
+    /// Returns `error.InvalidEntity` if `entity` is invalid or `error.StaleEntity` if not alive.
     pub fn set(self: *World, entity: Entity, component: anytype) !void {
-        std.debug.assert(self.isAlive(entity));
+        if (!entity.isValid()) return error.InvalidEntity;
+        if (!self.isAlive(entity)) return error.StaleEntity;
         const T = @TypeOf(component);
         const s = try self.ensureStore(T);
         try s.set(self.gpa, entity, component);
@@ -318,4 +320,32 @@ test "World spawn, view2, despawn, and entity generation reuse" {
     const e4 = try world.spawn();
     try std.testing.expectEqual(e1.index, e4.index);
     try std.testing.expect(e4.generation != e1.generation);
+}
+
+test "World set enforces entity validity and liveness at runtime across all optimize modes" {
+    const Pos = struct { x: f32, y: f32 };
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    // 1. Invalid handle is rejected cleanly without creating stores.
+    try std.testing.expectError(error.InvalidEntity, world.set(Entity.invalid, Pos{ .x = 1, .y = 2 }));
+    try std.testing.expect(world.store(Pos) == null);
+
+    // 2. Despawned handle is rejected before and after its index is recycled by a new entity.
+    const old_ent = try world.spawn();
+    try world.set(old_ent, Pos{ .x = 10, .y = 20 });
+    try std.testing.expect(world.despawn(old_ent));
+
+    try std.testing.expectError(error.StaleEntity, world.set(old_ent, Pos{ .x = 999, .y = 999 }));
+
+    const new_ent = try world.spawn();
+    try std.testing.expectEqual(old_ent.index, new_ent.index);
+    try std.testing.expect(new_ent.generation != old_ent.generation);
+
+    try world.set(new_ent, Pos{ .x = 50, .y = 60 });
+    // Stale old_ent must NEVER overwrite live new_ent's component (even in ReleaseFast)!
+    try std.testing.expectError(error.StaleEntity, world.set(old_ent, Pos{ .x = -100, .y = -200 }));
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), world.get(Pos, new_ent).?.x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), world.get(Pos, new_ent).?.y, 1e-6);
+    try std.testing.expect(world.get(Pos, old_ent) == null);
 }

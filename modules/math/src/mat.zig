@@ -227,12 +227,17 @@ pub const Mat4 = extern struct {
         };
     }
 
-    /// Standard 4x4 matrix inverse via cofactor/adjugate expansion. Returns `null` if singular.
+    /// Standard 4x4 matrix inverse via `f64` cofactor/adjugate expansion.
+    ///
+    /// Uses double-precision intermediates with a scale-relative singularity check
+    /// so valid small-determinant transforms (e.g. zoomed-out 2D orthographic cameras
+    /// or small-scale 3D matrices where `|det| < 1e-10`) invert accurately while
+    /// singular, non-finite, or `f32`-overflowing inverses return `null`.
     pub fn inverse(m: Mat4) ?Mat4 {
-        const c0 = m.cols[0];
-        const c1 = m.cols[1];
-        const c2 = m.cols[2];
-        const c3 = m.cols[3];
+        const c0 = [4]f64{ m.cols[0][0], m.cols[0][1], m.cols[0][2], m.cols[0][3] };
+        const c1 = [4]f64{ m.cols[1][0], m.cols[1][1], m.cols[1][2], m.cols[1][3] };
+        const c2 = [4]f64{ m.cols[2][0], m.cols[2][1], m.cols[2][2], m.cols[2][3] };
+        const c3 = [4]f64{ m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3] };
 
         const s0 = c0[0] * c1[1] - c1[0] * c0[1];
         const s1 = c0[0] * c2[1] - c2[0] * c0[1];
@@ -248,38 +253,136 @@ pub const Mat4 = extern struct {
         const c1_pair = c0[2] * c2[3] - c2[2] * c0[3];
         const c0_pair = c0[2] * c1[3] - c1[2] * c0[3];
 
-        const det = s0 * c5_pair - s1 * c4_pair + s2 * c3_pair + s3 * c2_pair - s4 * c1_pair + s5 * c0_pair;
-        if (@abs(det) < 1e-10) return null;
+        const t0 = s0 * c5_pair;
+        const t1 = s1 * c4_pair;
+        const t2 = s2 * c3_pair;
+        const t3 = s3 * c2_pair;
+        const t4 = s4 * c1_pair;
+        const t5 = s5 * c0_pair;
+
+        const det = t0 - t1 + t2 + t3 - t4 + t5;
+        const max_term = @max(
+            @max(@abs(t0), @abs(t1)),
+            @max(@max(@abs(t2), @abs(t3)), @max(@abs(t4), @abs(t5))),
+        );
+        if (!std.math.isFinite(det) or !std.math.isFinite(max_term) or max_term == 0.0) return null;
+        if (@abs(det) <= max_term * 1e-14 or @abs(det) < std.math.floatMin(f64)) return null;
         const inv_det = 1.0 / det;
 
-        return .{
-            .cols = .{
-                .{
-                    (c1[1] * c5_pair - c2[1] * c4_pair + c3[1] * c3_pair) * inv_det,
-                    (-c0[1] * c5_pair + c2[1] * c2_pair - c3[1] * c1_pair) * inv_det,
-                    (c0[1] * c4_pair - c1[1] * c2_pair + c3[1] * c0_pair) * inv_det,
-                    (-c0[1] * c3_pair + c1[1] * c1_pair - c2[1] * c0_pair) * inv_det,
-                },
-                .{
-                    (-c1[0] * c5_pair + c2[0] * c4_pair - c3[0] * c3_pair) * inv_det,
-                    (c0[0] * c5_pair - c2[0] * c2_pair + c3[0] * c1_pair) * inv_det,
-                    (-c0[0] * c4_pair + c1[0] * c2_pair - c3[0] * c0_pair) * inv_det,
-                    (c0[0] * c3_pair - c1[0] * c1_pair + c2[0] * c0_pair) * inv_det,
-                },
-                .{
-                    (c1[3] * s5 - c2[3] * s4 + c3[3] * s3) * inv_det,
-                    (-c0[3] * s5 + c2[3] * s2 - c3[3] * s1) * inv_det,
-                    (c0[3] * s4 - c1[3] * s2 + c3[3] * s0) * inv_det,
-                    (-c0[3] * s3 + c1[3] * s1 - c2[3] * s0) * inv_det,
-                },
-                .{
-                    (-c1[2] * s5 + c2[2] * s4 - c3[2] * s3) * inv_det,
-                    (c0[2] * s5 - c2[2] * s2 + c3[2] * s1) * inv_det,
-                    (-c0[2] * s4 + c1[2] * s2 - c3[2] * s0) * inv_det,
-                    (c0[2] * s3 - c1[2] * s1 + c2[2] * s0) * inv_det,
-                },
+        const out_f64 = [4][4]f64{
+            .{
+                (c1[1] * c5_pair - c2[1] * c4_pair + c3[1] * c3_pair) * inv_det,
+                (-c0[1] * c5_pair + c2[1] * c2_pair - c3[1] * c1_pair) * inv_det,
+                (c0[1] * c4_pair - c1[1] * c2_pair + c3[1] * c0_pair) * inv_det,
+                (-c0[1] * c3_pair + c1[1] * c1_pair - c2[1] * c0_pair) * inv_det,
+            },
+            .{
+                (-c1[0] * c5_pair + c2[0] * c4_pair - c3[0] * c3_pair) * inv_det,
+                (c0[0] * c5_pair - c2[0] * c2_pair + c3[0] * c1_pair) * inv_det,
+                (-c0[0] * c4_pair + c1[0] * c2_pair - c3[0] * c0_pair) * inv_det,
+                (c0[0] * c3_pair - c1[0] * c1_pair + c2[0] * c0_pair) * inv_det,
+            },
+            .{
+                (c1[3] * s5 - c2[3] * s4 + c3[3] * s3) * inv_det,
+                (-c0[3] * s5 + c2[3] * s2 - c3[3] * s1) * inv_det,
+                (c0[3] * s4 - c1[3] * s2 + c3[3] * s0) * inv_det,
+                (-c0[3] * s3 + c1[3] * s1 - c2[3] * s0) * inv_det,
+            },
+            .{
+                (-c1[2] * s5 + c2[2] * s4 - c3[2] * s3) * inv_det,
+                (c0[2] * s5 - c2[2] * s2 + c3[2] * s1) * inv_det,
+                (-c0[2] * s4 + c1[2] * s2 - c3[2] * s0) * inv_det,
+                (c0[2] * s3 - c1[2] * s1 + c2[2] * s0) * inv_det,
             },
         };
+
+        var out: Mat4 = undefined;
+        inline for (0..4) |c| {
+            inline for (0..4) |r| {
+                const v: f32 = @floatCast(out_f64[c][r]);
+                if (!std.math.isFinite(v)) return null;
+                out.cols[c][r] = v;
+            }
+        }
+        return out;
+    }
+
+    /// Computes the 3x3 inverse-transpose normal matrix embedded in a 4x4 matrix
+    /// so surface normals remain orthogonal to transformed tangents under non-uniform
+    /// and negative/mirrored scales. Falls back cleanly to cofactors or identity for
+    /// singular (flattened) transforms without producing NaNs.
+    pub fn normalMatrix(m: Mat4) Mat4 {
+        const c0 = [3]f64{ m.cols[0][0], m.cols[0][1], m.cols[0][2] };
+        const c1 = [3]f64{ m.cols[1][0], m.cols[1][1], m.cols[1][2] };
+        const c2 = [3]f64{ m.cols[2][0], m.cols[2][1], m.cols[2][2] };
+
+        // Cofactor matrix columns: cof(M)_j = c_{(j+1)%3} x c_{(j+2)%3}
+        // Satisfies M^T * cof(M) = det(M) * I => (M^-1)^T = cof(M) / det(M)
+        const cof0 = [3]f64{
+            c1[1] * c2[2] - c1[2] * c2[1],
+            c1[2] * c2[0] - c1[0] * c2[2],
+            c1[0] * c2[1] - c1[1] * c2[0],
+        };
+        const cof1 = [3]f64{
+            c2[1] * c0[2] - c2[2] * c0[1],
+            c2[2] * c0[0] - c2[0] * c0[2],
+            c2[0] * c0[1] - c2[1] * c0[0],
+        };
+        const cof2 = [3]f64{
+            c0[1] * c1[2] - c0[2] * c1[1],
+            c0[2] * c1[0] - c0[0] * c1[2],
+            c0[0] * c1[1] - c0[1] * c1[0],
+        };
+
+        const t0 = c0[0] * cof0[0];
+        const t1 = c0[1] * cof0[1];
+        const t2 = c0[2] * cof0[2];
+        const det = t0 + t1 + t2;
+        const max_term = @max(@abs(t0), @max(@abs(t1), @abs(t2)));
+
+        if (std.math.isFinite(det) and std.math.isFinite(max_term) and
+            max_term > 0.0 and @abs(det) > max_term * 1e-14 and @abs(det) >= std.math.floatMin(f64))
+        {
+            const inv_det = 1.0 / det;
+            const candidate: Mat4 = .{
+                .cols = .{
+                    .{ @floatCast(cof0[0] * inv_det), @floatCast(cof0[1] * inv_det), @floatCast(cof0[2] * inv_det), 0.0 },
+                    .{ @floatCast(cof1[0] * inv_det), @floatCast(cof1[1] * inv_det), @floatCast(cof1[2] * inv_det), 0.0 },
+                    .{ @floatCast(cof2[0] * inv_det), @floatCast(cof2[1] * inv_det), @floatCast(cof2[2] * inv_det), 0.0 },
+                    .{ 0.0, 0.0, 0.0, 1.0 },
+                },
+            };
+            var all_finite = true;
+            inline for (0..3) |col| {
+                inline for (0..3) |r| {
+                    if (!std.math.isFinite(candidate.cols[col][r])) all_finite = false;
+                }
+            }
+            if (all_finite) return candidate;
+        }
+
+        // Singular or overflowing inverse: fall back to normalized cofactors (preserves plane normal
+        // for 1-axis flattened meshes) or identity if degenerate.
+        var max_cof: f64 = 0.0;
+        const cofs = [3][3]f64{ cof0, cof1, cof2 };
+        for (cofs) |col| {
+            for (col) |v| {
+                if (!std.math.isFinite(v)) return Mat4.identity;
+                max_cof = @max(max_cof, @abs(v));
+            }
+        }
+        if (max_cof > std.math.floatMin(f64)) {
+            const scale = 1.0 / max_cof;
+            return .{
+                .cols = .{
+                    .{ @floatCast(cof0[0] * scale), @floatCast(cof0[1] * scale), @floatCast(cof0[2] * scale), 0.0 },
+                    .{ @floatCast(cof1[0] * scale), @floatCast(cof1[1] * scale), @floatCast(cof1[2] * scale), 0.0 },
+                    .{ @floatCast(cof2[0] * scale), @floatCast(cof2[1] * scale), @floatCast(cof2[2] * scale), 0.0 },
+                    .{ 0.0, 0.0, 0.0, 1.0 },
+                },
+            };
+        }
+        return Mat4.identity;
     }
 };
 
@@ -333,4 +436,83 @@ test "Mat4 inverse satisfies M * M^-1 == I for perspective, ortho, and TRS" {
 
     const singular = Mat4.scaling(Vec3.init(1.0, 0.0, 1.0));
     try std.testing.expect(singular.inverse() == null);
+}
+
+test "Mat4 inverse handles small-determinant zoomed-out ortho and small-scale 3D matrices" {
+    const cases = [_]Mat4{
+        // 1920x1080 zoomed out to zoom = 0.1 (|det| ≈ 9.65e-11 < 1e-10)
+        Mat4.orthographicRH_ZO(-9600.0, 9600.0, -5400.0, 5400.0, -100.0, 100.0),
+        // 4K zoomed out to zoom = 0.001 (|det| ≈ 2.41e-15)
+        Mat4.orthographicRH_ZO(-1_920_000.0, 1_920_000.0, -1_080_000.0, 1_080_000.0, -100.0, 100.0),
+        // Small-scale 3D TRS transform (scale = 0.0002 -> |det| = 8e-12)
+        Mat4.fromTRS(
+            Vec3.init(120.0, -45.0, 18.0),
+            Quat.fromAxisAngle(Vec3.init(0.3, 0.8, -0.5).normalize(), 1.1),
+            Vec3.splat(0.0002),
+        ),
+        // Very small uniform scaling still representable in f32 (|det| = 1e-36)
+        Mat4.scaling(Vec3.splat(1e-12)),
+    };
+
+    for (cases) |m| {
+        const inv = m.inverse().?;
+        const prod = m.mul(inv);
+        inline for (0..4) |c| {
+            inline for (0..4) |r| {
+                const expected: f32 = if (c == r) 1.0 else 0.0;
+                try std.testing.expectApproxEqAbs(expected, prod.cols[c][r], 1e-3);
+            }
+        }
+    }
+
+    // Truly singular & non-finite / overflowing matrices must still return null.
+    const zero: Mat4 = .{ .cols = @splat(@splat(0.0)) };
+    try std.testing.expect(zero.inverse() == null);
+
+    const dup_cols: Mat4 = .{
+        .cols = .{
+            .{ 1.0, 2.0, 3.0, 4.0 },
+            .{ 2.0, 4.0, 6.0, 8.0 },
+            .{ 0.0, 1.0, 0.0, 1.0 },
+            .{ 1.0, 0.0, 1.0, 0.0 },
+        },
+    };
+    try std.testing.expect(dup_cols.inverse() == null);
+
+    // Inverse entry 1e39 overflows f32 -> null.
+    const underflow_scale = Mat4.scaling(Vec3.splat(1e-39));
+    try std.testing.expect(underflow_scale.inverse() == null);
+
+    var nan_mat = Mat4.identity;
+    nan_mat.cols[0][0] = std.math.nan(f32);
+    try std.testing.expect(nan_mat.inverse() == null);
+}
+
+test "Mat4 normalMatrix preserves normal-tangent orthogonality under non-uniform and mirrored scale" {
+    // Non-uniform scale + rotation + translation
+    const model = Mat4.fromTRS(
+        Vec3.init(5.0, -3.0, 2.0),
+        Quat.fromAxisAngle(Vec3.init(0.3, 0.8, -0.5).normalize(), 0.9),
+        Vec3.init(4.0, 0.5, 2.0),
+    );
+    const nmat = model.normalMatrix();
+
+    // Orthogonal local tangent and normal pair (sloped 45-degree surface)
+    const local_t = Vec3.init(1.0, 1.0, 0.0).normalize();
+    const local_n = Vec3.init(-1.0, 1.0, 0.0).normalize();
+
+    const world_t = model.mulVec4(local_t.extend(0.0)).xyz();
+    const world_n = nmat.mulVec4(local_n.extend(0.0)).xyz().normalize();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), world_t.dot(world_n), 1e-5);
+
+    // Mirrored negative scale (-2, 1, 1) must flip outward +X normal to -X
+    const mirrored = Mat4.scaling(Vec3.init(-2.0, 1.0, 1.0));
+    const mir_n = mirrored.normalMatrix().mulVec4(Vec3.unit_x.extend(0.0)).xyz().normalize();
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), mir_n.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), mir_n.y, 1e-5);
+
+    // Singular flattened scale (2, 0, 3) stays finite and preserves plane normal +Y
+    const flat = Mat4.scaling(Vec3.init(2.0, 0.0, 3.0));
+    const flat_n = flat.normalMatrix().mulVec4(Vec3.unit_y.extend(0.0)).xyz().normalize();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), flat_n.y, 1e-5);
 }

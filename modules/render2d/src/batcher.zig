@@ -113,6 +113,21 @@ pub const BatchState = struct {
     }
 };
 
+const BatchStateContext = struct {
+    pub fn hash(_: BatchStateContext, s: BatchState) u64 {
+        var h = std.hash.Wyhash.init(0);
+        const key_words = [_]u64{ s.texture.toU64(), s.normal_texture.toU64() };
+        h.update(std.mem.sliceAsBytes(&key_words));
+        const mode_byte: u8 = (@as(u8, @backingInt(s.sampler_mode)) << 1) | @backingInt(s.blend_mode);
+        h.update(&.{mode_byte});
+        return h.final();
+    }
+
+    pub fn eql(_: BatchStateContext, a: BatchState, b: BatchState) bool {
+        return a.eql(b);
+    }
+};
+
 const SortEntry = struct {
     key: u64,
     index: u32,
@@ -169,11 +184,14 @@ pub const Render2D = struct {
     sort_entries: std.ArrayList(SortEntry) = .empty,
     sort_scratch: std.ArrayList(SortEntry) = .empty,
     batch_states: std.ArrayList(BatchState) = .empty,
-    state_map: std.AutoHashMapUnmanaged(u64, u16) = .{},
+    state_map: std.HashMapUnmanaged(BatchState, u32, BatchStateContext, std.hash_map.default_max_load_percentage) = .{},
+    state_map_complete: bool = false,
     sorted_instances: std.ArrayList(SpriteInstance) = .empty,
     batches: std.ArrayList(DrawBatch) = .empty,
     last_sort_key: u64 = 0,
     already_sorted: bool = true,
+    cull_viewport_w: u32 = 0,
+    cull_viewport_h: u32 = 0,
     active_cull_bounds: ?math.Rect = null,
 
     const unit_quad_verts = [_]QuadVertex{
@@ -271,91 +289,145 @@ pub const Render2D = struct {
             return;
         }
         device.waitIdle();
+        if (self.vs.isValid() and self.fs.isValid()) {
+            const new_pipes = try buildPipelines(device, self.vs, self.fs, color_format, depth_format, sample_count);
+            if (self.pipeline_alpha.isValid()) device.destroyGraphicsPipeline(self.pipeline_alpha);
+            if (self.pipeline_additive.isValid()) device.destroyGraphicsPipeline(self.pipeline_additive);
+            self.pipeline_alpha = new_pipes.alpha;
+            self.pipeline_additive = new_pipes.additive;
+        }
         self.target_color_format = color_format;
         self.target_depth_format = depth_format;
         self.target_sample_count = sample_count;
-        if (self.vs.isValid() and self.fs.isValid()) {
-            try self.rebuildPipelines(device);
-        }
     }
 
     pub fn setShaders(self: *Render2D, device: *rhi.Device, bundle: ShaderBundle) !void {
-        if (self.pipeline_alpha.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline_alpha);
-            self.pipeline_alpha = .invalid;
-        }
-        if (self.pipeline_additive.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline_additive);
-            self.pipeline_additive = .invalid;
-        }
+        const new_vs = try device.createShader(bundle.vertex);
+        errdefer device.destroyShader(new_vs);
+
+        const new_fs = try device.createShader(bundle.fragment);
+        errdefer device.destroyShader(new_fs);
+
+        const new_pipes = try buildPipelines(
+            device,
+            new_vs,
+            new_fs,
+            self.target_color_format,
+            self.target_depth_format,
+            self.target_sample_count,
+        );
+
+        if (self.pipeline_alpha.isValid()) device.destroyGraphicsPipeline(self.pipeline_alpha);
+        if (self.pipeline_additive.isValid()) device.destroyGraphicsPipeline(self.pipeline_additive);
         if (self.vs.isValid()) device.destroyShader(self.vs);
         if (self.fs.isValid()) device.destroyShader(self.fs);
 
-        self.vs = try device.createShader(bundle.vertex);
-        self.fs = try device.createShader(bundle.fragment);
-        try self.rebuildPipelines(device);
+        self.vs = new_vs;
+        self.fs = new_fs;
+        self.pipeline_alpha = new_pipes.alpha;
+        self.pipeline_additive = new_pipes.additive;
     }
 
-    fn rebuildPipelines(self: *Render2D, device: *rhi.Device) !void {
-        if (self.pipeline_alpha.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline_alpha);
-            self.pipeline_alpha = .invalid;
-        }
-        if (self.pipeline_additive.isValid()) {
-            device.destroyGraphicsPipeline(self.pipeline_additive);
-            self.pipeline_additive = .invalid;
-        }
+    const PipelinePair = struct {
+        alpha: rhi.PipelineHandle,
+        additive: rhi.PipelineHandle,
+    };
 
+    fn buildPipelines(
+        device: *rhi.Device,
+        vs: rhi.ShaderHandle,
+        fs: rhi.ShaderHandle,
+        color_format: rhi.TextureFormat,
+        depth_format: ?rhi.TextureFormat,
+        sample_count: rhi.SampleCount,
+    ) !PipelinePair {
         const vb_layouts = [_]rhi.VertexBufferLayout{
             .{ .slot = 0, .stride = @sizeOf(QuadVertex), .input_rate = .vertex },
             .{ .slot = 1, .stride = @sizeOf(SpriteInstance), .input_rate = .instance },
         };
 
-        self.pipeline_alpha = try device.createGraphicsPipeline(.{
-            .vertex_shader = self.vs,
-            .fragment_shader = self.fs,
+        const alpha = try device.createGraphicsPipeline(.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
             .vertex_buffers = &vb_layouts,
             .vertex_attributes = &vertex_attributes,
             .topology = .triangle_list,
             .cull_mode = .none,
-            .sample_count = self.target_sample_count,
+            .sample_count = sample_count,
             .depth_test = false,
             .depth_write = false,
-            .color_format = self.target_color_format,
-            .depth_format = self.target_depth_format,
+            .color_format = color_format,
+            .depth_format = depth_format,
             .blend_mode = .alpha_blend,
             .label = "render2d.sprite_alpha",
         });
+        errdefer device.destroyGraphicsPipeline(alpha);
 
-        self.pipeline_additive = try device.createGraphicsPipeline(.{
-            .vertex_shader = self.vs,
-            .fragment_shader = self.fs,
+        const additive = try device.createGraphicsPipeline(.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
             .vertex_buffers = &vb_layouts,
             .vertex_attributes = &vertex_attributes,
             .topology = .triangle_list,
             .cull_mode = .none,
-            .sample_count = self.target_sample_count,
+            .sample_count = sample_count,
             .depth_test = false,
             .depth_write = false,
-            .color_format = self.target_color_format,
-            .depth_format = self.target_depth_format,
+            .color_format = color_format,
+            .depth_format = depth_format,
             .blend_mode = .additive,
             .label = "render2d.sprite_additive",
         });
+
+        return .{ .alpha = alpha, .additive = additive };
     }
 
     pub fn deinit(self: *Render2D, device: *rhi.Device) void {
-        if (self.pipeline_alpha.isValid()) device.destroyGraphicsPipeline(self.pipeline_alpha);
-        if (self.pipeline_additive.isValid()) device.destroyGraphicsPipeline(self.pipeline_additive);
-        if (self.vs.isValid()) device.destroyShader(self.vs);
-        if (self.fs.isValid()) device.destroyShader(self.fs);
-        if (self.linear_sampler.isValid()) device.destroySampler(self.linear_sampler);
-        if (self.nearest_sampler.isValid()) device.destroySampler(self.nearest_sampler);
-        if (self.flat_normal_tex.isValid()) device.destroyTexture(self.flat_normal_tex);
-        if (self.white_tex.isValid()) device.destroyTexture(self.white_tex);
-        if (self.instance_vb.isValid()) device.destroyBuffer(self.instance_vb);
-        if (self.quad_ib.isValid()) device.destroyBuffer(self.quad_ib);
-        if (self.quad_vb.isValid()) device.destroyBuffer(self.quad_vb);
+        if (self.pipeline_alpha.isValid()) {
+            device.destroyGraphicsPipeline(self.pipeline_alpha);
+            self.pipeline_alpha = .invalid;
+        }
+        if (self.pipeline_additive.isValid()) {
+            device.destroyGraphicsPipeline(self.pipeline_additive);
+            self.pipeline_additive = .invalid;
+        }
+        if (self.vs.isValid()) {
+            device.destroyShader(self.vs);
+            self.vs = .invalid;
+        }
+        if (self.fs.isValid()) {
+            device.destroyShader(self.fs);
+            self.fs = .invalid;
+        }
+        if (self.linear_sampler.isValid()) {
+            device.destroySampler(self.linear_sampler);
+            self.linear_sampler = .invalid;
+        }
+        if (self.nearest_sampler.isValid()) {
+            device.destroySampler(self.nearest_sampler);
+            self.nearest_sampler = .invalid;
+        }
+        if (self.flat_normal_tex.isValid()) {
+            device.destroyTexture(self.flat_normal_tex);
+            self.flat_normal_tex = .invalid;
+        }
+        if (self.white_tex.isValid()) {
+            device.destroyTexture(self.white_tex);
+            self.white_tex = .invalid;
+        }
+        if (self.instance_vb.isValid()) {
+            device.destroyBuffer(self.instance_vb);
+            self.instance_vb = .invalid;
+            self.instance_capacity = 0;
+        }
+        if (self.quad_ib.isValid()) {
+            device.destroyBuffer(self.quad_ib);
+            self.quad_ib = .invalid;
+        }
+        if (self.quad_vb.isValid()) {
+            device.destroyBuffer(self.quad_vb);
+            self.quad_vb = .invalid;
+        }
 
         self.lighting.deinit(self.gpa);
         self.raw_instances.deinit(self.gpa);
@@ -378,13 +450,16 @@ pub const Render2D = struct {
 
     fn ensureInstanceCapacity(self: *Render2D, device: *rhi.Device, needed: u32) !void {
         if (needed <= self.instance_capacity) return;
-        const new_cap = @max(needed, @max(self.instance_capacity * 2, 1024));
-        if (self.instance_vb.isValid()) device.destroyBuffer(self.instance_vb);
-        self.instance_vb = try device.createBuffer(.{
-            .size = new_cap * @sizeOf(SpriteInstance),
+        const doubled = std.math.mul(u32, self.instance_capacity, 2) catch needed;
+        const new_cap = @max(needed, @max(doubled, 1024));
+        const byte_size = std.math.mul(u32, new_cap, @sizeOf(SpriteInstance)) catch return rhi.Error.ResourceCreationFailed;
+        const new_vb = try device.createBuffer(.{
+            .size = byte_size,
             .usage = .{ .vertex = true },
             .label = "render2d.instance_vb",
         });
+        if (self.instance_vb.isValid()) device.destroyBuffer(self.instance_vb);
+        self.instance_vb = new_vb;
         self.instance_capacity = new_cap;
     }
 
@@ -395,73 +470,134 @@ pub const Render2D = struct {
         self.sort_scratch.clearRetainingCapacity();
         self.batch_states.clearRetainingCapacity();
         self.state_map.clearRetainingCapacity();
+        self.state_map_complete = false;
         self.sorted_instances.clearRetainingCapacity();
         self.batches.clearRetainingCapacity();
         self.last_sort_key = 0;
         self.already_sorted = true;
         self.culled_count = 0;
+        self.cull_viewport_w = 0;
+        self.cull_viewport_h = 0;
         self.active_cull_bounds = null;
     }
 
-    /// Sets camera-derived world cull bounds for `cull_to_camera = true` submissions.
+    /// Sets the viewport dimensions used to compute camera-derived world cull bounds
+    /// during `prepareBatches()` / `upload()` when `cull_to_camera = true`.
     pub fn setCullViewport(self: *Render2D, viewport_w: u32, viewport_h: u32) void {
+        const w = @max(viewport_w, 1);
+        const h = @max(viewport_h, 1);
+        self.cull_viewport_w = w;
+        self.cull_viewport_h = h;
         self.active_cull_bounds = self.camera.visibleBounds(
-            @floatFromInt(@max(viewport_w, 1)),
-            @floatFromInt(@max(viewport_h, 1)),
+            @floatFromInt(w),
+            @floatFromInt(h),
         );
     }
 
-    fn internBatchState(self: *Render2D, state: BatchState) u16 {
+    const max_state_id: usize = 0x7FFF_FFFF;
+
+    fn internBatchState(self: *Render2D, state: BatchState) ?u32 {
         const items = self.batch_states.items;
         if (items.len <= 16) {
             for (items, 0..) |s, idx| {
                 if (s.eql(state)) return @intCast(idx);
             }
+        } else if (self.state_map_complete) {
+            if (self.state_map.get(state)) |idx| {
+                return idx;
+            }
         } else {
-            const hash_key = hashBatchState(state);
-            if (self.state_map.get(hash_key)) |idx| {
-                if (items[idx].eql(state)) return idx;
+            if (self.state_map.get(state)) |idx| {
+                return idx;
             }
             for (items, 0..) |s, idx| {
                 if (s.eql(state)) return @intCast(idx);
             }
         }
 
-        const new_idx: u16 = @intCast(@min(items.len, std.math.maxInt(u16)));
-        self.batch_states.append(self.gpa, state) catch return 0;
+        if (items.len > max_state_id) return null;
+        const new_idx: u32 = @intCast(items.len);
+        self.batch_states.append(self.gpa, state) catch return null;
+
         if (self.batch_states.items.len > 16) {
-            self.state_map.put(self.gpa, hashBatchState(state), new_idx) catch {};
+            if (!self.state_map_complete) {
+                self.backfillStateMap();
+            } else {
+                self.state_map.put(self.gpa, state, new_idx) catch {
+                    self.state_map_complete = false;
+                };
+            }
         }
         return new_idx;
     }
 
-    fn hashBatchState(s: BatchState) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&s.texture.index));
-        h.update(std.mem.asBytes(&s.normal_texture.index));
-        const mode_byte: u8 = (@as(u8, @intFromEnum(s.sampler_mode)) << 1) | @intFromEnum(s.blend_mode);
-        h.update(&.{mode_byte});
-        return h.final();
+    fn backfillStateMap(self: *Render2D) void {
+        const all = self.batch_states.items;
+        self.state_map.clearRetainingCapacity();
+        self.state_map.ensureTotalCapacity(self.gpa, @intCast(all.len)) catch {
+            self.state_map_complete = false;
+            return;
+        };
+        for (all, 0..) |st, idx| {
+            self.state_map.putAssumeCapacity(st, @intCast(idx));
+        }
+        self.state_map_complete = true;
+    }
+
+    /// Computes the exact world-space 3D AABB of a sprite instance matching `sprite2d.vert.hlsl`
+    /// for flat quads (with arbitrary rotation and signed size) and upright HD-2D sprites (+Z height).
+    fn instanceWorldAabb(inst: SpriteInstance) math.Aabb {
+        const x = inst.pos_size[0];
+        const y = inst.pos_size[1];
+        const w = inst.pos_size[2];
+        const h = inst.pos_size[3];
+        const rotation = inst.params[0];
+        const z_depth = inst.params[1];
+        const is_upright = inst.params[2] >= 1.5;
+
+        if (is_upright) {
+            const half_w = @abs(w) * 0.5;
+            const cx = x + w * 0.5;
+            const ex = if (rotation != 0.0) half_w * @abs(@cos(rotation)) else half_w;
+            const ey = if (rotation != 0.0) half_w * @abs(@sin(rotation)) else 0.0;
+            const min_z = @min(z_depth, z_depth + h);
+            const max_z = @max(z_depth, z_depth + h);
+            return .{
+                .min = math.Vec3.init(cx - ex, y - ey, min_z),
+                .max = math.Vec3.init(cx + ex, y + ey, max_z),
+            };
+        }
+
+        const half_w = @abs(w) * 0.5;
+        const half_h = @abs(h) * 0.5;
+        const cx = x + w * 0.5;
+        const cy = y + h * 0.5;
+        if (rotation != 0.0) {
+            const c = @abs(@cos(rotation));
+            const s = @abs(@sin(rotation));
+            const ex = half_w * c + half_h * s;
+            const ey = half_w * s + half_h * c;
+            return .{
+                .min = math.Vec3.init(cx - ex, cy - ey, z_depth),
+                .max = math.Vec3.init(cx + ex, cy + ey, z_depth),
+            };
+        }
+        return .{
+            .min = math.Vec3.init(cx - half_w, cy - half_h, z_depth),
+            .max = math.Vec3.init(cx + half_w, cy + half_h, z_depth),
+        };
+    }
+
+    fn aabbIntersectsRectXY(box: math.Aabb, cb: math.Rect) bool {
+        const cb_min_x = @min(cb.x, cb.x + cb.w);
+        const cb_max_x = @max(cb.x, cb.x + cb.w);
+        const cb_min_y = @min(cb.y, cb.y + cb.h);
+        const cb_max_y = @max(cb.y, cb.y + cb.h);
+        return box.min.x <= cb_max_x and box.max.x >= cb_min_x and
+            box.min.y <= cb_max_y and box.max.y >= cb_min_y;
     }
 
     pub fn drawQuad(self: *Render2D, desc: QuadDesc) void {
-        if (self.cull_to_camera) {
-            if (self.active_cull_bounds) |cb| {
-                const max_dim = @max(@abs(desc.size.x), @abs(desc.size.y));
-                const pad = if (desc.rotation != 0.0) max_dim * 0.42 else 0.0;
-                const quad_rect: math.Rect = .{
-                    .x = desc.pos.x - pad,
-                    .y = desc.pos.y - pad,
-                    .w = desc.size.x + pad * 2.0,
-                    .h = desc.size.y + pad * 2.0,
-                };
-                if (!cb.intersects(quad_rect)) {
-                    self.culled_count += 1;
-                    return;
-                }
-            }
-        }
-
         const tex = if (desc.texture.isValid()) desc.texture else self.white_tex;
         const norm_tex = if (desc.normal_texture.isValid()) desc.normal_texture else self.flat_normal_tex;
         const state_id = self.internBatchState(.{
@@ -469,17 +605,16 @@ pub const Render2D = struct {
             .normal_texture = norm_tex,
             .sampler_mode = desc.sampler_mode,
             .blend_mode = desc.blend_mode,
-        });
+        }) orelse return;
 
-        // Sort key layout: [blend_mode:1][layer:15_or_16? Wait: keep layer:16 | sort_order:16 | state_id:16 | blend:1 | pad:15]
-        // Actually pack: [layer_biased:16][sort_order:16][blend_mode:1][state_id:15][pad:16]
+        // Sort key layout: [layer_biased:16][sort_order:16][blend_mode:1][state_id:31]
         const layer_u16: u16 = @bitCast(desc.layer +% std.math.minInt(i16));
-        const blend_u64: u64 = @intFromEnum(desc.blend_mode);
+        const blend_u64: u64 = @backingInt(desc.blend_mode);
         const sort_key: u64 =
             (@as(u64, layer_u16) << 48) |
             (@as(u64, desc.sort_order) << 32) |
             (blend_u64 << 31) |
-            (@as(u64, state_id & 0x7FFF) << 16);
+            @as(u64, state_id);
 
         const idx: u32 = @intCast(self.raw_instances.items.len);
         if (idx > 0 and sort_key < self.last_sort_key) {
@@ -600,27 +735,57 @@ pub const Render2D = struct {
         }
     }
 
-    /// Sorts queued quads by `(layer, sort_order, blend_mode, state)` in O(N) and
-    /// collapses adjacent compatible sprites into minimal GPU instanced draw batches.
+    /// Sorts queued quads by `(layer, sort_order, blend_mode, state)` in O(N), applies
+    /// optional camera frustum culling against the current camera, and collapses adjacent
+    /// compatible visible sprites into minimal GPU instanced draw batches.
     pub fn prepareBatches(self: *Render2D) !void {
         self.sorted_instances.clearRetainingCapacity();
         self.batches.clearRetainingCapacity();
+        self.culled_count = 0;
 
         const n = self.raw_instances.items.len;
         if (n == 0) return;
 
+        var cull_frustum: ?math.Frustum = null;
+        if (self.cull_viewport_w > 0 and self.cull_viewport_h > 0) {
+            const fw: f32 = @floatFromInt(self.cull_viewport_w);
+            const fh: f32 = @floatFromInt(self.cull_viewport_h);
+            self.active_cull_bounds = self.camera.visibleBounds(fw, fh);
+            if (self.cull_to_camera) {
+                cull_frustum = math.Frustum.fromViewProjZO(self.camera.viewProj(fw, fh));
+            }
+        }
+        const cull_bounds: ?math.Rect = if (self.cull_to_camera and cull_frustum == null) self.active_cull_bounds else null;
+
         try self.radixSortEntries();
+        self.already_sorted = true;
         try self.sorted_instances.ensureTotalCapacity(self.gpa, n);
 
-        const first_state_id: usize = @intCast((self.sort_entries.items[0].key >> 16) & 0x7FFF);
-        var cur_state = self.batch_states.items[first_state_id];
+        var has_batch = false;
+        var cur_state: BatchState = undefined;
         var batch_start: u32 = 0;
         var batch_count: u32 = 0;
 
         for (self.sort_entries.items) |entry| {
-            const sid: usize = @intCast((entry.key >> 16) & 0x7FFF);
+            const inst = self.raw_instances.items[entry.index];
+            if (cull_frustum) |frustum| {
+                if (!frustum.intersectsAabb(instanceWorldAabb(inst))) {
+                    self.culled_count += 1;
+                    continue;
+                }
+            } else if (cull_bounds) |cb| {
+                if (!aabbIntersectsRectXY(instanceWorldAabb(inst), cb)) {
+                    self.culled_count += 1;
+                    continue;
+                }
+            }
+
+            const sid: usize = @intCast(entry.key & 0x7FFF_FFFF);
             const st = self.batch_states.items[sid];
-            if (!st.eql(cur_state)) {
+            if (!has_batch) {
+                cur_state = st;
+                has_batch = true;
+            } else if (!st.eql(cur_state)) {
                 try self.batches.append(self.gpa, .{
                     .texture = cur_state.texture,
                     .normal_texture = cur_state.normal_texture,
@@ -633,11 +798,11 @@ pub const Render2D = struct {
                 batch_start += batch_count;
                 batch_count = 0;
             }
-            self.sorted_instances.appendAssumeCapacity(self.raw_instances.items[entry.index]);
+            self.sorted_instances.appendAssumeCapacity(inst);
             batch_count += 1;
         }
 
-        if (batch_count > 0) {
+        if (has_batch and batch_count > 0) {
             try self.batches.append(self.gpa, .{
                 .texture = cur_state.texture,
                 .normal_texture = cur_state.normal_texture,
@@ -675,10 +840,11 @@ pub const Render2D = struct {
         if (self.sorted_instances.items.len == 0) return;
 
         try self.ensureInstanceCapacity(device, @intCast(self.sorted_instances.items.len));
-        try copy_pass.uploadBuffer(
+        try copy_pass.uploadBufferWithCycle(
             self.instance_vb,
             0,
             std.mem.sliceAsBytes(self.sorted_instances.items),
+            true,
         );
     }
 
@@ -993,4 +1159,269 @@ test "Uniform2D and sprite2d vertex mapping place uv v0 at visual top across all
     try std.testing.expectApproxEqAbs(reg.uv.v0, rot_tl.uv.y, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, -20.0), rot_tl.world_pos.x, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, -10.0), rot_tl.world_pos.y, 1e-4);
+}
+
+test "Render2D culls against final frame camera in prepareBatches without stale bounds" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 400, .height = 300 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var r2d = try Render2D.init(std.testing.allocator, &dev, null);
+    defer r2d.deinit(&dev);
+
+    r2d.cull_to_camera = true;
+    r2d.camera.mode = .world_ortho;
+    r2d.camera.position = math.Vec2.init(0.0, 0.0);
+
+    r2d.beginFrame();
+    r2d.setCullViewport(400, 300);
+
+    // Submit one quad near origin and one quad near x = 2000.
+    r2d.drawQuad(.{ .pos = math.Vec2.init(-16.0, -16.0), .size = math.Vec2.init(32.0, 32.0) });
+    r2d.drawQuad(.{ .pos = math.Vec2.init(1984.0, -16.0), .size = math.Vec2.init(32.0, 32.0) });
+
+    // Teleport camera AFTER setCullViewport & drawQuad: culling must use the FINAL camera!
+    r2d.camera.position = math.Vec2.init(2000.0, 0.0);
+    try r2d.prepareBatches();
+
+    try std.testing.expectEqual(@as(usize, 1), r2d.sorted_instances.items.len);
+    try std.testing.expectEqual(@as(u32, 1), r2d.culled_count);
+    try std.testing.expectApproxEqAbs(@as(f32, 1984.0), r2d.sorted_instances.items[0].pos_size[0], 1e-5);
+
+    // Calling prepareBatches() again after moving camera back must remain idempotent and exact.
+    r2d.camera.position = math.Vec2.init(0.0, 0.0);
+    try r2d.prepareBatches();
+
+    try std.testing.expectEqual(@as(usize, 1), r2d.sorted_instances.items.len);
+    try std.testing.expectEqual(@as(u32, 1), r2d.culled_count);
+    try std.testing.expectApproxEqAbs(@as(f32, -16.0), r2d.sorted_instances.items[0].pos_size[0], 1e-5);
+}
+
+test "Render2D leaves zero stale handles or leaked GPU objects on growth, shader, and pipeline failures" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 400, .height = 300 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const good_bundle: ShaderBundle = .{
+        .vertex = .{ .stage = .vertex, .spirv = "vs2d" },
+        .fragment = .{ .stage = .fragment, .spirv = "fs2d" },
+    };
+
+    var r2d = try Render2D.init(std.testing.allocator, &dev, good_bundle);
+    defer r2d.deinit(&dev);
+
+    const orig_vb = r2d.instance_vb;
+    const orig_cap = r2d.instance_capacity;
+    const orig_vs = r2d.vs;
+    const orig_fs = r2d.fs;
+    const orig_alpha = r2d.pipeline_alpha;
+    const orig_add = r2d.pipeline_additive;
+    const live_bufs = dev.buffers.live_count;
+    const live_shaders = dev.shaders.live_count;
+    const live_pipes = dev.pipelines.live_count;
+
+    // 1. Instance buffer growth failure keeps original valid buffer & capacity intact.
+    dev.fail_next_buffer_create = true;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, r2d.ensureInstanceCapacity(&dev, orig_cap + 512));
+    try std.testing.expect(r2d.instance_vb.eql(orig_vb));
+    try std.testing.expect(dev.buffers.isValid(r2d.instance_vb));
+    try std.testing.expectEqual(orig_cap, r2d.instance_capacity);
+    try std.testing.expectEqual(live_bufs, dev.buffers.live_count);
+
+    // 2. setShaders failure on fragment stage keeps prior shaders & pipelines valid and leaks nothing.
+    try std.testing.expectError(rhi.Error.UnsupportedShaderFormat, r2d.setShaders(&dev, .{
+        .vertex = .{ .stage = .vertex, .spirv = "new_vs" },
+        .fragment = .{ .stage = .fragment },
+    }));
+    try std.testing.expect(r2d.vs.eql(orig_vs) and dev.shaders.isValid(r2d.vs));
+    try std.testing.expect(r2d.fs.eql(orig_fs) and dev.shaders.isValid(r2d.fs));
+    try std.testing.expect(r2d.pipeline_alpha.eql(orig_alpha) and dev.pipelines.isValid(r2d.pipeline_alpha));
+    try std.testing.expect(r2d.pipeline_additive.eql(orig_add) and dev.pipelines.isValid(r2d.pipeline_additive));
+    try std.testing.expectEqual(live_shaders, dev.shaders.live_count);
+    try std.testing.expectEqual(live_pipes, dev.pipelines.live_count);
+
+    // 3. setShaders failure on 2nd pipeline (additive) rolls back new shaders + alpha pipeline cleanly.
+    dev.fail_pipeline_create_countdown = 2;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, r2d.setShaders(&dev, good_bundle));
+    try std.testing.expect(r2d.vs.eql(orig_vs) and dev.shaders.isValid(r2d.vs));
+    try std.testing.expect(r2d.pipeline_alpha.eql(orig_alpha) and dev.pipelines.isValid(r2d.pipeline_alpha));
+    try std.testing.expect(r2d.pipeline_additive.eql(orig_add) and dev.pipelines.isValid(r2d.pipeline_additive));
+    try std.testing.expectEqual(live_shaders, dev.shaders.live_count);
+    try std.testing.expectEqual(live_pipes, dev.pipelines.live_count);
+
+    // 4. configureTarget failure preserves previous target format and valid pipelines.
+    const prev_fmt = r2d.target_color_format;
+    dev.fail_pipeline_create_countdown = 2;
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, r2d.configureTarget(&dev, .rgba16_float, .d32_float, .x4));
+    try std.testing.expectEqual(prev_fmt, r2d.target_color_format);
+    try std.testing.expect(r2d.pipeline_alpha.eql(orig_alpha) and dev.pipelines.isValid(r2d.pipeline_alpha));
+    try std.testing.expectEqual(live_pipes, dev.pipelines.live_count);
+
+    // 5. Subsequent valid growth & configureTarget succeed cleanly.
+    try r2d.ensureInstanceCapacity(&dev, orig_cap + 512);
+    try std.testing.expect(r2d.instance_capacity >= orig_cap + 512);
+    try std.testing.expect(dev.buffers.isValid(r2d.instance_vb));
+    try r2d.configureTarget(&dev, .rgba16_float, .d32_float, .x4);
+    try std.testing.expectEqual(rhi.TextureFormat.rgba16_float, r2d.target_color_format);
+    try std.testing.expectEqual(live_pipes, dev.pipelines.live_count);
+}
+
+test "Render2D culls rotated elongated, negative-size, and upright HD-2D sprites accurately" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 400, .height = 300 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var r2d = try Render2D.init(std.testing.allocator, &dev, null);
+    defer r2d.deinit(&dev);
+
+    // 1. Elongated 100x2 sprite rotated 90 deg near top edge of world_ortho (y in [-150, +150]).
+    //    Center at (0, 195) -> rotated Y extent is [145, 245], entering viewport by 5 units!
+    //    Old max_dim * 0.42 = 42 padding reached only 195 - 42 = 153 and falsely culled it.
+    r2d.cull_to_camera = true;
+    r2d.camera = .{ .mode = .world_ortho, .position = math.Vec2.zero, .zoom = 1.0 };
+    r2d.beginFrame();
+    r2d.setCullViewport(400, 300);
+
+    // Visible elongated rotated sprite (pos = (-50, 194), size = (100, 2) -> center (0, 195), rotated Y in [145, 245])
+    r2d.drawQuad(.{
+        .pos = math.Vec2.init(-50.0, 194.0),
+        .size = math.Vec2.init(100.0, 2.0),
+        .rotation = std.math.pi * 0.5,
+    });
+    // Barely outside rotated sprite (center (0, 205), rotated Y in [155, 255] > 150 -> culled)
+    r2d.drawQuad(.{
+        .pos = math.Vec2.init(-50.0, 204.0),
+        .size = math.Vec2.init(100.0, 2.0),
+        .rotation = std.math.pi * 0.5,
+    });
+    // Negative-size visible sprite (pos = (210, 0), size = (-30, -20) -> X in [180, 210] overlaps x <= 200)
+    r2d.drawQuad(.{
+        .pos = math.Vec2.init(210.0, 0.0),
+        .size = math.Vec2.init(-30.0, -20.0),
+    });
+    // Negative-size off-screen sprite (pos = (-210, 0), size = (-30, -20) -> X in [-240, -210] < -200 -> culled)
+    r2d.drawQuad(.{
+        .pos = math.Vec2.init(-210.0, 0.0),
+        .size = math.Vec2.init(-30.0, -20.0),
+    });
+
+    try r2d.prepareBatches();
+    try std.testing.expectEqual(@as(usize, 2), r2d.sorted_instances.items.len);
+    try std.testing.expectEqual(@as(u32, 2), r2d.culled_count);
+
+    // 2. Upright HD-2D sprite standing just below z=0 bottom visible edge, whose +Z top rises into view.
+    r2d.camera = .{
+        .mode = .hd2d,
+        .position = math.Vec2.zero,
+        .hd2d_pitch_degrees = 45.0,
+        .hd2d_fov_y_degrees = 40.0,
+        .hd2d_distance = 400.0,
+    };
+    const bounds_z0 = r2d.camera.visibleBounds(800.0, 600.0);
+    const vp = r2d.camera.viewProj(800.0, 600.0);
+
+    // Place base slightly below the z=0 visible bottom edge so feet are offscreen,
+    // while a tall upright sprite (h = 180 along +Z) projects its top right inside the frustum.
+    const base_y = bounds_z0.y - 25.0;
+    const top_clip = vp.mulVec4(math.Vec4.init(0.0, base_y, 180.0, 1.0));
+    const top_ndc_y = top_clip.y / top_clip.w;
+    try std.testing.expect(top_ndc_y > -1.0 and top_ndc_y < 1.0);
+
+    r2d.beginFrame();
+    r2d.setCullViewport(800, 600);
+    // Tall upright sprite whose +Z top enters the frustum -> MUST survive culling!
+    r2d.drawQuad(.{
+        .pos = math.Vec2.init(-16.0, base_y),
+        .size = math.Vec2.init(32.0, 180.0),
+        .stand_upright = true,
+    });
+    // Far-off upright sprite -> MUST be culled!
+    r2d.drawQuad(.{
+        .pos = math.Vec2.init(5000.0, 5000.0),
+        .size = math.Vec2.init(32.0, 180.0),
+        .stand_upright = true,
+    });
+    try r2d.prepareBatches();
+    try std.testing.expectEqual(@as(usize, 1), r2d.sorted_instances.items.len);
+    try std.testing.expectEqual(@as(u32, 1), r2d.culled_count);
+}
+
+test "Render2D internBatchState backfills states 0..15 into hash map and handles >32768 states without wrapping" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var r2d = try Render2D.init(std.testing.allocator, &dev, null);
+    defer r2d.deinit(&dev);
+
+    // 1. Cross the 16-state threshold and verify states 0..15 were backfilled into state_map.
+    r2d.beginFrame();
+    for (0..24) |i| {
+        const fake_tex: rhi.TextureHandle = .{ .index = @intCast(i + 1), .generation = 1 };
+        r2d.drawQuad(.{
+            .pos = math.Vec2.zero,
+            .size = math.Vec2.splat(8.0),
+            .texture = fake_tex,
+        });
+    }
+    try std.testing.expect(r2d.state_map_complete);
+    try std.testing.expectEqual(@as(usize, 24), r2d.batch_states.items.len);
+    try std.testing.expectEqual(@as(usize, 24), r2d.state_map.count());
+
+    // Re-interning states 0..15 must hit state_map directly and return the original IDs.
+    for (0..16) |i| {
+        const st: BatchState = .{
+            .texture = .{ .index = @intCast(i + 1), .generation = 1 },
+            .normal_texture = r2d.flat_normal_tex,
+            .sampler_mode = .linear,
+            .blend_mode = .alpha,
+        };
+        try std.testing.expectEqual(@as(?u32, @intCast(i)), r2d.state_map.get(st));
+        try std.testing.expectEqual(@as(?u32, @intCast(i)), r2d.internBatchState(st));
+    }
+    try std.testing.expectEqual(@as(usize, 24), r2d.batch_states.items.len);
+
+    // 2. Exceed 15-bit limit (>32,768 unique states) and verify sort_key + prepareBatches preserve exact state IDs.
+    const total_states: usize = 33_000;
+    r2d.beginFrame();
+    for (0..total_states) |i| {
+        const fake_tex: rhi.TextureHandle = .{ .index = @intCast(i + 1), .generation = 1 };
+        r2d.drawQuad(.{
+            .pos = math.Vec2.zero,
+            .size = math.Vec2.splat(4.0),
+            .texture = fake_tex,
+        });
+    }
+    // Re-submit state 32,999 and state 0 to verify merging without 15-bit wraparound collision!
+    r2d.drawQuad(.{
+        .pos = math.Vec2.zero,
+        .size = math.Vec2.splat(4.0),
+        .texture = .{ .index = @intCast(total_states), .generation = 1 },
+    });
+    r2d.drawQuad(.{
+        .pos = math.Vec2.zero,
+        .size = math.Vec2.splat(4.0),
+        .texture = .{ .index = 1, .generation = 1 },
+    });
+
+    try r2d.prepareBatches();
+    try std.testing.expectEqual(total_states, r2d.batchCount());
+    // State 0 merged to 2 instances, state 32,999 merged to 2 instances, no collision with state (32999 & 0x7FFF) = 231.
+    try std.testing.expectEqual(@as(u32, 2), r2d.batches.items[0].instance_count);
+    try std.testing.expectEqual(@as(u32, 1), r2d.batches.items[0].texture.index);
+    try std.testing.expectEqual(@as(u32, 1), r2d.batches.items[231].instance_count);
+    try std.testing.expectEqual(@as(u32, 2), r2d.batches.items[total_states - 1].instance_count);
+    try std.testing.expectEqual(@as(u32, @intCast(total_states)), r2d.batches.items[total_states - 1].texture.index);
 }

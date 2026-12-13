@@ -125,7 +125,7 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 ## Module Overview
 
 | Module | Dependencies | Role |
-| :--- | :--- | :--- | :--- |
+| :--- | :--- | :--- |
 | `gamique_core` (`modules/core`) | `std` | Zig `std` compat shim, `FrameArena`, `TrackingAllocator`, `HandlePool`, `Profiler`, logging |
 | `gamique_math` (`modules/math`) | `std` | SIMD `Vec2/3/4`, `Quat`, column-major RH `[0, 1]` `Mat4`, transforms, `Aabb`, `Frustum`, `Color` |
 | `gamique_ecs` (`modules/ecs`) | `core` | Optional sparse-set SoA `World`, generational `Entity`, zero-alloc views, explicit `Schedule` |

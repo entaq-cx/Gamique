@@ -15,6 +15,8 @@ comptime {
     reflection.assertVertexLayout(reflection.msdf_text_vert, &render2d.MsdfTextRenderer.vertex_attributes);
     reflection.assertVertexLayout(reflection.debug_line_vert, &debug_draw.DebugDraw.vertex_attributes);
     reflection.assertVertexLayout(reflection.mesh3d_basic_vert, &render3d.Render3D.vertex_attributes);
+    reflection.assertVertexLayout(reflection.pbr_mesh_vert, &render3d.PbrRenderer.vertex_attributes);
+    reflection.assertVertexLayout(reflection.pbr_shadow_vert, &render3d.PbrRenderer.shadow_vertex_attributes);
 
     reflection.assertBindings(reflection.sprite2d_vert, 1, 0);
     reflection.assertBindings(reflection.sprite2d_frag, 1, 2);
@@ -31,6 +33,55 @@ comptime {
     reflection.assertBindings(reflection.kawase_up_frag, 1, 1);
     reflection.assertBindings(reflection.tonemap_frag, 1, 2);
     reflection.assertBindings(reflection.fxaa_frag, 1, 1);
+
+    reflection.assertComputeBindings(reflection.frustum_cull_comp, .{
+        .readonly_storage_buffers = 1,
+        .readwrite_storage_buffers = 1,
+        .uniform_buffers = 1,
+        .threadcount_x = 64,
+    });
+    reflection.assertComputeBindings(reflection.cluster_cull_comp, .{
+        .readonly_storage_buffers = 1,
+        .readwrite_storage_buffers = 2,
+        .uniform_buffers = 1,
+        .threadcount_x = 64,
+    });
+    reflection.assertComputeBindings(reflection.ibl_brdf_lut_comp, .{
+        .readwrite_storage_textures = 1,
+        .uniform_buffers = 1,
+        .threadcount_x = 8,
+        .threadcount_y = 8,
+    });
+    reflection.assertComputeBindings(reflection.ibl_irradiance_comp, .{
+        .samplers = 1,
+        .readwrite_storage_textures = 1,
+        .uniform_buffers = 1,
+        .threadcount_x = 8,
+        .threadcount_y = 8,
+    });
+    reflection.assertComputeBindings(reflection.ibl_prefilter_comp, .{
+        .samplers = 1,
+        .readwrite_storage_textures = 1,
+        .uniform_buffers = 1,
+        .threadcount_x = 8,
+        .threadcount_y = 8,
+    });
+    reflection.assertResourceBindings(reflection.pbr_shadow_vert, .{
+        .uniform_buffers = 1,
+        .storage_buffers = 2,
+    });
+    reflection.assertBindings(reflection.pbr_shadow_frag, 0, 0);
+    reflection.assertResourceBindings(reflection.pbr_mesh_vert, .{
+        .uniform_buffers = 1,
+        .storage_buffers = 2,
+    });
+    reflection.assertResourceBindings(reflection.pbr_mesh_frag, .{
+        .uniform_buffers = 1,
+        .samplers = 10,
+        .storage_buffers = 5,
+    });
+    reflection.assertBindings(reflection.skybox_vert, 1, 0);
+    reflection.assertBindings(reflection.skybox_frag, 1, 1);
 }
 
 pub const sprite2d_bundle: render2d.ShaderBundle = .{
@@ -145,3 +196,145 @@ pub const debug_line_bundle: debug_draw.ShaderBundle = .{
         @embedFile("compiled/debug_line.frag.msl"),
     ),
 };
+
+pub const pbr_bundle: render3d.PbrShaderBundle = .{
+    .frustum_cull = reflection.toComputePipelineDesc(
+        reflection.frustum_cull_comp,
+        @embedFile("compiled/frustum_cull.comp.spv"),
+        @embedFile("compiled/frustum_cull.comp.dxil"),
+        @embedFile("compiled/frustum_cull.comp.msl"),
+        "pbr.frustum_cull",
+    ),
+    .cluster_cull = reflection.toComputePipelineDesc(
+        reflection.cluster_cull_comp,
+        @embedFile("compiled/cluster_cull.comp.spv"),
+        @embedFile("compiled/cluster_cull.comp.dxil"),
+        @embedFile("compiled/cluster_cull.comp.msl"),
+        "pbr.cluster_cull",
+    ),
+    .shadow_vert = reflection.toShaderDesc(
+        reflection.pbr_shadow_vert,
+        .vertex,
+        @embedFile("compiled/pbr_shadow.vert.spv"),
+        @embedFile("compiled/pbr_shadow.vert.dxil"),
+        @embedFile("compiled/pbr_shadow.vert.msl"),
+    ),
+    .shadow_frag = reflection.toShaderDesc(
+        reflection.pbr_shadow_frag,
+        .fragment,
+        @embedFile("compiled/pbr_shadow.frag.spv"),
+        @embedFile("compiled/pbr_shadow.frag.dxil"),
+        @embedFile("compiled/pbr_shadow.frag.msl"),
+    ),
+    .mesh_vert = reflection.toShaderDesc(
+        reflection.pbr_mesh_vert,
+        .vertex,
+        @embedFile("compiled/pbr_mesh.vert.spv"),
+        @embedFile("compiled/pbr_mesh.vert.dxil"),
+        @embedFile("compiled/pbr_mesh.vert.msl"),
+    ),
+    .mesh_frag = reflection.toShaderDesc(
+        reflection.pbr_mesh_frag,
+        .fragment,
+        @embedFile("compiled/pbr_mesh.frag.spv"),
+        @embedFile("compiled/pbr_mesh.frag.dxil"),
+        @embedFile("compiled/pbr_mesh.frag.msl"),
+    ),
+    .skybox_vert = reflection.toShaderDesc(
+        reflection.skybox_vert,
+        .vertex,
+        @embedFile("compiled/skybox.vert.spv"),
+        @embedFile("compiled/skybox.vert.dxil"),
+        @embedFile("compiled/skybox.vert.msl"),
+    ),
+    .skybox_frag = reflection.toShaderDesc(
+        reflection.skybox_frag,
+        .fragment,
+        @embedFile("compiled/skybox.frag.spv"),
+        @embedFile("compiled/skybox.frag.dxil"),
+        @embedFile("compiled/skybox.frag.msl"),
+    ),
+};
+
+pub const ibl_compute_bundle: render3d.ibl.IblComputeShaders = .{
+    .brdf_lut = reflection.toComputePipelineDesc(
+        reflection.ibl_brdf_lut_comp,
+        @embedFile("compiled/ibl_brdf_lut.comp.spv"),
+        @embedFile("compiled/ibl_brdf_lut.comp.dxil"),
+        @embedFile("compiled/ibl_brdf_lut.comp.msl"),
+        "ibl.brdf_lut",
+    ),
+    .irradiance = reflection.toComputePipelineDesc(
+        reflection.ibl_irradiance_comp,
+        @embedFile("compiled/ibl_irradiance.comp.spv"),
+        @embedFile("compiled/ibl_irradiance.comp.dxil"),
+        @embedFile("compiled/ibl_irradiance.comp.msl"),
+        "ibl.irradiance",
+    ),
+    .prefilter = reflection.toComputePipelineDesc(
+        reflection.ibl_prefilter_comp,
+        @embedFile("compiled/ibl_prefilter.comp.spv"),
+        @embedFile("compiled/ibl_prefilter.comp.dxil"),
+        @embedFile("compiled/ibl_prefilter.comp.msl"),
+        "ibl.prefilter",
+    ),
+};
+
+test "embedded shader bundles are non-empty and match comptime reflection" {
+    const std = @import("std");
+    const stages = .{
+        .{ sprite2d_bundle.vertex, reflection.sprite2d_vert },
+        .{ sprite2d_bundle.fragment, reflection.sprite2d_frag },
+        .{ mesh3d_basic_bundle.vertex, reflection.mesh3d_basic_vert },
+        .{ mesh3d_basic_bundle.fragment, reflection.mesh3d_basic_frag },
+        .{ postprocess_bundle.fullscreen_vert, reflection.fullscreen_vert },
+        .{ postprocess_bundle.bloom_prefilter_frag, reflection.bloom_prefilter_frag },
+        .{ postprocess_bundle.kawase_down_frag, reflection.kawase_down_frag },
+        .{ postprocess_bundle.kawase_up_frag, reflection.kawase_up_frag },
+        .{ postprocess_bundle.tonemap_frag, reflection.tonemap_frag },
+        .{ postprocess_bundle.fxaa_frag, reflection.fxaa_frag },
+        .{ msdf_text_bundle.vertex, reflection.msdf_text_vert },
+        .{ msdf_text_bundle.fragment, reflection.msdf_text_frag },
+        .{ debug_line_bundle.vertex, reflection.debug_line_vert },
+        .{ debug_line_bundle.fragment, reflection.debug_line_frag },
+        .{ pbr_bundle.shadow_vert, reflection.pbr_shadow_vert },
+        .{ pbr_bundle.shadow_frag, reflection.pbr_shadow_frag },
+        .{ pbr_bundle.mesh_vert, reflection.pbr_mesh_vert },
+        .{ pbr_bundle.mesh_frag, reflection.pbr_mesh_frag },
+        .{ pbr_bundle.skybox_vert, reflection.skybox_vert },
+        .{ pbr_bundle.skybox_frag, reflection.skybox_frag },
+    };
+
+    inline for (stages) |pair| {
+        const desc = pair[0];
+        const refl = pair[1];
+        try std.testing.expect(desc.spirv.?.len > 0);
+        try std.testing.expect(desc.dxil.?.len > 0);
+        try std.testing.expect(desc.msl.?.len > 0);
+        try std.testing.expectEqual(refl.samplers, desc.num_samplers);
+        try std.testing.expectEqual(refl.storage_textures, desc.num_storage_textures);
+        try std.testing.expectEqual(refl.storage_buffers, desc.num_storage_buffers);
+        try std.testing.expectEqual(refl.uniform_buffers, desc.num_uniform_buffers);
+    }
+
+    const compute_stages = .{
+        .{ pbr_bundle.frustum_cull, reflection.frustum_cull_comp },
+        .{ pbr_bundle.cluster_cull, reflection.cluster_cull_comp },
+        .{ ibl_compute_bundle.brdf_lut, reflection.ibl_brdf_lut_comp },
+        .{ ibl_compute_bundle.irradiance, reflection.ibl_irradiance_comp },
+        .{ ibl_compute_bundle.prefilter, reflection.ibl_prefilter_comp },
+    };
+    inline for (compute_stages) |pair| {
+        const desc = pair[0];
+        const refl = pair[1];
+        try std.testing.expect(desc.spirv.?.len > 0);
+        try std.testing.expect(desc.dxil.?.len > 0);
+        try std.testing.expect(desc.msl.?.len > 0);
+        try std.testing.expectEqual(refl.samplers, desc.num_samplers);
+        try std.testing.expectEqual(refl.readonly_storage_textures, desc.num_readonly_storage_textures);
+        try std.testing.expectEqual(refl.readonly_storage_buffers, desc.num_readonly_storage_buffers);
+        try std.testing.expectEqual(refl.readwrite_storage_textures, desc.num_readwrite_storage_textures);
+        try std.testing.expectEqual(refl.readwrite_storage_buffers, desc.num_readwrite_storage_buffers);
+        try std.testing.expectEqual(refl.uniform_buffers, desc.num_uniform_buffers);
+    }
+}

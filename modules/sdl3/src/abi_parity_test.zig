@@ -113,6 +113,7 @@ test "SDL3 c_api.zig matches <SDL3/SDL.h> enum ordinals, bitflags, and struct la
         eEnum("SDL_GPU_TEXTUREFORMAT_B5G5R5A1_UNORM", c.GPUTextureFormat.b5g5r5a1_unorm),
         eEnum("SDL_GPU_TEXTUREFORMAT_B4G4R4A4_UNORM", c.GPUTextureFormat.b4g4r4a4_unorm),
         eEnum("SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM", c.GPUTextureFormat.b8g8r8a8_unorm),
+        eEnum("SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT", c.GPUTextureFormat.r16g16_float),
         eEnum("SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT", c.GPUTextureFormat.r16g16b16a16_float),
         eEnum("SDL_GPU_TEXTUREFORMAT_R32_FLOAT", c.GPUTextureFormat.r32_float),
         eEnum("SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT", c.GPUTextureFormat.r32g32_float),
@@ -298,6 +299,22 @@ test "SDL3 c_api.zig matches <SDL3/SDL.h> enum ordinals, bitflags, and struct la
         eEnum("SDL_GPU_SWAPCHAINCOMPOSITION_HDR_EXTENDED_LINEAR", c.GPUSwapchainComposition.hdr_extended_linear),
         eEnum("SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084", c.GPUSwapchainComposition.hdr10_st2084),
 
+        // Audio
+        eVal("SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK", c.AUDIO_DEVICE_DEFAULT_PLAYBACK),
+        eVal("SDL_AUDIO_DEVICE_DEFAULT_RECORDING", c.AUDIO_DEVICE_DEFAULT_RECORDING),
+        eEnum("SDL_AUDIO_UNKNOWN", c.AudioFormat.unknown),
+        eEnum("SDL_AUDIO_U8", c.AudioFormat.u8),
+        eEnum("SDL_AUDIO_S8", c.AudioFormat.s8),
+        eEnum("SDL_AUDIO_S16LE", c.AudioFormat.s16le),
+        eEnum("SDL_AUDIO_S16BE", c.AudioFormat.s16be),
+        eEnum("SDL_AUDIO_S32LE", c.AudioFormat.s32le),
+        eEnum("SDL_AUDIO_S32BE", c.AudioFormat.s32be),
+        eEnum("SDL_AUDIO_F32LE", c.AudioFormat.f32le),
+        eEnum("SDL_AUDIO_F32BE", c.AudioFormat.f32be),
+        eEnum("SDL_AUDIO_S16", c.AudioFormat.s16),
+        eEnum("SDL_AUDIO_S32", c.AudioFormat.s32),
+        eEnum("SDL_AUDIO_F32", c.AudioFormat.@"f32"),
+
         // Struct sizes & alignments
         eSize("SDL_FColor", c.FColor),
         eAlign("SDL_FColor", c.FColor),
@@ -371,6 +388,14 @@ test "SDL3 c_api.zig matches <SDL3/SDL.h> enum ordinals, bitflags, and struct la
         eAlign("SDL_GPUStorageBufferReadWriteBinding", c.GPUStorageBufferReadWriteBinding),
         eSize("SDL_GPUStorageTextureReadWriteBinding", c.GPUStorageTextureReadWriteBinding),
         eAlign("SDL_GPUStorageTextureReadWriteBinding", c.GPUStorageTextureReadWriteBinding),
+        eSize("SDL_GPUIndirectDrawCommand", c.GPUIndirectDrawCommand),
+        eAlign("SDL_GPUIndirectDrawCommand", c.GPUIndirectDrawCommand),
+        eSize("SDL_GPUIndexedIndirectDrawCommand", c.GPUIndexedIndirectDrawCommand),
+        eAlign("SDL_GPUIndexedIndirectDrawCommand", c.GPUIndexedIndirectDrawCommand),
+        eSize("SDL_GPUIndirectDispatchCommand", c.GPUIndirectDispatchCommand),
+        eAlign("SDL_GPUIndirectDispatchCommand", c.GPUIndirectDispatchCommand),
+        eSize("SDL_AudioSpec", c.AudioSpec),
+        eAlign("SDL_AudioSpec", c.AudioSpec),
 
         // Key field offsets
         eOff("SDL_KeyboardEvent", c.KeyboardEvent, "down"),
@@ -408,6 +433,13 @@ test "SDL3 c_api.zig matches <SDL3/SDL.h> enum ordinals, bitflags, and struct la
         eOff("SDL_GPUDepthStencilTargetInfo", c.GPUDepthStencilTargetInfo, "layer"),
         eOff("SDL_GPUStorageBufferReadWriteBinding", c.GPUStorageBufferReadWriteBinding, "cycle"),
         eOff("SDL_GPUStorageTextureReadWriteBinding", c.GPUStorageTextureReadWriteBinding, "cycle"),
+        eOff("SDL_GPUIndirectDrawCommand", c.GPUIndirectDrawCommand, "first_instance"),
+        eOff("SDL_GPUIndexedIndirectDrawCommand", c.GPUIndexedIndirectDrawCommand, "vertex_offset"),
+        eOff("SDL_GPUIndexedIndirectDrawCommand", c.GPUIndexedIndirectDrawCommand, "first_instance"),
+        eOff("SDL_GPUIndirectDispatchCommand", c.GPUIndirectDispatchCommand, "groupcount_z"),
+        eOff("SDL_AudioSpec", c.AudioSpec, "format"),
+        eOff("SDL_AudioSpec", c.AudioSpec, "channels"),
+        eOff("SDL_AudioSpec", c.AudioSpec, "freq"),
     };
 
     var c_count: usize = 0;

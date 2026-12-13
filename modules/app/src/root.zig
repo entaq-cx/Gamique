@@ -55,7 +55,6 @@ pub const FrameContext = struct {
     arena: Allocator,
     clock: *platform.FrameClock,
     frame_start_ts: core.Timestamp,
-    update_end_ts: core.Timestamp,
 
     pub inline fn consumeFixedStep(self: *FrameContext) bool {
         return self.clock.consumeFixedStep();
@@ -160,6 +159,7 @@ pub const App = struct {
     copy_hook: ?CopyHook = null,
     enable_shader_hot_reload: bool,
     last_aliasing: graph_mod.AliasingStats = .{},
+    last_swapchain_wait_ns: u64 = 0,
     last_stats: core.FrameStats = .{},
     running: bool = true,
 
@@ -340,7 +340,6 @@ pub const App = struct {
             .arena = self.frame_arena.allocator(),
             .clock = &self.clock,
             .frame_start_ts = frame_start,
-            .update_end_ts = frame_start,
         };
     }
 
@@ -349,12 +348,16 @@ pub const App = struct {
     pub fn endFrame(self: *App, frame: FrameContext) void {
         const render_start = core.compat.now(self.io);
         const cpu_update_ns = core.compat.elapsedNs(frame.frame_start_ts, render_start);
+        self.last_swapchain_wait_ns = 0;
 
         self.renderFrame(frame) catch |err| {
             core.log.app.err("frame {d} render error: {t}", .{ frame.frame_index, err });
         };
 
         const frame_end = core.compat.now(self.io);
+        const total_render_ns = core.compat.elapsedNs(render_start, frame_end);
+        const swapchain_wait_ns = @min(self.last_swapchain_wait_ns, total_render_ns);
+        const cpu_render_ns = total_render_ns - swapchain_wait_ns;
         const gpu_counters = self.device.frameCounters();
         const gpu_timing = self.device.gpuTimingStats();
         const mem = self.tracker.snapshot();
@@ -363,7 +366,8 @@ pub const App = struct {
             .frame_index = frame.frame_index,
             .frame_time_ns = core.compat.elapsedNs(frame.frame_start_ts, frame_end),
             .cpu_update_ns = cpu_update_ns,
-            .cpu_render_ns = core.compat.elapsedNs(render_start, frame_end),
+            .cpu_render_ns = cpu_render_ns,
+            .swapchain_wait_ns = swapchain_wait_ns,
             .gpu_frame_time_ns = gpu_timing.last_gpu_frame_ns,
             .draw_calls = gpu_counters.draw_calls,
             .instances = gpu_counters.instances,
@@ -382,13 +386,16 @@ pub const App = struct {
     }
 
     fn renderFrame(self: *App, frame: FrameContext) !void {
+        self.last_swapchain_wait_ns = 0;
         self.device.pollGpuTimings(self.io);
         self.device.resetFrameCounters();
         var cmd = try self.device.beginCommandBuffer();
         var finalized = false;
         errdefer if (!finalized) self.device.cancel(&cmd);
 
+        const acquire_start = core.compat.now(self.io);
         const sc_opt = try self.device.acquireSwapchain(&cmd, &self.window);
+        self.last_swapchain_wait_ns = core.compat.elapsedNs(acquire_start, core.compat.now(self.io));
         const sc = sc_opt orelse {
             finalized = true;
             try self.device.submit(&cmd);
@@ -856,6 +863,8 @@ test "App full headless HDR + MSAA + PostProcess + 2D lifecycle runs with zero m
     try std.testing.expectEqual(@as(u32, 9), st.draw_calls);
     try std.testing.expect(st.gpu_frame_time_ns > 0);
     try std.testing.expect(st.transient_virtual_textures >= 7);
+    try std.testing.expect(!@hasField(FrameContext, "update_end_ts"));
+    try std.testing.expect(st.cpu_update_ns + st.cpu_render_ns + st.swapchain_wait_ns <= st.frame_time_ns + 1_000_000);
 }
 
 test "App Milestone 0.3 headless MSDF text + DebugDraw 2D/3D + CopyHook runs with zero leaks" {

@@ -9,15 +9,15 @@ Gamique is engineered so performance work is **transparent, measurable, and incr
 Before optimizing, measure. Every `gamique_app.App` wires a `TrackingAllocator` and `FrameStats` collector automatically:
 
 - **Allocator telemetry**: Track `live_bytes`, `peak_bytes`, and `allocation_count` per subsystem. A steady-state game loop should produce **0 persistent heap allocations per frame**.
-- **GPU telemetry & transient aliasing**: Inspect `draw_calls`, `instances`, `triangles`, `upload_bytes`, `gpuFrameTimeMs()`, `render_passes`, and `transient_virtual_textures` / `transient_physical_textures` / `transient_aliased_textures` right from `app.stats()` to verify Render Graph memory reuse and GPU frame time.
+- **GPU telemetry & transient aliasing**: Inspect `draw_calls`, `instances`, `triangles`, `upload_bytes`, `cpu_render_ns`, `swapchain_wait_ns`, `gpuFrameTimeMs()`, `render_passes`, and `transient_virtual_textures` / `transient_physical_textures` / `transient_aliased_textures` right from `app.stats()` to verify Render Graph memory reuse and CPU/GPU frame time.
 - **CPU zones**: Wrap hot scopes with `gamique_core.Profiler`:
 
 ```zig
-const zone = core.Profiler.zone(@src(), "ai.pathfinding");
-defer zone.end();
+const zone = app.profiler.beginZone(io, "ai.pathfinding");
+defer zone.end(io);
 ```
 
-When compiled with `-Dprofile=false` (the default in `ReleaseFast`), every `Profiler.zone` compiles to **zero instructions**.
+When compiled with `-Dprofile=false` (the default in `-Doptimize=fast` / `ReleaseFast`), every `Profiler.beginZone` / `zone.end` compiles to **zero instructions**.
 
 ---
 
@@ -28,7 +28,7 @@ Never call a general-purpose allocator (`gpa.alloc`) inside your update or rende
 Instead, allocate from `frame.arena` (backed by `gamique_core.FrameArena`):
 
 ```zig
-const visible = try frame.arena.allocator().alloc(gq.ecs.Entity, count);
+const visible = try frame.arena.alloc(gq.ecs.Entity, count);
 // No individual free needed — FrameArena resets in O(1) with retained capacity at endFrame()!
 ```
 
@@ -39,7 +39,7 @@ const visible = try frame.arena.allocator().alloc(gq.ecs.Entity, count);
 Pointer chasing kills modern CPUs far more than arithmetic.
 
 - **Use Generational Handles, Not Heap Pointers**: GPU resources (`BufferHandle`, `TextureHandle`, `MeshHandle`) and entities (`Entity`) are lightweight 64-bit integer handles indexing tightly packed arrays.
-- **Iterate Linearly in `gamique_ecs`**: `ComponentStore(T)` packs active components densely in memory. Iterating `world.view(Position, Velocity)` walks contiguous memory linearly, maximizing L1/L2 cache hit rates and enabling auto-vectorization.
+- **Iterate Linearly in `gamique_ecs`**: `ComponentStore(T)` packs active components densely in memory. Iterating `world.view2(Position, Velocity)` (or `world.view3(...)`) walks contiguous memory linearly, maximizing L1/L2 cache hit rates and enabling auto-vectorization.
 - **Use SIMD Math (`gamique_math`)**: `Vec4`, `Quat`, and `Mat4` use `@Vector(4, f32)` lanes internally so transforms and matrix multiplies lower cleanly to SSE/AVX/NEON instructions.
 
 ---
@@ -48,7 +48,7 @@ Pointer chasing kills modern CPUs far more than arithmetic.
 
 - **2D Mega-Batching & Tilemap Culling (`gamique_render2d`)**: Group sprites into a `TextureAtlas` and preallocate with `reserveSprites()` for 100k+ sprite scenes. `Render2D` interns batch states and runs an O(N) 8-bit LSD radix sort (skipping uniform byte lanes and already-sorted runs) before merging compatible sprites into minimal instanced draws. For large worlds, `Tilemap.submitVisible()` culls `16x16` chunks in O(1).
 - **3D Sorting & Culling (`gamique_render3d`)**: Submit meshes with `Aabb` bounds so `Render3D` culls off-screen meshes against `Camera3D.frustum()` on the CPU (and via compute shaders in Milestone 0.4+) before sorting draw keys by `(pipeline, material, mesh)`.
-- **Explicit Escape Hatch**: If a specialized effect needs custom vertex layouts, storage buffers, or compute dispatch, bypass `Render2D`/`Render3D` for that pass and register a custom pass directly on `gamique_graph.RenderGraph` using `gamique_rhi`.
+- **Explicit Escape Hatch**: If a specialized effect needs custom vertex layouts, MRT targets, or direct `RenderPass` draws, bypass `Render2D`/`Render3D` for that pass and register a custom pass directly on `gamique_graph.RenderGraph` using `gamique_rhi` (compute pass wrappers arrive in Milestone `0.4`).
 
 ---
 
@@ -56,7 +56,7 @@ Pointer chasing kills modern CPUs far more than arithmetic.
 
 | Mode | Command Flag | Use Case |
 | :--- | :--- | :--- |
-| `Debug` | *(default)* | Daily development, bounds/safety checks, leak detection, profiler on |
-| `ReleaseSafe` | `-Doptimize=ReleaseSafe` | Performance testing with full overflow/bounds safety checks intact |
-| `ReleaseFast` | `-Doptimize=ReleaseFast` | Maximum runtime speed; combine with `-Dprofile=true` to benchmark real hot paths |
-| `ReleaseSmall` | `-Doptimize=ReleaseSmall` | Minimal binary footprint |
+| `debug` | *(default)* | Daily development, bounds/safety checks, leak detection, profiler on |
+| `safe` | `-Doptimize=safe` *(alias `ReleaseSafe`)* | Performance testing with full overflow/bounds safety checks intact |
+| `fast` | `-Doptimize=fast` *(alias `ReleaseFast`)* | Maximum runtime speed; combine with `-Dprofile=true` to benchmark real hot paths |
+| `small` | `-Doptimize=small` *(alias `ReleaseSmall`)* | Minimal binary footprint |

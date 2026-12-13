@@ -17,7 +17,9 @@ const BufferRecord = struct {
 const TextureRecord = struct {
     width: u32,
     height: u32,
+    layer_count: u32,
     mip_levels: u32,
+    texture_type: types.TextureType,
     format: types.TextureFormat,
     sample_count: types.SampleCount,
     usage: types.TextureUsage,
@@ -38,6 +40,12 @@ const PipelineRecord = struct {
     depth_test: bool,
     color_target_count: u8,
     has_depth_target: bool,
+};
+
+const ComputePipelineRecord = struct {
+    threadcount_x: u32,
+    threadcount_y: u32,
+    threadcount_z: u32,
 };
 
 pub const SwapchainFrame = struct {
@@ -82,9 +90,10 @@ pub const CopyPass = struct {
     ) types.Error!void {
         const rec = self.device.textures.getConst(handle) orelse return types.Error.InvalidHandle;
         if (region.width == 0 or region.height == 0) return;
-        const expected_bytes = try types.validateTextureUpload(
+        const expected_bytes = try types.validateTextureUploadLayered(
             rec.width,
             rec.height,
+            rec.layer_count,
             rec.mip_levels,
             rec.format,
             region,
@@ -100,12 +109,19 @@ pub const CopyPass = struct {
 pub const RenderPass = struct {
     device: *NullDevice,
     bound_pipeline: types.PipelineHandle = .invalid,
+    bound_topology: types.PrimitiveTopology = .triangle_list,
     last_vertex_buffer_count: usize = 0,
+    last_vertex_sampler_count: usize = 0,
+    last_vertex_storage_texture_count: usize = 0,
+    last_vertex_storage_buffer_count: usize = 0,
     last_fragment_sampler_count: usize = 0,
+    last_fragment_storage_texture_count: usize = 0,
+    last_fragment_storage_buffer_count: usize = 0,
 
     pub fn bindPipeline(self: *RenderPass, pipeline: types.PipelineHandle) void {
-        if (self.device.pipelines.isValid(pipeline)) {
+        if (self.device.pipelines.getConst(pipeline)) |rec| {
             self.bound_pipeline = pipeline;
+            self.bound_topology = rec.topology;
         } else {
             self.device.invalid_bind_attempts += 1;
             core.log.rhi.warn("bindPipeline: invalid pipeline handle", .{});
@@ -142,6 +158,55 @@ pub const RenderPass = struct {
         }
     }
 
+    pub fn bindVertexSamplers(self: *RenderPass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
+        if (bindings.len == 0) return;
+        if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            core.log.rhi.warn("bindVertexSamplers: slot range overflow", .{});
+            return;
+        }
+        for (bindings, 0..) |b, i| {
+            if (!self.device.textures.isValid(b.texture) or !self.device.samplers.isValid(b.sampler)) {
+                self.device.invalid_bind_attempts += 1;
+                core.log.rhi.warn("bindVertexSamplers: invalid texture or sampler handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        self.last_vertex_sampler_count = bindings.len;
+    }
+
+    pub fn bindVertexStorageTextures(self: *RenderPass, first_slot: u32, textures: []const types.TextureHandle) void {
+        if (textures.len == 0) return;
+        if (textures.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(textures.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        for (textures) |th| {
+            if (!self.device.textures.isValid(th)) {
+                self.device.invalid_bind_attempts += 1;
+                return;
+            }
+        }
+        self.last_vertex_storage_texture_count = textures.len;
+    }
+
+    pub fn bindVertexStorageBuffers(self: *RenderPass, first_slot: u32, buffers: []const types.BufferHandle) void {
+        if (buffers.len == 0) return;
+        if (buffers.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(buffers.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        for (buffers) |bh| {
+            if (!self.device.buffers.isValid(bh)) {
+                self.device.invalid_bind_attempts += 1;
+                return;
+            }
+        }
+        self.last_vertex_storage_buffer_count = buffers.len;
+    }
+
     pub fn bindFragmentSamplers(self: *RenderPass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
         if (bindings.len == 0) return;
         if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
@@ -160,22 +225,147 @@ pub const RenderPass = struct {
         }
         self.last_fragment_sampler_count = bindings.len;
     }
+
+    pub fn bindFragmentStorageTextures(self: *RenderPass, first_slot: u32, textures: []const types.TextureHandle) void {
+        if (textures.len == 0) return;
+        if (textures.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(textures.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        for (textures) |th| {
+            if (!self.device.textures.isValid(th)) {
+                self.device.invalid_bind_attempts += 1;
+                return;
+            }
+        }
+        self.last_fragment_storage_texture_count = textures.len;
+    }
+
+    pub fn bindFragmentStorageBuffers(self: *RenderPass, first_slot: u32, buffers: []const types.BufferHandle) void {
+        if (buffers.len == 0) return;
+        if (buffers.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(buffers.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        for (buffers) |bh| {
+            if (!self.device.buffers.isValid(bh)) {
+                self.device.invalid_bind_attempts += 1;
+                return;
+            }
+        }
+        self.last_fragment_storage_buffer_count = buffers.len;
+    }
     pub fn pushVertexUniform(_: *RenderPass, _: u32, _: []const u8) void {}
     pub fn pushFragmentUniform(_: *RenderPass, _: u32, _: []const u8) void {}
 
     pub fn draw(self: *RenderPass, vertex_count: u32, instance_count: u32, _: u32, _: u32) void {
         self.device.counters.draw_calls += 1;
         self.device.counters.instances += instance_count;
-        self.device.counters.triangles += (vertex_count / 3) * instance_count;
+        self.device.counters.triangles += types.triangleCount(self.bound_topology, vertex_count, instance_count);
     }
 
     pub fn drawIndexed(self: *RenderPass, index_count: u32, instance_count: u32, _: u32, _: i32, _: u32) void {
         self.device.counters.draw_calls += 1;
         self.device.counters.instances += instance_count;
-        self.device.counters.triangles += (index_count / 3) * instance_count;
+        self.device.counters.triangles += types.triangleCount(self.bound_topology, index_count, instance_count);
+    }
+
+    pub fn drawIndirect(self: *RenderPass, buffer: types.BufferHandle, _: u32, draw_count: u32) void {
+        if (!self.device.buffers.isValid(buffer)) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        self.device.counters.draw_calls += 1;
+        self.device.counters.indirect_draw_calls += draw_count;
+    }
+
+    pub fn drawIndexedIndirect(self: *RenderPass, buffer: types.BufferHandle, _: u32, draw_count: u32) void {
+        if (!self.device.buffers.isValid(buffer)) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        self.device.counters.draw_calls += 1;
+        self.device.counters.indirect_draw_calls += draw_count;
     }
 
     pub fn end(_: *RenderPass) void {}
+};
+
+pub const ComputePass = struct {
+    device: *NullDevice,
+    bound_pipeline: types.ComputePipelineHandle = .invalid,
+    last_sampler_count: usize = 0,
+    last_storage_texture_count: usize = 0,
+    last_storage_buffer_count: usize = 0,
+
+    pub fn bindPipeline(self: *ComputePass, pipeline: types.ComputePipelineHandle) void {
+        if (self.device.compute_pipelines.isValid(pipeline)) {
+            self.bound_pipeline = pipeline;
+        } else {
+            self.device.invalid_bind_attempts += 1;
+        }
+    }
+
+    pub fn bindSamplers(self: *ComputePass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
+        if (bindings.len == 0) return;
+        if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        for (bindings) |b| {
+            if (!self.device.textures.isValid(b.texture) or !self.device.samplers.isValid(b.sampler)) {
+                self.device.invalid_bind_attempts += 1;
+                return;
+            }
+        }
+        self.last_sampler_count = bindings.len;
+    }
+
+    pub fn bindStorageTextures(self: *ComputePass, first_slot: u32, textures: []const types.TextureHandle) void {
+        if (textures.len == 0) return;
+        if (textures.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(textures.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        for (textures) |th| {
+            if (!self.device.textures.isValid(th)) {
+                self.device.invalid_bind_attempts += 1;
+                return;
+            }
+        }
+        self.last_storage_texture_count = textures.len;
+    }
+
+    pub fn bindStorageBuffers(self: *ComputePass, first_slot: u32, buffers: []const types.BufferHandle) void {
+        if (buffers.len == 0) return;
+        if (buffers.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(buffers.len)) == error.Overflow) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        for (buffers) |bh| {
+            if (!self.device.buffers.isValid(bh)) {
+                self.device.invalid_bind_attempts += 1;
+                return;
+            }
+        }
+        self.last_storage_buffer_count = buffers.len;
+    }
+
+    pub fn pushUniform(_: *ComputePass, _: u32, _: []const u8) void {}
+
+    pub fn dispatch(self: *ComputePass, _: u32, _: u32, _: u32) void {
+        self.device.counters.compute_dispatches += 1;
+    }
+
+    pub fn dispatchIndirect(self: *ComputePass, buffer: types.BufferHandle, _: u32) void {
+        if (!self.device.buffers.isValid(buffer)) {
+            self.device.invalid_bind_attempts += 1;
+            return;
+        }
+        self.device.counters.compute_dispatches += 1;
+    }
+
+    pub fn end(_: *ComputePass) void {}
 };
 
 pub const NullDevice = struct {
@@ -185,6 +375,7 @@ pub const NullDevice = struct {
     samplers: core.HandlePool(types.SamplerHandle.tag_type, SamplerRecord) = .{},
     shaders: core.HandlePool(types.ShaderHandle.tag_type, ShaderRecord) = .{},
     pipelines: core.HandlePool(types.PipelineHandle.tag_type, PipelineRecord) = .{},
+    compute_pipelines: core.HandlePool(types.ComputePipelineHandle.tag_type, ComputePipelineRecord) = .{},
     counters: types.DrawCounters = .{},
     timing_stats: types.GpuTimingStats = .{},
     debug_group_depth: u32 = 0,
@@ -208,6 +399,7 @@ pub const NullDevice = struct {
         self.samplers.deinit(self.gpa);
         self.shaders.deinit(self.gpa);
         self.pipelines.deinit(self.gpa);
+        self.compute_pipelines.deinit(self.gpa);
     }
 
     pub fn driverName(_: *const NullDevice) []const u8 {
@@ -231,6 +423,10 @@ pub const NullDevice = struct {
     }
 
     pub fn supportsTextureFormat(_: *const NullDevice, _: types.TextureFormat, _: types.TextureUsage) bool {
+        return true;
+    }
+
+    pub fn supportsTextureFormatTyped(_: *const NullDevice, _: types.TextureFormat, _: types.TextureType, _: types.TextureUsage) bool {
         return true;
     }
 
@@ -266,13 +462,21 @@ pub const NullDevice = struct {
     }
 
     pub fn createTexture(self: *NullDevice, desc: types.TextureDesc) types.Error!types.TextureHandle {
-        if (desc.width == 0 or desc.height == 0 or desc.mip_levels == 0) {
+        if (desc.width == 0 or desc.height == 0 or desc.mip_levels == 0 or desc.layer_count == 0) {
+            return types.Error.ResourceCreationFailed;
+        }
+        if (desc.texture_type == .cube and desc.layer_count != 6) {
+            return types.Error.ResourceCreationFailed;
+        }
+        if (desc.texture_type == .cube_array and (desc.layer_count < 6 or (desc.layer_count % 6) != 0)) {
             return types.Error.ResourceCreationFailed;
         }
         return self.textures.insert(self.gpa, .{
             .width = desc.width,
             .height = desc.height,
+            .layer_count = desc.layer_count,
             .mip_levels = desc.mip_levels,
+            .texture_type = desc.texture_type,
             .format = desc.format,
             .sample_count = desc.sample_count,
             .usage = desc.usage,
@@ -331,6 +535,19 @@ pub const NullDevice = struct {
         _ = self.pipelines.remove(self.gpa, handle);
     }
 
+    pub fn createComputePipeline(self: *NullDevice, desc: types.ComputePipelineDesc) types.Error!types.ComputePipelineHandle {
+        _ = desc.spirv orelse desc.dxil orelse desc.msl orelse return types.Error.UnsupportedShaderFormat;
+        return self.compute_pipelines.insert(self.gpa, .{
+            .threadcount_x = @max(desc.threadcount_x, 1),
+            .threadcount_y = @max(desc.threadcount_y, 1),
+            .threadcount_z = @max(desc.threadcount_z, 1),
+        }) catch types.Error.OutOfMemory;
+    }
+
+    pub fn destroyComputePipeline(self: *NullDevice, handle: types.ComputePipelineHandle) void {
+        _ = self.compute_pipelines.remove(self.gpa, handle);
+    }
+
     pub fn beginCommandBuffer(self: *NullDevice) types.Error!CommandBuffer {
         self.active_command_buffers += 1;
         return .{ .device = self };
@@ -368,6 +585,24 @@ pub const NullDevice = struct {
         }
         self.counters.render_passes += 1;
         return .{ .device = self };
+    }
+
+    pub fn beginComputePass(self: *NullDevice, _: *CommandBuffer, desc: types.ComputePassDesc) types.Error!ComputePass {
+        if (desc.storage_textures.len > 8 or desc.storage_buffers.len > 8) {
+            return types.Error.PassFailed;
+        }
+        for (desc.storage_textures) |st| {
+            if (!self.textures.isValid(st.texture)) return types.Error.InvalidHandle;
+        }
+        for (desc.storage_buffers) |sb| {
+            if (!self.buffers.isValid(sb.buffer)) return types.Error.InvalidHandle;
+        }
+        self.counters.compute_passes += 1;
+        return .{ .device = self };
+    }
+
+    pub fn generateMipmaps(self: *NullDevice, _: *CommandBuffer, handle: types.TextureHandle) types.Error!void {
+        if (!self.textures.isValid(handle)) return types.Error.InvalidHandle;
     }
 
     pub fn pushDebugGroup(self: *NullDevice, _: *CommandBuffer, _: [:0]const u8) void {
@@ -696,4 +931,168 @@ test "NullDevice supports MRT and depth-only pipelines, mip-level upload bounds,
 
     rp.end();
     try dev.submit(&cmd);
+}
+
+test "NullDevice draw and drawIndexed count triangles accurately per bound primitive topology" {
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try NullDevice.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const vs = try dev.createShader(.{ .stage = .vertex, .spirv = "vs" });
+    defer dev.destroyShader(vs);
+    const fs = try dev.createShader(.{ .stage = .fragment, .spirv = "fs" });
+    defer dev.destroyShader(fs);
+
+    const tri_list_pipe = try dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .topology = .triangle_list,
+    });
+    defer dev.destroyGraphicsPipeline(tri_list_pipe);
+
+    const tri_strip_pipe = try dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .topology = .triangle_strip,
+    });
+    defer dev.destroyGraphicsPipeline(tri_strip_pipe);
+
+    const line_list_pipe = try dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .topology = .line_list,
+    });
+    defer dev.destroyGraphicsPipeline(line_list_pipe);
+
+    const line_strip_pipe = try dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .topology = .line_strip,
+    });
+    defer dev.destroyGraphicsPipeline(line_strip_pipe);
+
+    dev.resetFrameCounters();
+    var cmd = try dev.beginCommandBuffer();
+    _ = try dev.acquireSwapchain(&cmd, &win);
+    var rp = try dev.beginRenderPass(&cmd, .{ .color_attachments = &.{.{}} });
+
+    // 1. Line list / strip contribute 0 triangles even when vertex_count >= 3
+    rp.bindPipeline(line_list_pipe);
+    rp.draw(12, 2, 0, 0);
+    rp.drawIndexed(9, 1, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0), dev.frameCounters().triangles);
+
+    rp.bindPipeline(line_strip_pipe);
+    rp.draw(8, 3, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0), dev.frameCounters().triangles);
+
+    // 2. Triangle strip: (5 - 2) * 3 = 9 triangles; (4 - 2) * 2 = 4 triangles
+    rp.bindPipeline(tri_strip_pipe);
+    rp.draw(5, 3, 0, 0);
+    rp.drawIndexed(4, 2, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 13), dev.frameCounters().triangles);
+
+    // 3. Triangle list: (6 / 3) * 2 = 4 triangles
+    rp.bindPipeline(tri_list_pipe);
+    rp.drawIndexed(6, 2, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 17), dev.frameCounters().triangles);
+    try std.testing.expectEqual(@as(u32, 6), dev.frameCounters().draw_calls);
+
+    rp.end();
+    try dev.submit(&cmd);
+}
+
+test "NullDevice supports compute pipelines, compute passes, layered cubemaps, and indirect draws" {
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try NullDevice.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const cp_pipe = try dev.createComputePipeline(.{
+        .spirv = "fake_cs",
+        .num_readonly_storage_buffers = 1,
+        .num_readwrite_storage_buffers = 1,
+        .num_uniform_buffers = 1,
+        .threadcount_x = 64,
+    });
+    defer dev.destroyComputePipeline(cp_pipe);
+
+    const obj_buf = try dev.createBuffer(.{
+        .size = 256,
+        .usage = .{ .compute_storage_read = true, .graphics_storage_read = true },
+    });
+    defer dev.destroyBuffer(obj_buf);
+
+    const ind_buf = try dev.createBuffer(.{
+        .size = 128,
+        .usage = .{ .indirect = true, .compute_storage_write = true },
+    });
+    defer dev.destroyBuffer(ind_buf);
+
+    const cube_tex = try dev.createTexture(.{
+        .width = 4,
+        .height = 4,
+        .texture_type = .cube,
+        .layer_count = 6,
+        .mip_levels = 2,
+        .format = .rgba8_unorm,
+        .usage = .{ .sampler = true, .compute_storage_write = true },
+    });
+    defer dev.destroyTexture(cube_tex);
+
+    const vs = try dev.createShader(.{ .stage = .vertex, .spirv = "vs" });
+    defer dev.destroyShader(vs);
+    const fs = try dev.createShader(.{ .stage = .fragment, .spirv = "fs" });
+    defer dev.destroyShader(fs);
+    const gfx_pipe = try dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .enable_depth_bias = true,
+        .depth_bias_constant = 1.0,
+        .depth_bias_slope = 2.0,
+    });
+    defer dev.destroyGraphicsPipeline(gfx_pipe);
+
+    dev.resetFrameCounters();
+    var cmd = try dev.beginCommandBuffer();
+    _ = try dev.acquireSwapchain(&cmd, &win);
+
+    var copy_pass = try dev.beginCopyPass(&cmd);
+    const face_pixels: [4 * 4 * 4]u8 = @splat(0xAA);
+    try copy_pass.uploadTexture(cube_tex, .{ .layer = 5, .width = 4, .height = 4 }, &face_pixels);
+    try std.testing.expectError(
+        types.Error.UploadFailed,
+        copy_pass.uploadTexture(cube_tex, .{ .layer = 6, .width = 4, .height = 4 }, &face_pixels),
+    );
+    copy_pass.end();
+
+    try dev.generateMipmaps(&cmd, cube_tex);
+
+    var cpass = try dev.beginComputePass(&cmd, .{
+        .storage_buffers = &.{.{ .buffer = ind_buf, .cycle = true }},
+    });
+    cpass.bindPipeline(cp_pipe);
+    cpass.bindStorageBuffers(0, &.{obj_buf});
+    cpass.dispatch(4, 1, 1);
+    cpass.dispatchIndirect(ind_buf, 0);
+    cpass.end();
+
+    var rp = try dev.beginRenderPass(&cmd, .{ .color_attachments = &.{.{}} });
+    rp.bindPipeline(gfx_pipe);
+    rp.bindVertexStorageBuffers(0, &.{obj_buf});
+    rp.bindFragmentStorageBuffers(0, &.{obj_buf});
+    rp.drawIndexedIndirect(ind_buf, 0, 3);
+    rp.drawIndirect(ind_buf, 0, 2);
+    rp.end();
+
+    try dev.submit(&cmd);
+
+    const stats = dev.frameCounters();
+    try std.testing.expectEqual(@as(u32, 1), stats.compute_passes);
+    try std.testing.expectEqual(@as(u32, 2), stats.compute_dispatches);
+    try std.testing.expectEqual(@as(u32, 2), stats.draw_calls);
+    try std.testing.expectEqual(@as(u32, 5), stats.indirect_draw_calls);
 }

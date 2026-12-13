@@ -16,26 +16,31 @@ Gamique inverts this trade-off using three architectural guarantees:
 
 ```text
 Layer 0 (Pure Zig, Zero External Dependencies):
-  gamique_core  <──  gamique_math
-                <──  gamique_ecs (optional)
+  gamique_core
+  gamique_math
+  gamique_ecs (optional) ──> core
 
 Layer 1 (Platform & Swappable Hardware Abstraction):
-  gamique_sdl3 (hand-curated extern "c" SDL 3.4+ ABI)
+  gamique_sdl3 (hand-curated extern "c" SDL 3.4+ ABI) ──> core
        │
-       ├──> gamique_platform (Window, InputState, FrameClock; SDL3 or Mock)
-       └──> gamique_rhi      (Device, Buffers, Textures, Pipelines, Commands; SDL_GPU or Null)
+       ├──> gamique_platform (Window, InputState, FrameClock; SDL3 or Mock) ──> core, sdl3
+       └──> gamique_rhi      (Device, Buffers, Textures, Pipelines, Commands; SDL_GPU or Null) ──> core, math, platform, sdl3
 
 Layer 2 (Unified Rendering & Gameplay Subsystems):
-  gamique_graph       ──> core, math, rhi
-  gamique_postprocess ──> core, math, rhi, graph, platform
-  gamique_debug_draw  ──> core, math, rhi, platform
-  gamique_render2d    ──> core, math, rhi, graph, platform
-  gamique_render3d    ──> core, math, rhi, graph, platform
-  [0.5+] gamique_assets, gamique_audio, gamique_physics2d, gamique_physics3d
+  gamique_graph       ──> core, math, rhi, platform (tests)
+  gamique_postprocess ──> core (tests), math, rhi, graph, platform (tests)
+  gamique_debug_draw  ──> math, rhi, platform (tests)
+  gamique_render2d    ──> core, math, rhi, platform (tests)
+  gamique_render3d    ──> core, math, rhi, graph, platform (tests)
+  gamique_assets      ──> core
+  gamique_audio       ──> core, math, sdl3
+  gamique_physics2d   ──> core, math (+ static Box2D v3.2.0 C17 or pure-Zig builtin)
+  gamique_physics3d   ──> core, math (+ static Jolt Physics v5.7.0 C++17 or pure-Zig builtin)
 
 Layer 3 (Optional Ergonomic Facade):
-  gamique_app ──> core, math, ecs, platform, rhi, graph, postprocess, debug_draw, render2d, render3d
-  gamique     ──> umbrella re-export
+  gamique_app     ──> core, math, ecs, platform, rhi, graph, postprocess, debug_draw, render2d, render3d
+  gamique_shaders ──> postprocess, debug_draw, render2d, render3d, gamique_shader_reflection
+  gamique         ──> umbrella re-export
 ```
 
 ### Headless & Server-Friendly by Construction
@@ -62,7 +67,7 @@ while (app.beginFrame()) |frame| {
 Drop down to Layer 2 whenever you want direct control over render pass order, custom post-processing targets, manual batch flushing, explicit frustum culling, or custom ECS stage schedules—without discarding Layer 3 for the rest of your game.
 
 ### Layer 1 — Bare-Metal Escape Hatch (`gamique_rhi`, `gamique_core`, `gamique_math`)
-Need a custom compute shader pass, GPU-driven `DrawIndexedIndirect`, SIMD particle integration, or custom arena layout? Every higher layer exposes its underlying handles, slices, `FrameArena`, and `rhi.Device` directly.
+Need a custom vertex layout, MRT render pass, compute shader dispatch (`ComputePass` + `RenderGraph.addComputePass`), GPU indirect draw (`drawIndirect` / `drawIndexedIndirect`), SIMD particle integration, or custom arena layout? Every higher layer exposes its underlying handles, slices, `FrameArena`, and `rhi.Device` directly (with full `NullDevice` parity).
 
 ---
 
@@ -73,7 +78,7 @@ Rather than maintaining two incompatible rendering engines, Gamique treats 2D an
 - **Coordinate & Projection Conventions**:
   - 3D uses a **right-handed coordinate system** (`+X` right, `+Y` up, `-Z` forward) with clip-space depth in **`[0, 1]`** (native to Vulkan, D3D12, and Metal).
   - 2D supports screen-space pixel coordinates (`screen_pixels`), world-space orthographic (`world_ortho`), integer-scaled pixel-grid-snapped (`pixel_perfect`), and tilted perspective (`hd2d`) cameras, alongside atlas packing, chunk-culled tilemaps, 2D normal-mapped lights/shadows, and MSDF scalable text.
-- **Unified Composition**: A single frame's `RenderGraph` can execute a 3D PBR pass, a shared HDR post-processing pass, and a 2D batched HUD/UI or in-world sprite pass in one command buffer without redundant copies.
+- **Unified Composition**: A single frame's `RenderGraph` in `App.renderFrame` executes the 3D PBR pass (plus 3D `DebugDraw`) into an HDR MSAA/resolved target with depth/stencil, runs `PostProcessStack` (Bloom, ACES/AgX tonemapping, FXAA) to resolve into the swapchain, and then composites the 2D pass (`Render2D`, `MsdfTextRenderer`, 2D `DebugDraw`) onto the LDR swapchain in the same command buffer (with Layer-2 `RenderGraph` available whenever a game wants custom 2D HDR/depth ordering).
 
 ---
 
@@ -87,13 +92,13 @@ Because `SDL_GPU` consumes native backend bytecode rather than runtime-parsed te
    - `.dxil` (DXIL for Direct3D 12)
    - `.msl` (Metal Shading Language for macOS/iOS)
    - `.json` (binding/resource reflection metadata)
-3. At build time, `tools/shader_reflect.zig` parses every `.json` file into `gamique_shader_reflection` so `shaders/root.zig` inherits exact uniform/sampler counts and validates vertex attribute locations at comptime.
+3. At build time, `tools/shader_reflect.zig` parses every `.json` file (graphics and compute stages) into `gamique_shader_reflection` so `shaders/root.zig` inherits exact uniform/sampler/storage binding counts, threadgroup dimensions, and validates vertex attribute locations at comptime.
 4. At runtime, `gamique_rhi` queries `SDL_GetGPUShaderFormats(device)` and automatically loads the matching bytecode format—shipping **zero** heavy shader compiler DLLs (`dxcompiler.dll`, `spirv-cross`) in final game builds (with optional `ShaderHotReloader` support in dev builds).
 
 ---
 
 ## 6. Zig `0.17` & C Interop Strategy
 
-Zig `0.17.0` removed `@cImport` to decouple the compiler from `libclang`. Instead of relying on third-party Zig wrappers that lag behind compiler releases, Gamique isolates every C library behind a small, explicit `extern "c"` module (`modules/sdl3/src/c_api.zig` for SDL `3.4.x`; future `box2d` and `jolt` C bridges will follow the same pattern).
+Zig `0.17.0` removed `@cImport` to decouple the compiler from `libclang`. Instead of relying on third-party Zig wrappers that lag behind compiler releases, Gamique isolates every C/C++ library behind a small, explicit `extern "c"` module (`modules/sdl3/src/c_api.zig` for SDL `3.4.x`, `modules/physics2d/src/box2d_c_api.zig` for Box2D `3.2.0`, and `modules/physics3d/src/jolt_c_api.zig` + `jolt_c_bridge.cpp` for Jolt Physics `5.7.0`) verified by automated C-header ABI parity tests.
 
 All volatile Zig `std` interfaces (`std.Io`, clocks, `std.lang`, environment/args) are routed through `modules/core/src/compat.zig`, minimizing the blast radius of every pre-1.0 Zig upgrade.

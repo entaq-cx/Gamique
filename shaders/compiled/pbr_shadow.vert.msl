@@ -1,0 +1,74 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct GpuObject
+{
+    float4x4 model;
+    float4x4 normal_matrix;
+    uint4 meta;
+    float4 color_tint;
+};
+
+struct type_StructuredBuffer_GpuObject
+{
+    GpuObject _m0[1];
+};
+
+struct type_StructuredBuffer_mat4v4float
+{
+    float4x4 _m0[1];
+};
+
+struct type_ShadowUniform
+{
+    float4x4 light_view_proj;
+};
+
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float3 in_var_TEXCOORD0 [[attribute(0)]];
+    uint4 in_var_TEXCOORD5 [[attribute(5)]];
+    float4 in_var_TEXCOORD6 [[attribute(6)]];
+    uint in_var_TEXCOORD7 [[attribute(7)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant type_ShadowUniform& ShadowUniform [[buffer(0)]], const device type_StructuredBuffer_GpuObject& objects [[buffer(1)]], const device type_StructuredBuffer_mat4v4float& joint_matrices [[buffer(2)]])
+{
+    main0_out out = {};
+    float4 _59 = float4(in.in_var_TEXCOORD0, 1.0);
+    float4 _139;
+    if (objects._m0[in.in_var_TEXCOORD7].meta.z > 0u)
+    {
+        float _74 = ((in.in_var_TEXCOORD6.x + in.in_var_TEXCOORD6.y) + in.in_var_TEXCOORD6.z) + in.in_var_TEXCOORD6.w;
+        float4 _138;
+        if (_74 > 9.9999997473787516355514526367188e-06)
+        {
+            uint4 _81 = min(in.in_var_TEXCOORD5, uint4(objects._m0[in.in_var_TEXCOORD7].meta.z - 1u));
+            float4 _83 = in.in_var_TEXCOORD6 / float4(_74);
+            float4x4 _89 = joint_matrices._m0[objects._m0[in.in_var_TEXCOORD7].meta.y + _81.x] * _83.x;
+            float4x4 _95 = joint_matrices._m0[objects._m0[in.in_var_TEXCOORD7].meta.y + _81.y] * _83.y;
+            float4x4 _113 = joint_matrices._m0[objects._m0[in.in_var_TEXCOORD7].meta.y + _81.z] * _83.z;
+            float4x4 _127 = joint_matrices._m0[objects._m0[in.in_var_TEXCOORD7].meta.y + _81.w] * _83.w;
+            _138 = _59 * float4x4(((float4(_89[0][0], _89[1][0], _89[2][0], _89[3][0]) + float4(_95[0][0], _95[1][0], _95[2][0], _95[3][0])) + float4(_113[0][0], _113[1][0], _113[2][0], _113[3][0])) + float4(_127[0][0], _127[1][0], _127[2][0], _127[3][0]), ((float4(_89[0][1], _89[1][1], _89[2][1], _89[3][1]) + float4(_95[0][1], _95[1][1], _95[2][1], _95[3][1])) + float4(_113[0][1], _113[1][1], _113[2][1], _113[3][1])) + float4(_127[0][1], _127[1][1], _127[2][1], _127[3][1]), ((float4(_89[0][2], _89[1][2], _89[2][2], _89[3][2]) + float4(_95[0][2], _95[1][2], _95[2][2], _95[3][2])) + float4(_113[0][2], _113[1][2], _113[2][2], _113[3][2])) + float4(_127[0][2], _127[1][2], _127[2][2], _127[3][2]), ((float4(_89[0][3], _89[1][3], _89[2][3], _89[3][3]) + float4(_95[0][3], _95[1][3], _95[2][3], _95[3][3])) + float4(_113[0][3], _113[1][3], _113[2][3], _113[3][3])) + float4(_127[0][3], _127[1][3], _127[2][3], _127[3][3]));
+        }
+        else
+        {
+            _138 = _59;
+        }
+        _139 = _138;
+    }
+    else
+    {
+        _139 = _59;
+    }
+    out.gl_Position = ShadowUniform.light_view_proj * (objects._m0[in.in_var_TEXCOORD7].model * _139);
+    return out;
+}
+

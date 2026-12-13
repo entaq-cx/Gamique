@@ -2,7 +2,7 @@
 
 Gamique's roadmap delivers usable, testable increments at every milestone while enforcing two strict release gates:
 
-- **Gamique will reach version `0.1` (`0.1.0`) only when a complete game can be made with it** (rendering, input, asset loading, audio, and physics/gameplay loop). Pre-`0.1` bring-up builds carry `0.0.x-dev` version numbers (`0.0.3-dev` currently).
+- **Gamique will reach version `0.1` (`0.1.0`) only when a complete game can be made with it** (rendering, input, asset loading, audio, and physics/gameplay loop). Pre-`0.1` bring-up builds carry `0.0.x-dev` version numbers (`0.0.5-dev` currently).
 - **Gamique will not tag `1.0.0` until Zig `1.0.0` ships.**
 
 The numbered milestones below (`0.1`, `0.2`, ...) track internal development stages toward playable-game readiness (`0.1.0`) and beyond.
@@ -38,7 +38,7 @@ The numbered milestones below (`0.1`, `0.2`, ...) track internal development sta
 
 ---
 
-## Milestone `0.3` — Modern 2D Rendering Suite *(Current)*
+## Milestone `0.3` — Modern 2D Rendering Suite *(Completed)*
 
 - **Texture Atlas Packing & UV Sub-Rects (`gamique_render2d/atlas.zig`)**: MaxRects BSSF bin packer, 1px border extrusion, half-texel inset option, `UvRect` transforms (`flipX`, `flipY`, `subRect`), and paired normal-map atlas blitting.
 - **100k+ Sprite Mega-Batching & Chunked Tilemap Culling (`batcher.zig`, `tilemap.zig`)**: O(N) 8-bit LSD radix sort with uniform-lane skipping and state interning, plus `16x16` chunked tilemaps with O(1) viewport culling and merged exterior shadow-occluder extraction.
@@ -48,22 +48,22 @@ The numbered milestones below (`0.1`, `0.2`, ...) track internal development sta
 
 ---
 
-## Milestone `0.4.0` — Modern 3D PBR & GPU-Driven Rendering
+## Milestone `0.4.0` — Modern 3D PBR & GPU-Driven Rendering *(Completed)*
 
-- glTF 2.0 / GLB scene, mesh, PBR material, texture, and skeletal animation loader.
-- Physically Based Rendering (metallic-roughness) + Image-Based Lighting (irradiance, prefiltered env map, BRDF LUT).
-- Clustered / Forward+ lighting supporting hundreds of dynamic lights cleanly.
-- Cascaded Shadow Maps (CSM) for directional lights + atlas shadows for spot/point lights.
-- Compute-shader frustum culling and GPU-driven indirect drawing (`SDL_DrawGPUIndexedPrimitivesIndirect`).
+- **glTF 2.0 / GLB Scene & Skeletal Animation (`gltf.zig`)**: Pure-Zig GLB & glTF 2.0 loader with embedded PNG decoder/encoder, bufferView/sparse accessors, metallic-roughness PBR materials/textures, skinning (`joints`/`weights`/`inverseBindMatrices`), and `SkeletonPose` (`step`/`linear`/`cubicspline` keyframe evaluation & pose blending).
+- **Metallic-Roughness PBR & Split-Sum IBL (`material.zig`, `ibl.zig`, `pbr_renderer.zig`)**: Cook-Torrance GGX/Schlick/Smith BRDF shader (`pbr_mesh.vert/frag`), skybox (`skybox.vert/frag`), and procedural/equirectangular split-sum Image-Based Lighting (irradiance cubemap, prefiltered specular mip-chain, BRDF LUT) with both CPU and GPU compute bakers (`ibl_irradiance.comp`, `ibl_prefilter.comp`, `ibl_brdf_lut.comp`).
+- **Clustered Forward+ Lighting (`lights.zig`, `cluster_cull.comp`)**: `16x9x24` (`3,456` clusters) view-space AABB compute light culling supporting up to `512` dynamic directional, point, and spot lights cleanly.
+- **Cascaded Shadow Maps & Shadow Atlas (`shadows.zig`, `pbr_shadow.vert/frag`)**: 4-cascade PSSM directional CSM (`texture_2d_array` with texel-grid snapping) plus a `2048x2048` 4x4 tile Shadow Atlas for spot lights and 6-face omnidirectional point light shadows.
+- **GPU Compute Frustum Culling & Indirect Drawing (`gpu_cull.zig`, `frustum_cull.comp`, `sandbox_04_pbr`)**: Unified `GeometryPool` vertex/index sub-allocation, compute-shader sphere-vs-frustum culling writing batched `SDL_GPUIndexedIndirectDrawCommand` args, and `drawIndexedIndirect` inside `RenderGraph` compute+graphics passes (`zig build run-04-pbr`).
 
 ---
 
-## Milestone `0.5.0` — Assets, Spatial Audio & Physics
+## Milestone `0.5.0` — Assets, Spatial Audio & Physics *(Current)*
 
-- **`gamique_assets`**: Background threaded streaming, generation-safe asset handles, dependency graphs, and hot-reload hooks in dev builds.
-- **`gamique_audio`**: Lock-free DSP mixer built over `SDL_AudioStream`, supporting streaming music, SFX voices, bus effects, and 2D/3D spatial panning & attenuation.
-- **`gamique_physics2d`**: Modular C-ABI bridge to **Box2D v3** (SIMD-accelerated multi-threaded 2D rigid bodies, joints, raycasts).
-- **`gamique_physics3d`**: Modular C-ABI bridge to **Jolt Physics** (3D rigid bodies, character controllers, broadphase queries).
+- **`gamique_assets`**: Background threaded streaming (`AssetServer`), generation-safe typed `AssetHandle(T)`, cycle-checked `DependencyGraph`, reference counting, and dev hot-reload file watchers & hooks (`HotReloadHook`) with topological dependent propagation.
+- **`gamique_audio`**: Lock-free SPSC-queued DSP mixer (`Mixer` + `AudioEngine`) built over `SDL_AudioStream` (plus headless `NullAudioBackend`), supporting chunked streaming WAV playback (`AudioStreamSource`), SFX voices, per-bus effects (`BiquadFilter`, `StereoDelay`, `SoftLimiter`), and 2D/3D equal-power spatial panning, attenuation & Doppler shift.
+- **`gamique_physics2d`**: Modular C-ABI bridge to **Box2D v3.2.0** (`-Dphysics2d=box2d|builtin|auto` with automated `<box2d/box2d.h>` ABI parity test, multi-threaded task scheduler, rigid bodies, shapes, distance/revolute/weld/prismatic joints, raycasts, overlaps, contact/sensor events) plus pure-Zig `BuiltinWorld` fallback.
+- **`gamique_physics3d`**: Modular C-ABI bridge to **Jolt Physics v5.7.0** (`-Dphysics3d=jolt|builtin|auto` with automated `jolt_c_bridge.h` ABI parity test, rigid bodies, `CharacterVirtual` with step-up & stick-to-floor, narrow-phase raycasts, broadphase AABB/sphere queries) plus pure-Zig `BuiltinWorld` fallback.
 
 ---
 

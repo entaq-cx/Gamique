@@ -47,6 +47,46 @@ pub const GPUComputePass = opaque {};
 pub const GPUCopyPass = opaque {};
 pub const GPUFence = opaque {};
 
+// ---------------------------------------------------------------------------
+// Audio (verified against SDL_audio.h 3.4.22)
+// ---------------------------------------------------------------------------
+
+pub const AudioDeviceID = u32;
+pub const AUDIO_DEVICE_DEFAULT_PLAYBACK: AudioDeviceID = 0xFFFF_FFFF;
+pub const AUDIO_DEVICE_DEFAULT_RECORDING: AudioDeviceID = 0xFFFF_FFFE;
+
+pub const AudioFormat = enum(c_int) {
+    unknown = 0x0000,
+    u8 = 0x0008,
+    s8 = 0x8008,
+    s16le = 0x8010,
+    s16be = 0x9010,
+    s32le = 0x8020,
+    s32be = 0x9020,
+    f32le = 0x8120,
+    f32be = 0x9120,
+    _,
+
+    const native_endian = @import("builtin").cpu.arch.endian();
+    pub const s16: AudioFormat = if (native_endian == .little) .s16le else .s16be;
+    pub const s32: AudioFormat = if (native_endian == .little) .s32le else .s32be;
+    pub const @"f32": AudioFormat = if (native_endian == .little) .f32le else .f32be;
+};
+
+pub const AudioSpec = extern struct {
+    format: AudioFormat = .@"f32",
+    channels: c_int = 2,
+    freq: c_int = 48000,
+};
+
+pub const AudioStream = opaque {};
+pub const AudioStreamCallback = *const fn (
+    userdata: ?*anyopaque,
+    stream: *AudioStream,
+    additional_amount: c_int,
+    total_amount: c_int,
+) callconv(.c) void;
+
 pub const FColor = extern struct {
     r: f32 = 0.0,
     g: f32 = 0.0,
@@ -212,6 +252,7 @@ pub const GPUTextureFormat = enum(c_int) {
     b4g4r4a4_unorm = 11,
     b8g8r8a8_unorm = 12,
     // ... compressed & snorm & float formats follow SDL_gpu.h exact ordinals:
+    r16g16_float = 28,
     r16g16b16a16_float = 29,
     r32_float = 30,
     r32g32_float = 31,
@@ -696,6 +737,27 @@ pub const GPUStorageTextureReadWriteBinding = extern struct {
     padding3: u8 = 0,
 };
 
+pub const GPUIndirectDrawCommand = extern struct {
+    num_vertices: u32 = 0,
+    num_instances: u32 = 0,
+    first_vertex: u32 = 0,
+    first_instance: u32 = 0,
+};
+
+pub const GPUIndexedIndirectDrawCommand = extern struct {
+    num_indices: u32 = 0,
+    num_instances: u32 = 0,
+    first_index: u32 = 0,
+    vertex_offset: i32 = 0,
+    first_instance: u32 = 0,
+};
+
+pub const GPUIndirectDispatchCommand = extern struct {
+    groupcount_x: u32 = 0,
+    groupcount_y: u32 = 0,
+    groupcount_z: u32 = 0,
+};
+
 // ---------------------------------------------------------------------------
 // Extern C Functions (lazily resolved by Zig only when referenced)
 // ---------------------------------------------------------------------------
@@ -790,12 +852,18 @@ pub extern "c" fn SDL_SetGPUScissor(render_pass: *GPURenderPass, scissor: *const
 pub extern "c" fn SDL_SetGPUStencilReference(render_pass: *GPURenderPass, reference: u8) void;
 pub extern "c" fn SDL_BindGPUVertexBuffers(render_pass: *GPURenderPass, first_slot: u32, bindings: [*]const GPUBufferBinding, num_bindings: u32) void;
 pub extern "c" fn SDL_BindGPUIndexBuffer(render_pass: *GPURenderPass, binding: *const GPUBufferBinding, index_element_size: GPUIndexElementSize) void;
+pub extern "c" fn SDL_BindGPUVertexSamplers(render_pass: *GPURenderPass, first_slot: u32, bindings: [*]const GPUTextureSamplerBinding, num_bindings: u32) void;
+pub extern "c" fn SDL_BindGPUVertexStorageTextures(render_pass: *GPURenderPass, first_slot: u32, storage_textures: [*]const *GPUTexture, num_bindings: u32) void;
+pub extern "c" fn SDL_BindGPUVertexStorageBuffers(render_pass: *GPURenderPass, first_slot: u32, storage_buffers: [*]const *GPUBuffer, num_bindings: u32) void;
 pub extern "c" fn SDL_BindGPUFragmentSamplers(render_pass: *GPURenderPass, first_slot: u32, bindings: [*]const GPUTextureSamplerBinding, num_bindings: u32) void;
+pub extern "c" fn SDL_BindGPUFragmentStorageTextures(render_pass: *GPURenderPass, first_slot: u32, storage_textures: [*]const *GPUTexture, num_bindings: u32) void;
+pub extern "c" fn SDL_BindGPUFragmentStorageBuffers(render_pass: *GPURenderPass, first_slot: u32, storage_buffers: [*]const *GPUBuffer, num_bindings: u32) void;
 pub extern "c" fn SDL_PushGPUVertexUniformData(command_buffer: *GPUCommandBuffer, slot_index: u32, data: *const anyopaque, length: u32) void;
 pub extern "c" fn SDL_PushGPUFragmentUniformData(command_buffer: *GPUCommandBuffer, slot_index: u32, data: *const anyopaque, length: u32) void;
 pub extern "c" fn SDL_PushGPUComputeUniformData(command_buffer: *GPUCommandBuffer, slot_index: u32, data: *const anyopaque, length: u32) void;
 pub extern "c" fn SDL_DrawGPUPrimitives(render_pass: *GPURenderPass, num_vertices: u32, num_instances: u32, first_vertex: u32, first_instance: u32) void;
 pub extern "c" fn SDL_DrawGPUIndexedPrimitives(render_pass: *GPURenderPass, num_indices: u32, num_instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) void;
+pub extern "c" fn SDL_DrawGPUPrimitivesIndirect(render_pass: *GPURenderPass, buffer: *GPUBuffer, offset: u32, draw_count: u32) void;
 pub extern "c" fn SDL_DrawGPUIndexedPrimitivesIndirect(render_pass: *GPURenderPass, buffer: *GPUBuffer, offset: u32, draw_count: u32) void;
 pub extern "c" fn SDL_EndGPURenderPass(render_pass: *GPURenderPass) void;
 
@@ -807,8 +875,36 @@ pub extern "c" fn SDL_BeginGPUComputePass(
     num_storage_buffer_bindings: u32,
 ) ?*GPUComputePass;
 pub extern "c" fn SDL_BindGPUComputePipeline(compute_pass: *GPUComputePass, pipeline: *GPUComputePipeline) void;
+pub extern "c" fn SDL_BindGPUComputeSamplers(compute_pass: *GPUComputePass, first_slot: u32, bindings: [*]const GPUTextureSamplerBinding, num_bindings: u32) void;
+pub extern "c" fn SDL_BindGPUComputeStorageTextures(compute_pass: *GPUComputePass, first_slot: u32, storage_textures: [*]const *GPUTexture, num_bindings: u32) void;
+pub extern "c" fn SDL_BindGPUComputeStorageBuffers(compute_pass: *GPUComputePass, first_slot: u32, storage_buffers: [*]const *GPUBuffer, num_bindings: u32) void;
 pub extern "c" fn SDL_DispatchGPUCompute(compute_pass: *GPUComputePass, groupcount_x: u32, groupcount_y: u32, groupcount_z: u32) void;
+pub extern "c" fn SDL_DispatchGPUComputeIndirect(compute_pass: *GPUComputePass, buffer: *GPUBuffer, offset: u32) void;
 pub extern "c" fn SDL_EndGPUComputePass(compute_pass: *GPUComputePass) void;
+pub extern "c" fn SDL_GenerateMipmapsForGPUTexture(command_buffer: *GPUCommandBuffer, texture: *GPUTexture) void;
+
+// SDL_Audio
+pub extern "c" fn SDL_OpenAudioDeviceStream(
+    devid: AudioDeviceID,
+    spec: ?*const AudioSpec,
+    callback: ?AudioStreamCallback,
+    userdata: ?*anyopaque,
+) ?*AudioStream;
+pub extern "c" fn SDL_CreateAudioStream(src_spec: ?*const AudioSpec, dst_spec: ?*const AudioSpec) ?*AudioStream;
+pub extern "c" fn SDL_DestroyAudioStream(stream: *AudioStream) void;
+pub extern "c" fn SDL_GetAudioStreamDevice(stream: *AudioStream) AudioDeviceID;
+pub extern "c" fn SDL_PutAudioStreamData(stream: *AudioStream, buf: *const anyopaque, len: c_int) bool;
+pub extern "c" fn SDL_GetAudioStreamData(stream: *AudioStream, buf: *anyopaque, len: c_int) c_int;
+pub extern "c" fn SDL_GetAudioStreamAvailable(stream: *AudioStream) c_int;
+pub extern "c" fn SDL_GetAudioStreamQueued(stream: *AudioStream) c_int;
+pub extern "c" fn SDL_FlushAudioStream(stream: *AudioStream) bool;
+pub extern "c" fn SDL_ClearAudioStream(stream: *AudioStream) bool;
+pub extern "c" fn SDL_PauseAudioStreamDevice(stream: *AudioStream) bool;
+pub extern "c" fn SDL_ResumeAudioStreamDevice(stream: *AudioStream) bool;
+pub extern "c" fn SDL_SetAudioStreamGain(stream: *AudioStream, gain: f32) bool;
+pub extern "c" fn SDL_GetAudioStreamGain(stream: *AudioStream) f32;
+pub extern "c" fn SDL_SetAudioStreamFrequencyRatio(stream: *AudioStream, ratio: f32) bool;
+pub extern "c" fn SDL_SetAudioStreamGetCallback(stream: *AudioStream, callback: ?AudioStreamCallback, userdata: ?*anyopaque) bool;
 
 test "SDL3 ABI struct sizes and enum ordinals match SDL 3.4.22 layout" {
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(Event));
@@ -830,7 +926,11 @@ test "SDL3 ABI struct sizes and enum ordinals match SDL 3.4.22 layout" {
     try std.testing.expectEqual(@as(c_int, 3), @backingInt(GPUTextureFormat.r8g8_unorm));
     try std.testing.expectEqual(@as(c_int, 4), @backingInt(GPUTextureFormat.r8g8b8a8_unorm));
     try std.testing.expectEqual(@as(c_int, 12), @backingInt(GPUTextureFormat.b8g8r8a8_unorm));
+    try std.testing.expectEqual(@as(c_int, 28), @backingInt(GPUTextureFormat.r16g16_float));
     try std.testing.expectEqual(@as(c_int, 29), @backingInt(GPUTextureFormat.r16g16b16a16_float));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(GPUIndirectDrawCommand));
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(GPUIndexedIndirectDrawCommand));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(GPUIndirectDispatchCommand));
     try std.testing.expectEqual(@as(c_int, 30), @backingInt(GPUTextureFormat.r32_float));
     try std.testing.expectEqual(@as(c_int, 31), @backingInt(GPUTextureFormat.r32g32_float));
     try std.testing.expectEqual(@as(c_int, 32), @backingInt(GPUTextureFormat.r32g32b32a32_float));
@@ -841,4 +941,6 @@ test "SDL3 ABI struct sizes and enum ordinals match SDL 3.4.22 layout" {
     try std.testing.expectEqual(@as(c_int, 60), @backingInt(GPUTextureFormat.d32_float));
     try std.testing.expectEqual(@as(c_int, 61), @backingInt(GPUTextureFormat.d24_unorm_s8_uint));
     try std.testing.expectEqual(@as(c_int, 62), @backingInt(GPUTextureFormat.d32_float_s8_uint));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(AudioSpec));
+    try std.testing.expectEqual(@as(c_int, 0x8120), @backingInt(AudioFormat.f32le));
 }

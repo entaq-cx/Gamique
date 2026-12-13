@@ -12,6 +12,9 @@ pub const profiler = @import("profiler.zig");
 pub const Io = compat.Io;
 pub const Timestamp = compat.Timestamp;
 pub const Duration = compat.Duration;
+pub const Mutex = compat.Mutex;
+pub const Condition = compat.Condition;
+pub const Thread = compat.Thread;
 pub const FrameArena = allocators.FrameArena;
 pub const TrackingAllocator = allocators.TrackingAllocator;
 pub const AllocStats = allocators.AllocStats;
@@ -25,8 +28,8 @@ pub const ZoneSample = profiler.ZoneSample;
 pub const engine_version = struct {
     pub const major: u32 = 0;
     pub const minor: u32 = 0;
-    pub const patch: u32 = 3;
-    pub const string: [:0]const u8 = "0.0.3-dev";
+    pub const patch: u32 = 5;
+    pub const string: [:0]const u8 = "0.0.5-dev";
 };
 
 test {

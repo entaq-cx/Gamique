@@ -170,6 +170,11 @@ pub const InputState = struct {
         const idx = @backingInt(button);
         return idx < max_mouse_buttons and self.mouse_down.isSet(idx) and !self.mouse_prev.isSet(idx);
     }
+
+    pub inline fn isMouseJustReleased(self: *const InputState, button: MouseButton) bool {
+        const idx = @backingInt(button);
+        return idx < max_mouse_buttons and !self.mouse_down.isSet(idx) and self.mouse_prev.isSet(idx);
+    }
 };
 
 test "InputState tracks just_pressed, down, and just_released across frames" {
@@ -192,6 +197,23 @@ test "InputState tracks just_pressed, down, and just_released across frames" {
     input.onKeyEvent(@backingInt(Key.space), false);
     try std.testing.expect(!input.isKeyDown(.space));
     try std.testing.expect(input.isKeyJustReleased(.space));
+
+    // Mouse button press -> hold -> release
+    input.beginFrame();
+    input.onMouseButton(@backingInt(MouseButton.right), true);
+    try std.testing.expect(input.isMouseJustPressed(.right));
+    try std.testing.expect(input.isMouseDown(.right));
+    try std.testing.expect(!input.isMouseJustReleased(.right));
+
+    input.beginFrame();
+    try std.testing.expect(!input.isMouseJustPressed(.right));
+    try std.testing.expect(input.isMouseDown(.right));
+    try std.testing.expect(!input.isMouseJustReleased(.right));
+
+    input.beginFrame();
+    input.onMouseButton(@backingInt(MouseButton.right), false);
+    try std.testing.expect(!input.isMouseDown(.right));
+    try std.testing.expect(input.isMouseJustReleased(.right));
 }
 
 test "InputState onFocusLost releases held keys and mouse buttons cleanly" {
@@ -209,6 +231,7 @@ test "InputState onFocusLost releases held keys and mouse buttons cleanly" {
     try std.testing.expect(!input.isKeyDown(.w));
     try std.testing.expect(input.isKeyJustReleased(.w));
     try std.testing.expect(!input.isMouseDown(.left));
+    try std.testing.expect(input.isMouseJustReleased(.left));
     try std.testing.expectEqual(@as(f32, 0.0), input.mouse_dx);
     try std.testing.expectEqual(@as(f32, 0.0), input.mouse_dy);
 }

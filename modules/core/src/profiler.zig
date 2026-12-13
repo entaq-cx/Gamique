@@ -15,6 +15,8 @@ pub const FrameStats = struct {
     frame_time_ns: u64 = 0,
     cpu_update_ns: u64 = 0,
     cpu_render_ns: u64 = 0,
+    /// Blocking time (ns) spent inside `acquireSwapchain` (e.g. VSync wait), excluded from `cpu_render_ns`.
+    swapchain_wait_ns: u64 = 0,
     /// Fence-based submit-to-completion wall latency (ns) observed on the CPU.
     /// Includes VSync/presentation wait and polling cadence until hardware GPU
     /// timestamp queries are available.

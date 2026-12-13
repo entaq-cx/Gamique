@@ -1,0 +1,111 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct CullObject
+{
+    packed_float3 aabb_min;
+    uint index_count;
+    packed_float3 aabb_max;
+    uint first_index;
+    int vertex_offset;
+    uint flags;
+    uint pad0;
+    uint pad1;
+};
+
+struct type_StructuredBuffer_CullObject
+{
+    CullObject _m0[1];
+};
+
+struct IndexedIndirectCmd
+{
+    uint num_indices;
+    uint num_instances;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+};
+
+struct type_RWStructuredBuffer_IndexedIndirectCmd
+{
+    IndexedIndirectCmd _m0[1];
+};
+
+struct type_CullUniform
+{
+    float4 planes[6];
+    uint4 counts;
+};
+
+constant bool _41 = {};
+
+kernel void main0(constant type_CullUniform& CullUniform [[buffer(0)]], device type_StructuredBuffer_CullObject& cull_objects [[buffer(1)]], device type_RWStructuredBuffer_IndexedIndirectCmd& indirect_cmds [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    do
+    {
+        if (gl_GlobalInvocationID.x >= CullUniform.counts.x)
+        {
+            break;
+        }
+        bool _78;
+        if (CullUniform.counts.y != 0u)
+        {
+            _78 = (cull_objects._m0[gl_GlobalInvocationID.x].flags & 1u) != 0u;
+        }
+        else
+        {
+            _78 = false;
+        }
+        bool _110;
+        if (_78)
+        {
+            bool _109;
+            do
+            {
+                float3 _84 = (float3(cull_objects._m0[gl_GlobalInvocationID.x].aabb_min) + float3(cull_objects._m0[gl_GlobalInvocationID.x].aabb_max)) * 0.5;
+                float3 _86 = (float3(cull_objects._m0[gl_GlobalInvocationID.x].aabb_max) - float3(cull_objects._m0[gl_GlobalInvocationID.x].aabb_min)) * 0.5;
+                bool _106;
+                bool _107;
+                uint _88 = 0u;
+                for (;;)
+                {
+                    if (_88 < 6u)
+                    {
+                        if (((dot(CullUniform.planes[_88].xyz, _84) + CullUniform.planes[_88].w) + dot(_86, abs(CullUniform.planes[_88].xyz))) < 0.0)
+                        {
+                            _106 = false;
+                            _107 = true;
+                            break;
+                        }
+                        _88++;
+                        continue;
+                    }
+                    else
+                    {
+                        _106 = _41;
+                        _107 = false;
+                        break;
+                    }
+                }
+                if (_107)
+                {
+                    _109 = _106;
+                    break;
+                }
+                _109 = true;
+                break;
+            } while(false);
+            _110 = _109;
+        }
+        else
+        {
+            _110 = true;
+        }
+        indirect_cmds._m0[gl_GlobalInvocationID.x] = IndexedIndirectCmd{ cull_objects._m0[gl_GlobalInvocationID.x].index_count, uint(_110), cull_objects._m0[gl_GlobalInvocationID.x].first_index, cull_objects._m0[gl_GlobalInvocationID.x].vertex_offset, gl_GlobalInvocationID.x };
+        break;
+    } while(false);
+}
+

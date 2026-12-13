@@ -1,6 +1,6 @@
 .{
     .name = .gamique,
-    .version = "0.0.3-dev",
+    .version = "0.0.5-dev",
     .fingerprint = 0xdfa609c831a1030,
     .minimum_zig_version = "0.17.1",
     .paths = .{
@@ -11,6 +11,7 @@
         "modules",
         "src",
         "shaders",
+        "tools",
         "examples",
     },
 }

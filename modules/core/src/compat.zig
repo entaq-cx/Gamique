@@ -13,6 +13,14 @@ pub const Duration = std.Io.Duration;
 pub const SourceLocation = std.lang.SourceLocation;
 pub const Optimize = std.lang.Optimize;
 pub const ProcessInit = std.process.Init;
+pub const Mutex = std.Io.Mutex;
+pub const Condition = std.Io.Condition;
+pub const Thread = std.Thread;
+
+/// Sleeps for at least `ns` nanoseconds on the monotonic awake clock.
+pub inline fn sleepNs(io: Io, ns: u64) void {
+    std.Io.sleep(io, Duration.fromNanoseconds(@intCast(ns)), .awake) catch {};
+}
 
 /// Monotonic awake clock timestamp suitable for frame deltas and profiling.
 pub inline fn now(io: Io) Timestamp {
@@ -130,4 +138,31 @@ test "compat file write, read, and mtime helpers round-trip cleanly" {
 
     const mtime = try fileMtimeNs(io, tmp_path);
     try std.testing.expect(mtime != 0);
+}
+
+test "compat Mutex, Condition, and sleepNs work across threads" {
+    const io = std.testing.io;
+    const Shared = struct {
+        mutex: Mutex = .init,
+        cond: Condition = .init,
+        ready: bool = false,
+    };
+    var shared: Shared = .{};
+    const worker = try Thread.spawn(.{}, struct {
+        fn run(s: *Shared, worker_io: Io) void {
+            sleepNs(worker_io, 1_000_000);
+            s.mutex.lockUncancelable(worker_io);
+            s.ready = true;
+            s.cond.signal(worker_io);
+            s.mutex.unlock(worker_io);
+        }
+    }.run, .{ &shared, io });
+    defer worker.join();
+
+    shared.mutex.lockUncancelable(io);
+    while (!shared.ready) {
+        shared.cond.waitUncancelable(io, &shared.mutex);
+    }
+    try std.testing.expect(shared.ready);
+    shared.mutex.unlock(io);
 }

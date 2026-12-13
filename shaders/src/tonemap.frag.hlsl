@@ -9,7 +9,7 @@ SamplerState bloom_sampler : register(s1, space2);
 
 cbuffer TonemapUniform : register(b0, space3) {
     float4 params0; // x = exposure, y = bloom_intensity, z = operator (0=none,1=ACES,2=AgX), w = apply_srgb
-    float4 params1; // x = vignette_strength, y = saturation, z = 0, w = 0
+    float4 params1; // x = vignette_strength, y = saturation, z = output_luma_in_alpha (1=FXAA luma, 0=opaque 1.0), w = 0
 };
 
 struct PSInput {
@@ -97,6 +97,6 @@ float4 main(PSInput input) : SV_Target0 {
         ldr = linearToSrgb(ldr);
     }
 
-    float perceptual_luma = dot(ldr, float3(0.299, 0.587, 0.114));
-    return float4(ldr, perceptual_luma);
+    float out_alpha = (params1.z > 0.5) ? dot(ldr, float3(0.299, 0.587, 0.114)) : 1.0;
+    return float4(ldr, out_alpha);
 }

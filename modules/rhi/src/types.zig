@@ -35,6 +35,68 @@ pub const ShaderStage = enum {
     fragment,
 };
 
+pub const ComputePipelineDesc = struct {
+    entrypoint: [:0]const u8 = "main",
+    spirv: ?[]const u8 = null,
+    dxil: ?[]const u8 = null,
+    msl: ?[]const u8 = null,
+    num_samplers: u32 = 0,
+    num_readonly_storage_textures: u32 = 0,
+    num_readonly_storage_buffers: u32 = 0,
+    num_readwrite_storage_textures: u32 = 0,
+    num_readwrite_storage_buffers: u32 = 0,
+    num_uniform_buffers: u32 = 0,
+    threadcount_x: u32 = 1,
+    threadcount_y: u32 = 1,
+    threadcount_z: u32 = 1,
+    label: []const u8 = "",
+};
+
+pub const StorageBufferRWBinding = struct {
+    buffer: BufferHandle,
+    cycle: bool = false,
+};
+
+pub const StorageTextureRWBinding = struct {
+    texture: TextureHandle,
+    mip_level: u32 = 0,
+    layer: u32 = 0,
+    cycle: bool = false,
+};
+
+pub const ComputePassDesc = struct {
+    storage_textures: []const StorageTextureRWBinding = &.{},
+    storage_buffers: []const StorageBufferRWBinding = &.{},
+    label: []const u8 = "",
+};
+
+pub const IndirectDrawCommand = extern struct {
+    num_vertices: u32 = 0,
+    num_instances: u32 = 0,
+    first_vertex: u32 = 0,
+    first_instance: u32 = 0,
+};
+
+pub const IndexedIndirectDrawCommand = extern struct {
+    num_indices: u32 = 0,
+    num_instances: u32 = 0,
+    first_index: u32 = 0,
+    vertex_offset: i32 = 0,
+    first_instance: u32 = 0,
+};
+
+pub const IndirectDispatchCommand = extern struct {
+    groupcount_x: u32 = 0,
+    groupcount_y: u32 = 0,
+    groupcount_z: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(IndirectDrawCommand) == 16);
+    std.debug.assert(@sizeOf(IndexedIndirectDrawCommand) == 20);
+    std.debug.assert(@sizeOf(IndirectDispatchCommand) == 12);
+}
+
 pub const ShaderFormat = enum {
     spirv,
     dxil,
@@ -107,12 +169,21 @@ pub const SampleCount = enum(u8) {
     x8 = 8,
 };
 
+pub const TextureType = enum {
+    @"2d",
+    @"2d_array",
+    @"3d",
+    cube,
+    cube_array,
+};
+
 pub const TextureFormat = enum {
     r8_unorm,
     rgba8_unorm,
     rgba8_srgb,
     bgra8_unorm,
     bgra8_srgb,
+    r16g16_float,
     r32_float,
     rgba16_float,
     rgba32_float,
@@ -146,7 +217,7 @@ pub const TextureFormat = enum {
     pub fn bytesPerPixel(self: TextureFormat) ?u32 {
         return switch (self) {
             .r8_unorm => 1,
-            .rgba8_unorm, .rgba8_srgb, .bgra8_unorm, .bgra8_srgb, .r32_float => 4,
+            .rgba8_unorm, .rgba8_srgb, .bgra8_unorm, .bgra8_srgb, .r16g16_float, .r32_float => 4,
             .rgba16_float => 8,
             .rgba32_float => 16,
             .d16_unorm, .d24_unorm, .d32_float, .d24_unorm_s8_uint, .d32_float_s8_uint => null,
@@ -170,8 +241,10 @@ pub const TextureUsage = struct {
     sampler: bool = false,
     color_target: bool = false,
     depth_stencil_target: bool = false,
+    graphics_storage_read: bool = false,
     compute_storage_read: bool = false,
     compute_storage_write: bool = false,
+    compute_storage_simultaneous_rw: bool = false,
 };
 
 pub const TextureDesc = struct {
@@ -179,6 +252,8 @@ pub const TextureDesc = struct {
     height: u32,
     format: TextureFormat,
     usage: TextureUsage,
+    texture_type: TextureType = .@"2d",
+    layer_count: u32 = 1,
     sample_count: SampleCount = .x1,
     mip_levels: u32 = 1,
     label: []const u8 = "",
@@ -211,6 +286,7 @@ pub const SamplerDesc = struct {
     max_lod: f32 = 1000.0,
     max_anisotropy: f32 = 1.0,
     enable_anisotropy: bool = false,
+    compare_op: ?CompareOp = null,
     label: []const u8 = "",
 };
 
@@ -237,6 +313,8 @@ pub const VertexFormat = enum {
     float3,
     float4,
     uint,
+    uint4,
+    ushort4,
     ubyte4_norm,
 };
 
@@ -326,6 +404,10 @@ pub const GraphicsPipelineDesc = struct {
     depth_test: bool = false,
     depth_write: bool = false,
     depth_compare: CompareOp = .less,
+    depth_bias_constant: f32 = 0.0,
+    depth_bias_clamp: f32 = 0.0,
+    depth_bias_slope: f32 = 0.0,
+    enable_depth_bias: bool = false,
     stencil_test: bool = false,
     stencil_compare_mask: u8 = 0xFF,
     stencil_write_mask: u8 = 0xFF,
@@ -365,6 +447,7 @@ pub const ColorAttachment = struct {
     load_op: LoadOp = .clear,
     store_op: StoreOp = .store,
     clear_color: math.Color = math.Color.slate_dark,
+    layer: u32 = 0,
     mip_level: u32 = 0,
     resolve_mip_level: u32 = 0,
     cycle: bool = false,
@@ -380,6 +463,9 @@ pub const DepthAttachment = struct {
     stencil_store_op: StoreOp = .dont_care,
     clear_depth: f32 = 1.0,
     clear_stencil: u8 = 0,
+    layer: u8 = 0,
+    mip_level: u8 = 0,
+    cycle: ?bool = null,
 };
 
 pub const RenderPassDesc = struct {
@@ -411,10 +497,13 @@ pub const BufferBinding = struct {
 
 pub const DrawCounters = struct {
     draw_calls: u32 = 0,
+    indirect_draw_calls: u32 = 0,
     instances: u32 = 0,
     triangles: u32 = 0,
     upload_bytes: usize = 0,
     render_passes: u32 = 0,
+    compute_passes: u32 = 0,
+    compute_dispatches: u32 = 0,
 };
 
 /// Fence-based GPU submission completion telemetry.
@@ -460,17 +549,18 @@ pub fn validateBufferUpload(buffer_size: u32, offset: u32, data_len: usize) Erro
     return size;
 }
 
-/// Validates a 2D texture subresource upload against mip-level dimensions, layer,
+/// Validates a 2D/layered texture subresource upload against mip-level dimensions, layer,
 /// pixel format, and slice byte length without `u32` overflow.
-pub fn validateTextureUpload(
+pub fn validateTextureUploadLayered(
     tex_width: u32,
     tex_height: u32,
+    tex_layer_count: u32,
     tex_mip_levels: u32,
     tex_format: TextureFormat,
     region: TextureUploadRegion,
     pixels_len: usize,
 ) Error!u32 {
-    if (region.layer != 0) return Error.UploadFailed;
+    if (region.layer >= tex_layer_count) return Error.UploadFailed;
     if (region.mip_level >= tex_mip_levels) return Error.UploadFailed;
     const bpp = tex_format.bytesPerPixel() orelse return Error.UploadFailed;
     const mip_w = mipExtent(tex_width, region.mip_level);
@@ -482,6 +572,19 @@ pub fn validateTextureUpload(
     const expected_bytes = std.math.mul(u32, texels, bpp) catch return Error.UploadFailed;
     if (pixels_len < expected_bytes) return Error.UploadFailed;
     return expected_bytes;
+}
+
+/// Validates a single-layer 2D texture subresource upload against mip-level dimensions,
+/// pixel format, and slice byte length without `u32` overflow.
+pub fn validateTextureUpload(
+    tex_width: u32,
+    tex_height: u32,
+    tex_mip_levels: u32,
+    tex_format: TextureFormat,
+    region: TextureUploadRegion,
+    pixels_len: usize,
+) Error!u32 {
+    return validateTextureUploadLayered(tex_width, tex_height, 1, tex_mip_levels, tex_format, region, pixels_len);
 }
 
 /// Resolves pipeline color target descriptions from either explicit `color_targets`
@@ -509,6 +612,17 @@ pub fn resolvePipelineColorTargets(
 /// any aspect that uses `.load`.
 pub inline fn shouldCycleDepthTarget(load_op: LoadOp, stencil_load_op: LoadOp, has_stencil: bool) bool {
     return load_op != .load and (!has_stencil or stencil_load_op != .load);
+}
+
+/// Computes the rendered triangle count for a draw call given its primitive topology,
+/// vertex/index count, and instance count (saturating on `u32` multiplication overflow).
+pub inline fn triangleCount(topology: PrimitiveTopology, vertex_or_index_count: u32, instance_count: u32) u32 {
+    const per_instance: u32 = switch (topology) {
+        .triangle_list => vertex_or_index_count / 3,
+        .triangle_strip => if (vertex_or_index_count >= 3) vertex_or_index_count - 2 else 0,
+        .line_list, .line_strip => 0,
+    };
+    return per_instance *| instance_count;
 }
 
 test "RHI upload validation guards u32 overflow and enforces mip-level bounds" {
@@ -568,4 +682,26 @@ test "RHI shouldCycleDepthTarget preserves loaded depth or stencil and cycles do
     // Depth-only format has no stencil aspect, so stencil_load_op does not block cycling
     try std.testing.expect(shouldCycleDepthTarget(.clear, .load, false));
     try std.testing.expect(shouldCycleDepthTarget(.dont_care, .dont_care, false));
+}
+
+test "RHI triangleCount computes topology-aware counts safely" {
+    // Triangle list
+    try std.testing.expectEqual(@as(u32, 0), triangleCount(.triangle_list, 0, 1));
+    try std.testing.expectEqual(@as(u32, 0), triangleCount(.triangle_list, 2, 4));
+    try std.testing.expectEqual(@as(u32, 1), triangleCount(.triangle_list, 3, 1));
+    try std.testing.expectEqual(@as(u32, 8), triangleCount(.triangle_list, 6, 4));
+
+    // Triangle strip
+    try std.testing.expectEqual(@as(u32, 0), triangleCount(.triangle_strip, 0, 2));
+    try std.testing.expectEqual(@as(u32, 0), triangleCount(.triangle_strip, 2, 2));
+    try std.testing.expectEqual(@as(u32, 1), triangleCount(.triangle_strip, 3, 1));
+    try std.testing.expectEqual(@as(u32, 2), triangleCount(.triangle_strip, 4, 1));
+    try std.testing.expectEqual(@as(u32, 9), triangleCount(.triangle_strip, 5, 3));
+
+    // Line topologies always report 0 triangles
+    try std.testing.expectEqual(@as(u32, 0), triangleCount(.line_list, 6, 4));
+    try std.testing.expectEqual(@as(u32, 0), triangleCount(.line_strip, 6, 4));
+
+    // Overflow safety
+    try std.testing.expectEqual(std.math.maxInt(u32), triangleCount(.triangle_list, 3_000_000, 3_000_000));
 }

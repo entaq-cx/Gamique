@@ -1,0 +1,213 @@
+//! `gamique_physics2d` — Modular 2D rigid body physics bridging Box2D v3.2.0
+//! (`-Dphysics2d=box2d`) or pure-Zig deterministic fallback (`-Dphysics2d=builtin`).
+
+const std = @import("std");
+const build_options = @import("gamique_options");
+const core = @import("gamique_core");
+const math = @import("gamique_math");
+
+pub const types = @import("types.zig");
+pub const box2d_c_api = @import("box2d_c_api.zig");
+pub const backend_box2d = @import("backend_box2d.zig");
+pub const backend_builtin = @import("backend_builtin.zig");
+
+pub const BodyHandle = types.BodyHandle;
+pub const ShapeHandle = types.ShapeHandle;
+pub const JointHandle = types.JointHandle;
+pub const BodyType = types.BodyType;
+pub const WorldConfig = types.WorldConfig;
+pub const BodyDesc = types.BodyDesc;
+pub const Material = types.Material;
+pub const Filter = types.Filter;
+pub const ShapeGeometry = types.ShapeGeometry;
+pub const ShapeDesc = types.ShapeDesc;
+pub const JointDesc = types.JointDesc;
+pub const RayCastHit2D = types.RayCastHit2D;
+pub const OverlapHit2D = types.OverlapHit2D;
+pub const ContactEvent2D = types.ContactEvent2D;
+pub const SensorEvent2D = types.SensorEvent2D;
+pub const Physics2DStats = types.Physics2DStats;
+
+pub const World = switch (build_options.physics2d_backend) {
+    .box2d => backend_box2d.Box2DWorld,
+    .builtin => backend_builtin.BuiltinWorld,
+};
+
+pub fn runWorldConformanceTests(comptime W: type) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Vec2 = math.Vec2;
+
+    // 1. Gravity, floor collision, restitution bounce, friction, and sensor triggers
+    {
+        var world = try W.init(gpa, io, .{
+            .gravity = Vec2.init(0.0, -10.0),
+            .worker_count = 2,
+            .enable_sleep = false,
+        });
+        defer world.deinit();
+
+        const ground = try world.createBody(.{
+            .body_type = .static,
+            .position = Vec2.init(0.0, -1.0),
+        });
+        _ = try world.addShape(ground, .{
+            .geometry = .{ .box = .{ .half_width = 20.0, .half_height = 1.0 } },
+            .material = .{ .friction = 0.8, .restitution = 0.0 },
+        });
+
+        const sensor_body = try world.createBody(.{
+            .body_type = .static,
+            .position = Vec2.init(0.0, 2.0),
+        });
+        const sensor_shape = try world.addShape(sensor_body, .{
+            .geometry = .{ .box = .{ .half_width = 5.0, .half_height = 0.5 } },
+            .filter = .{ .category_bits = 2, .mask_bits = std.math.maxInt(u64) },
+            .is_sensor = true,
+            .enable_sensor_events = true,
+        });
+
+        const ball = try world.createBody(.{
+            .body_type = .dynamic,
+            .position = Vec2.init(0.0, 5.0),
+            .user_data = 777,
+        });
+        _ = try world.addShape(ball, .{
+            .geometry = .{ .circle = .{ .radius = 0.5 } },
+            .material = .{ .friction = 0.4, .restitution = 0.5, .density = 1.0 },
+            .enable_sensor_events = true,
+            .enable_contact_events = true,
+            .user_data = 888,
+        });
+        try std.testing.expect(world.getMass(ball) > 0.5);
+        try std.testing.expectEqual(@as(?u64, 777), world.getUserData(ball));
+
+        var saw_sensor_begin = false;
+        var saw_sensor_end = false;
+        var saw_contact_begin = false;
+
+        for (0..120) |_| {
+            world.step(1.0 / 60.0);
+            const sevs = try world.pollSensorEvents(gpa);
+            defer gpa.free(sevs);
+            for (sevs) |ev| {
+                if (ev.sensor_shape.eql(sensor_shape) and ev.kind == .begin_touch) saw_sensor_begin = true;
+                if (ev.sensor_shape.eql(sensor_shape) and ev.kind == .end_touch) saw_sensor_end = true;
+            }
+            const cevs = try world.pollContactEvents(gpa);
+            defer gpa.free(cevs);
+            for (cevs) |ev| {
+                if (ev.kind == .begin_touch) saw_contact_begin = true;
+            }
+        }
+
+        const ball_pos = world.getPosition(ball).?;
+        try std.testing.expect(ball_pos.y >= 0.35 and ball_pos.y < 1.2);
+        try std.testing.expect(saw_sensor_begin);
+        try std.testing.expect(saw_sensor_end);
+        try std.testing.expect(saw_contact_begin);
+
+        // Raycast closest (mask_bits=1 skips sensor at category 2) & all (including sensor)
+        const hit = world.castRayClosest(Vec2.init(0.0, 5.0), Vec2.init(0.0, -10.0), 1);
+        try std.testing.expect(hit != null);
+        try std.testing.expect(hit.?.body.eql(ball));
+        try std.testing.expectEqual(@as(u64, 888), hit.?.user_data);
+
+        const all_hits = try world.castRayAll(gpa, Vec2.init(0.0, 5.0), Vec2.init(0.0, -10.0), std.math.maxInt(u64));
+        defer gpa.free(all_hits);
+        try std.testing.expect(all_hits.len >= 2);
+
+        // AABB & point overlap
+        const aabb_hits = try world.overlapAabb(gpa, Vec2.init(-1.0, -0.5), Vec2.init(1.0, 2.5), std.math.maxInt(u64));
+        defer gpa.free(aabb_hits);
+        try std.testing.expect(aabb_hits.len >= 2);
+
+        const pt_hits = try world.overlapPoint(gpa, ball_pos, std.math.maxInt(u64));
+        defer gpa.free(pt_hits);
+        try std.testing.expect(pt_hits.len >= 1);
+
+        // Handle invalidation on destroy
+        world.destroyBody(ball);
+        try std.testing.expect(!world.isBodyValid(ball));
+        try std.testing.expect(world.getPosition(ball) == null);
+    }
+
+    // 2. Joints: distance, revolute, weld, and prismatic
+    {
+        var world = try W.init(gpa, io, .{
+            .gravity = Vec2.init(0.0, -10.0),
+            .enable_sleep = false,
+        });
+        defer world.deinit();
+
+        const anchor = try world.createBody(.{ .body_type = .static, .position = Vec2.init(0.0, 5.0) });
+        _ = try world.addShape(anchor, .{ .geometry = .{ .circle = .{ .radius = 0.2 } } });
+
+        const bob = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(2.0, 5.0) });
+        _ = try world.addShape(bob, .{ .geometry = .{ .circle = .{ .radius = 0.3 } } });
+
+        const dj = try world.createJoint(.{ .distance = .{
+            .body_a = anchor,
+            .body_b = bob,
+            .length = 2.0,
+        } });
+
+        const rev_b = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(10.0, 5.0) });
+        _ = try world.addShape(rev_b, .{ .geometry = .{ .box = .{ .half_width = 0.5, .half_height = 0.2 } } });
+        const rj = try world.createJoint(.{ .revolute = .{
+            .body_a = anchor,
+            .body_b = rev_b,
+            .local_anchor_a = Vec2.init(10.0, 0.0),
+            .enable_motor = true,
+            .motor_speed = 2.0,
+            .max_motor_torque = 100.0,
+        } });
+
+        const weld_b = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(-4.0, 5.0) });
+        _ = try world.addShape(weld_b, .{ .geometry = .{ .box = .{ .half_width = 0.3, .half_height = 0.3 } } });
+        const wj = try world.createJoint(.{ .weld = .{
+            .body_a = anchor,
+            .body_b = weld_b,
+            .local_anchor_a = Vec2.init(-4.0, 0.0),
+        } });
+
+        const pris_b = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(20.0, 5.0) });
+        _ = try world.addShape(pris_b, .{ .geometry = .{ .box = .{ .half_width = 0.3, .half_height = 0.3 } } });
+        const pj = try world.createJoint(.{ .prismatic = .{
+            .body_a = anchor,
+            .body_b = pris_b,
+            .local_anchor_a = Vec2.init(20.0, 0.0),
+            .local_axis_a = Vec2.unit_x,
+            .enable_limit = true,
+            .lower_translation = -1.0,
+            .upper_translation = 2.0,
+            .enable_motor = true,
+            .motor_speed = 3.0,
+            .max_motor_force = 50.0,
+        } });
+
+        for (0..60) |_| {
+            world.step(1.0 / 60.0);
+        }
+
+        // Distance joint preserves ~2.0m separation from anchor (0, 5)
+        const dist = world.getPosition(bob).?.distance(Vec2.init(0.0, 5.0));
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), dist, 0.15);
+
+        // Weld joint keeps body anchored near (-4, 5)
+        try std.testing.expectApproxEqAbs(@as(f32, 5.0), world.getPosition(weld_b).?.y, 0.25);
+
+        // Prismatic joint slides along +X within limit [19, 22]
+        const px = world.getPosition(pris_b).?.x;
+        try std.testing.expect(px >= 20.5 and px <= 22.1);
+
+        world.destroyJoint(dj);
+        world.destroyJoint(rj);
+        world.destroyJoint(wj);
+        world.destroyJoint(pj);
+    }
+}
+
+test "Physics2D active World conformance" {
+    try runWorldConformanceTests(World);
+}

@@ -18,8 +18,8 @@ struct VSOutput {
     float4 clip_pos     : SV_Position;
     float3 world_pos    : TEXCOORD0;
     float3 world_normal : TEXCOORD1;
-    float2 uv           : TEXCOORD2;
-    float4 color        : TEXCOORD3;
+    float4 color        : TEXCOORD2;
+    float2 uv           : TEXCOORD3;
 };
 
 VSOutput main(VSInput input) {

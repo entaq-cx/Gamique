@@ -60,8 +60,32 @@ pub const KawaseUniform = extern struct {
 
 pub const TonemapUniform = extern struct {
     params0: [4]f32,
+    /// `x = vignette`, `y = saturation`, `z = 1.0` when outputting perceptual luma in `.a`
+    /// for downstream FXAA (`0.0` when writing opaque `1.0` alpha directly to swapchain), `w = 0.0`.
     params1: [4]f32,
 };
+
+pub inline fn buildTonemapUniform(
+    config: PostProcessConfig,
+    bloom_active: bool,
+    apply_srgb: bool,
+    output_luma_in_alpha: bool,
+) TonemapUniform {
+    return .{
+        .params0 = .{
+            config.exposure,
+            if (bloom_active) config.bloom_intensity else 0.0,
+            @floatFromInt(@backingInt(config.tonemap)),
+            if (apply_srgb) 1.0 else 0.0,
+        },
+        .params1 = .{
+            config.vignette,
+            config.saturation,
+            if (output_luma_in_alpha) 1.0 else 0.0,
+            0.0,
+        },
+    };
+}
 
 pub const FxaaUniform = extern struct {
     inv_res_params: [4]f32,
@@ -510,20 +534,12 @@ pub const PostProcessStack = struct {
             .{ .texture = hdr, .sampler = ctx.stack.linear_sampler },
             .{ .texture = bloom, .sampler = ctx.stack.linear_sampler },
         });
-        const u: TonemapUniform = .{
-            .params0 = .{
-                ctx.stack.config.exposure,
-                if (ctx.bloom_active) ctx.stack.config.bloom_intensity else 0.0,
-                @floatFromInt(@backingInt(ctx.stack.config.tonemap)),
-                if (ctx.apply_srgb) 1.0 else 0.0,
-            },
-            .params1 = .{
-                ctx.stack.config.vignette,
-                ctx.stack.config.saturation,
-                0.0,
-                0.0,
-            },
-        };
+        const u = buildTonemapUniform(
+            ctx.stack.config,
+            ctx.bloom_active,
+            ctx.apply_srgb,
+            ctx.use_ldr_pipe,
+        );
         rp.pushFragmentUniform(0, std.mem.asBytes(&u));
         rp.draw(3, 1, 0, 0);
     }
@@ -727,8 +743,8 @@ test "PostProcessStack FXAA avoids double-gamma on sRGB swapchains while preserv
         try stack.addPasses(&rg, 640, 360, hdr, fmt);
         try std.testing.expectEqual(@as(usize, 2), rg.passes.items.len);
 
-        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].ctx.?));
-        const fxaa_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[1].ctx.?));
+        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].graphics.ctx.?));
+        const fxaa_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[1].graphics.ctx.?));
         try std.testing.expect(tm_ctx.apply_srgb);
         try std.testing.expect(fxaa_ctx.decode_srgb);
     }
@@ -747,8 +763,8 @@ test "PostProcessStack FXAA avoids double-gamma on sRGB swapchains while preserv
         try stack.addPasses(&rg, 640, 360, hdr, fmt);
         try std.testing.expectEqual(@as(usize, 2), rg.passes.items.len);
 
-        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].ctx.?));
-        const fxaa_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[1].ctx.?));
+        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].graphics.ctx.?));
+        const fxaa_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[1].graphics.ctx.?));
         try std.testing.expect(tm_ctx.apply_srgb);
         try std.testing.expect(!fxaa_ctx.decode_srgb);
     }
@@ -828,4 +844,72 @@ test "PostProcessStack setShaders rolls back cleanly on partial failure and isAc
     try std.testing.expect(!stack.isActive());
     stack.fxaa_pipe = saved_fxaa;
     try std.testing.expect(stack.isActive());
+}
+
+test "Tonemap outputs opaque alpha directly to swapchain and perceptual luma only for FXAA" {
+    const core = @import("gamique_core");
+    const platform = @import("gamique_platform");
+
+    const cfg: PostProcessConfig = .{ .tonemap = .agx, .bloom_enabled = false, .aa_mode = .none };
+    const u_swapchain = buildTonemapUniform(cfg, false, true, false);
+    try std.testing.expectEqual(@as(f32, 0.0), u_swapchain.params1[2]);
+
+    const u_fxaa = buildTonemapUniform(cfg, false, true, true);
+    try std.testing.expectEqual(@as(f32, 1.0), u_fxaa.params1[2]);
+
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 360 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var stack = try PostProcessStack.init(
+        std.testing.allocator,
+        &dev,
+        cfg,
+        .{
+            .fullscreen_vert = .{ .stage = .vertex, .spirv = "fvs" },
+            .bloom_prefilter_frag = .{ .stage = .fragment, .spirv = "bpf", .num_samplers = 1, .num_uniform_buffers = 1 },
+            .kawase_down_frag = .{ .stage = .fragment, .spirv = "kd", .num_samplers = 1, .num_uniform_buffers = 1 },
+            .kawase_up_frag = .{ .stage = .fragment, .spirv = "ku", .num_samplers = 1, .num_uniform_buffers = 1 },
+            .tonemap_frag = .{ .stage = .fragment, .spirv = "tm", .num_samplers = 2, .num_uniform_buffers = 1 },
+            .fxaa_frag = .{ .stage = .fragment, .spirv = "fx", .num_samplers = 1, .num_uniform_buffers = 1 },
+        },
+    );
+    defer stack.deinit(&dev);
+
+    var arena = core.FrameArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Non-FXAA path targets swapchain directly -> use_ldr_pipe == false (alpha = 1.0).
+    {
+        var rg = graph_mod.RenderGraph.init(arena.allocator());
+        const hdr = try rg.createTransientTexture("hdr", .{
+            .width = 640,
+            .height = 360,
+            .format = .rgba16_float,
+            .usage = .{ .color_target = true, .sampler = true },
+        });
+        try stack.addPasses(&rg, 640, 360, hdr, .bgra8_unorm);
+        try std.testing.expectEqual(@as(usize, 1), rg.passes.items.len);
+        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].graphics.ctx.?));
+        try std.testing.expect(!tm_ctx.use_ldr_pipe);
+    }
+
+    // FXAA path renders to transient ldr_tex -> use_ldr_pipe == true (alpha = perceptual luma).
+    {
+        arena.reset();
+        stack.config.aa_mode = .fxaa;
+        var rg = graph_mod.RenderGraph.init(arena.allocator());
+        const hdr = try rg.createTransientTexture("hdr", .{
+            .width = 640,
+            .height = 360,
+            .format = .rgba16_float,
+            .usage = .{ .color_target = true, .sampler = true },
+        });
+        try stack.addPasses(&rg, 640, 360, hdr, .bgra8_unorm);
+        try std.testing.expectEqual(@as(usize, 2), rg.passes.items.len);
+        const tm_ctx: *const PostProcessStack.FullscreenPassCtx = @ptrCast(@alignCast(rg.passes.items[0].graphics.ctx.?));
+        try std.testing.expect(tm_ctx.use_ldr_pipe);
+    }
 }

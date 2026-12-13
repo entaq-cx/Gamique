@@ -241,9 +241,6 @@ pub fn main(init: std.process.Init) !void {
     defer wall_occluders.deinit(gpa);
     try tilemap.extractShadowOccluders(gpa, null, &wall_occluders);
 
-    var vis_poly: std.ArrayList(gq.Vec2) = .empty;
-    defer vis_poly.deinit(gpa);
-
     // Camera & Interactive Toggles
     app.r2d.camera.mode = .world_ortho;
     app.r2d.camera.position = gq.Vec2.init(0.0, 0.0);
@@ -384,8 +381,9 @@ pub fn main(init: std.process.Init) !void {
             app.debug_draw.circle2D(orbit_light_pos, 280.0, 48, gq.Color.rgba(1.0, 0.72, 0.34, 0.45));
             app.debug_draw.arrow2D(spot_pos, spot_pos.add(spot_dir.scale(80.0)), 12.0, gq.Color.rgba(0.35, 0.85, 1.0, 0.85));
 
+            var vis_poly: std.ArrayList(gq.Vec2) = .empty;
             try gq.render2d.lighting2d.computeVisibilityPolygon(
-                gpa,
+                frame.arena,
                 orbit_light_pos,
                 220.0,
                 wall_occluders.items,

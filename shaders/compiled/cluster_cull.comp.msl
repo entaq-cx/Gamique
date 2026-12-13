@@ -1,0 +1,118 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct GpuLight
+{
+    float4 pos_range;
+    float4 color_intensity;
+    float4 dir_inner_cos;
+    uint4 type_outer_shadow;
+};
+
+struct type_StructuredBuffer_GpuLight
+{
+    GpuLight _m0[1];
+};
+
+struct type_RWStructuredBuffer_v2uint
+{
+    uint2 _m0[1];
+};
+
+struct type_RWStructuredBuffer_uint
+{
+    uint _m0[1];
+};
+
+struct type_ClusterUniform
+{
+    float4x4 inv_proj;
+    float4x4 view_mat;
+    float4 screen_near_far;
+    uint4 cluster_dims_light_count;
+    uint4 cluster_capacity;
+};
+
+kernel void main0(constant type_ClusterUniform& ClusterUniform [[buffer(0)]], device type_StructuredBuffer_GpuLight& lights [[buffer(1)]], device type_RWStructuredBuffer_v2uint& cluster_grid [[buffer(2)]], device type_RWStructuredBuffer_uint& cluster_indices [[buffer(3)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    do
+    {
+        uint _65 = ClusterUniform.cluster_dims_light_count.x * ClusterUniform.cluster_dims_light_count.y;
+        if (gl_GlobalInvocationID.x >= (_65 * ClusterUniform.cluster_dims_light_count.z))
+        {
+            break;
+        }
+        uint _70 = gl_GlobalInvocationID.x % ClusterUniform.cluster_dims_light_count.x;
+        uint _72 = (gl_GlobalInvocationID.x / ClusterUniform.cluster_dims_light_count.x) % ClusterUniform.cluster_dims_light_count.y;
+        uint _73 = gl_GlobalInvocationID.x / _65;
+        float _76 = precise::max(ClusterUniform.screen_near_far.z, 0.001000000047497451305389404296875);
+        float _81 = precise::max(ClusterUniform.screen_near_far.w, _76 + 1.0) / _76;
+        float _83 = float(ClusterUniform.cluster_dims_light_count.z);
+        float _93 = float(ClusterUniform.cluster_dims_light_count.x);
+        float _99 = float(ClusterUniform.cluster_dims_light_count.y);
+        float _105 = ((float(_70) / _93) * 2.0) - 1.0;
+        float _107 = 1.0 - ((float(_72 + 1u) / _99) * 2.0);
+        float _109 = ((float(_70 + 1u) / _93) * 2.0) - 1.0;
+        float _111 = 1.0 - ((float(_72) / _99) * 2.0);
+        float4 _115 = ClusterUniform.inv_proj * float4(_105, _107, 0.0, 1.0);
+        float3 _120 = _115.xyz / float3(precise::max(_115.w, 9.9999999747524270787835121154785e-07));
+        float3 _126 = _120.xyz * (_76 / precise::max(-_120.z, 9.9999997473787516355514526367188e-06));
+        float4 _128 = ClusterUniform.inv_proj * float4(_109, _107, 0.0, 1.0);
+        float3 _133 = _128.xyz / float3(precise::max(_128.w, 9.9999999747524270787835121154785e-07));
+        float3 _139 = _133.xyz * (_76 / precise::max(-_133.z, 9.9999997473787516355514526367188e-06));
+        float4 _141 = ClusterUniform.inv_proj * float4(_105, _111, 0.0, 1.0);
+        float3 _146 = _141.xyz / float3(precise::max(_141.w, 9.9999999747524270787835121154785e-07));
+        float3 _152 = _146.xyz * (_76 / precise::max(-_146.z, 9.9999997473787516355514526367188e-06));
+        float4 _154 = ClusterUniform.inv_proj * float4(_109, _111, 0.0, 1.0);
+        float3 _159 = _154.xyz / float3(precise::max(_154.w, 9.9999999747524270787835121154785e-07));
+        float3 _165 = _159.xyz * (_76 / precise::max(-_159.z, 9.9999997473787516355514526367188e-06));
+        float _166 = -(_76 * powr(_81, float(_73) / _83));
+        float _168 = precise::min(_126.z, -9.9999997473787516355514526367188e-06);
+        float3 _170 = _126 * (_166 / _168);
+        float _172 = precise::min(_139.z, -9.9999997473787516355514526367188e-06);
+        float3 _174 = _139 * (_166 / _172);
+        float _176 = precise::min(_152.z, -9.9999997473787516355514526367188e-06);
+        float3 _178 = _152 * (_166 / _176);
+        float _180 = precise::min(_165.z, -9.9999997473787516355514526367188e-06);
+        float3 _182 = _165 * (_166 / _180);
+        float _183 = -(_76 * powr(_81, float(_73 + 1u) / _83));
+        float3 _185 = _126 * (_183 / _168);
+        float3 _187 = _139 * (_183 / _172);
+        float3 _189 = _152 * (_183 / _176);
+        float3 _191 = _165 * (_183 / _180);
+        float3 _198 = precise::min(precise::min(precise::min(_170, _174), precise::min(_178, _182)), precise::min(precise::min(_185, _187), precise::min(_189, _191)));
+        float3 _205 = precise::max(precise::max(precise::max(_170, _174), precise::max(_178, _182)), precise::max(precise::max(_185, _187), precise::max(_189, _191)));
+        uint _208 = gl_GlobalInvocationID.x * ClusterUniform.cluster_capacity.x;
+        uint _212;
+        _212 = 0u;
+        uint _213;
+        for (uint _215 = 0u; _215 < ClusterUniform.cluster_dims_light_count.w; _212 = _213, _215++)
+        {
+            float3 _229 = (ClusterUniform.view_mat * float4(lights._m0[_215].pos_range.xyz, 1.0)).xyz;
+            float3 _232 = _229 - fast::clamp(_229, _198, _205);
+            if (dot(_232, _232) <= (lights._m0[_215].pos_range.w * lights._m0[_215].pos_range.w))
+            {
+                uint _244;
+                if (_212 < ClusterUniform.cluster_capacity.x)
+                {
+                    cluster_indices._m0[_208 + _212] = _215;
+                    _244 = _212 + 1u;
+                }
+                else
+                {
+                    _244 = _212;
+                }
+                _213 = _244;
+            }
+            else
+            {
+                _213 = _212;
+            }
+        }
+        cluster_grid._m0[gl_GlobalInvocationID.x] = uint2(_208, _212);
+        break;
+    } while(false);
+}
+

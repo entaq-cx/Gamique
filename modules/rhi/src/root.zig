@@ -22,11 +22,19 @@ pub const SamplerHandle = types.SamplerHandle;
 pub const PresentMode = types.PresentMode;
 pub const DeviceConfig = types.DeviceConfig;
 pub const ShaderStage = types.ShaderStage;
+pub const ComputePipelineDesc = types.ComputePipelineDesc;
+pub const StorageBufferRWBinding = types.StorageBufferRWBinding;
+pub const StorageTextureRWBinding = types.StorageTextureRWBinding;
+pub const ComputePassDesc = types.ComputePassDesc;
+pub const IndirectDrawCommand = types.IndirectDrawCommand;
+pub const IndexedIndirectDrawCommand = types.IndexedIndirectDrawCommand;
+pub const IndirectDispatchCommand = types.IndirectDispatchCommand;
 pub const ShaderFormat = types.ShaderFormat;
 pub const ShaderFormatMask = types.ShaderFormatMask;
 pub const ShaderDesc = types.ShaderDesc;
 pub const BufferUsage = types.BufferUsage;
 pub const BufferDesc = types.BufferDesc;
+pub const TextureType = types.TextureType;
 pub const TextureFormat = types.TextureFormat;
 pub const SampleCount = types.SampleCount;
 pub const TextureUsage = types.TextureUsage;
@@ -68,6 +76,7 @@ pub const GpuTimingStats = types.GpuTimingStats;
 pub const Error = types.Error;
 
 pub const ShaderReflection = shader_reflection.ShaderReflection;
+pub const ComputeShaderReflection = shader_reflection.ComputeShaderReflection;
 pub const ParsedReflection = shader_reflection.ParsedReflection;
 pub const WatchedShader = shader_hot_reload.WatchedShader;
 pub const ReloadedShader = shader_hot_reload.ReloadedShader;
@@ -87,6 +96,7 @@ pub const SwapchainFrame = ActiveBackend.SwapchainFrame;
 pub const CommandBuffer = ActiveBackend.CommandBuffer;
 pub const CopyPass = ActiveBackend.CopyPass;
 pub const RenderPass = ActiveBackend.RenderPass;
+pub const ComputePass = ActiveBackend.ComputePass;
 
 test {
     _ = types;

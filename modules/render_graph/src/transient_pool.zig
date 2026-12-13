@@ -13,6 +13,8 @@ pub const TransientTextureDesc = struct {
     height: u32,
     format: rhi.TextureFormat,
     usage: rhi.TextureUsage,
+    texture_type: rhi.TextureType = .@"2d",
+    layer_count: u32 = 1,
     sample_count: rhi.SampleCount = .x1,
     mip_levels: u32 = 1,
 
@@ -20,13 +22,17 @@ pub const TransientTextureDesc = struct {
         return a.width == b.width and
             a.height == b.height and
             a.format == b.format and
+            a.texture_type == b.texture_type and
+            a.layer_count == b.layer_count and
             a.sample_count == b.sample_count and
             a.mip_levels == b.mip_levels and
             a.usage.sampler == b.usage.sampler and
             a.usage.color_target == b.usage.color_target and
             a.usage.depth_stencil_target == b.usage.depth_stencil_target and
+            a.usage.graphics_storage_read == b.usage.graphics_storage_read and
             a.usage.compute_storage_read == b.usage.compute_storage_read and
-            a.usage.compute_storage_write == b.usage.compute_storage_write;
+            a.usage.compute_storage_write == b.usage.compute_storage_write and
+            a.usage.compute_storage_simultaneous_rw == b.usage.compute_storage_simultaneous_rw;
     }
 };
 
@@ -121,6 +127,8 @@ pub const TransientTexturePool = struct {
             .height = desc.height,
             .format = desc.format,
             .usage = desc.usage,
+            .texture_type = desc.texture_type,
+            .layer_count = desc.layer_count,
             .sample_count = desc.sample_count,
             .mip_levels = desc.mip_levels,
             .label = "graph.transient",

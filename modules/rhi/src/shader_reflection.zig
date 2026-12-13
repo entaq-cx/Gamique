@@ -28,6 +28,18 @@ pub const ShaderReflection = struct {
     outputs: []const OutputAttribute = &.{},
 };
 
+pub const ComputeShaderReflection = struct {
+    samplers: u32 = 0,
+    readonly_storage_textures: u32 = 0,
+    readonly_storage_buffers: u32 = 0,
+    readwrite_storage_textures: u32 = 0,
+    readwrite_storage_buffers: u32 = 0,
+    uniform_buffers: u32 = 0,
+    threadcount_x: u32 = 1,
+    threadcount_y: u32 = 1,
+    threadcount_z: u32 = 1,
+};
+
 pub const JsonAttribute = struct {
     name: []const u8 = "",
     @"type": []const u8 = "",
@@ -39,6 +51,13 @@ pub const JsonReflection = struct {
     storage_textures: u32 = 0,
     storage_buffers: u32 = 0,
     uniform_buffers: u32 = 0,
+    readonly_storage_textures: u32 = 0,
+    readonly_storage_buffers: u32 = 0,
+    readwrite_storage_textures: u32 = 0,
+    readwrite_storage_buffers: u32 = 0,
+    threadcount_x: u32 = 0,
+    threadcount_y: u32 = 0,
+    threadcount_z: u32 = 0,
     inputs: []const JsonAttribute = &.{},
     outputs: []const JsonAttribute = &.{},
 };
@@ -84,6 +103,32 @@ pub fn toShaderDesc(
     };
 }
 
+/// Builds a `types.ComputePipelineDesc` populated directly from comptime compute reflection.
+pub fn toComputePipelineDesc(
+    comptime meta: ComputeShaderReflection,
+    spirv: ?[]const u8,
+    dxil: ?[]const u8,
+    msl: ?[]const u8,
+    label: []const u8,
+) types.ComputePipelineDesc {
+    return .{
+        .entrypoint = "main",
+        .spirv = spirv,
+        .dxil = dxil,
+        .msl = msl,
+        .num_samplers = meta.samplers,
+        .num_readonly_storage_textures = meta.readonly_storage_textures,
+        .num_readonly_storage_buffers = meta.readonly_storage_buffers,
+        .num_readwrite_storage_textures = meta.readwrite_storage_textures,
+        .num_readwrite_storage_buffers = meta.readwrite_storage_buffers,
+        .num_uniform_buffers = meta.uniform_buffers,
+        .threadcount_x = meta.threadcount_x,
+        .threadcount_y = meta.threadcount_y,
+        .threadcount_z = meta.threadcount_z,
+        .label = label,
+    };
+}
+
 /// Maps an HLSL/shadercross JSON type string to its canonical `rhi.VertexFormat` at comptime.
 pub fn hlslTypeToVertexFormat(comptime hlsl_type: []const u8) types.VertexFormat {
     return comptime blk: {
@@ -92,16 +137,19 @@ pub fn hlslTypeToVertexFormat(comptime hlsl_type: []const u8) types.VertexFormat
         if (std.mem.eql(u8, hlsl_type, "float3")) break :blk .float3;
         if (std.mem.eql(u8, hlsl_type, "float4")) break :blk .float4;
         if (std.mem.eql(u8, hlsl_type, "uint")) break :blk .uint;
+        if (std.mem.eql(u8, hlsl_type, "uint4")) break :blk .uint4;
         @compileError("Unsupported reflected HLSL vertex input type: " ++ hlsl_type);
     };
 }
 
 /// Returns `true` if a pipeline `rhi.VertexFormat` is compatible with the reflected
-/// HLSL vertex shader input type (for example, normalized `.ubyte4_norm` unpacks to `"float4"`).
+/// HLSL vertex shader input type (for example, normalized `.ubyte4_norm` unpacks to `"float4"`,
+/// and `.ushort4` unpacks to `"uint4"`).
 pub fn isVertexFormatCompatible(comptime hlsl_type: []const u8, format: types.VertexFormat) bool {
     const canonical = comptime hlslTypeToVertexFormat(hlsl_type);
     if (format == canonical) return true;
     if (canonical == .float4 and format == .ubyte4_norm) return true;
+    if (canonical == .uint4 and format == .ushort4) return true;
     return false;
 }
 
@@ -173,6 +221,51 @@ pub fn assertResourceBindings(
             "Shader storage_buffers mismatch: expected {d}, reflected {d}",
             .{ expected.storage_buffers, meta.storage_buffers },
         ));
+    }
+}
+
+pub const ExpectedComputeBindings = struct {
+    samplers: u32 = 0,
+    readonly_storage_textures: u32 = 0,
+    readonly_storage_buffers: u32 = 0,
+    readwrite_storage_textures: u32 = 0,
+    readwrite_storage_buffers: u32 = 0,
+    uniform_buffers: u32 = 0,
+    threadcount_x: ?u32 = null,
+    threadcount_y: ?u32 = null,
+    threadcount_z: ?u32 = null,
+};
+
+pub fn assertComputeBindings(
+    comptime meta: ComputeShaderReflection,
+    comptime expected: ExpectedComputeBindings,
+) void {
+    if (meta.samplers != expected.samplers) {
+        @compileError(std.fmt.comptimePrint("Compute samplers mismatch: expected {d}, reflected {d}", .{ expected.samplers, meta.samplers }));
+    }
+    if (meta.readonly_storage_textures != expected.readonly_storage_textures) {
+        @compileError(std.fmt.comptimePrint("Compute readonly_storage_textures mismatch: expected {d}, reflected {d}", .{ expected.readonly_storage_textures, meta.readonly_storage_textures }));
+    }
+    if (meta.readonly_storage_buffers != expected.readonly_storage_buffers) {
+        @compileError(std.fmt.comptimePrint("Compute readonly_storage_buffers mismatch: expected {d}, reflected {d}", .{ expected.readonly_storage_buffers, meta.readonly_storage_buffers }));
+    }
+    if (meta.readwrite_storage_textures != expected.readwrite_storage_textures) {
+        @compileError(std.fmt.comptimePrint("Compute readwrite_storage_textures mismatch: expected {d}, reflected {d}", .{ expected.readwrite_storage_textures, meta.readwrite_storage_textures }));
+    }
+    if (meta.readwrite_storage_buffers != expected.readwrite_storage_buffers) {
+        @compileError(std.fmt.comptimePrint("Compute readwrite_storage_buffers mismatch: expected {d}, reflected {d}", .{ expected.readwrite_storage_buffers, meta.readwrite_storage_buffers }));
+    }
+    if (meta.uniform_buffers != expected.uniform_buffers) {
+        @compileError(std.fmt.comptimePrint("Compute uniform_buffers mismatch: expected {d}, reflected {d}", .{ expected.uniform_buffers, meta.uniform_buffers }));
+    }
+    if (expected.threadcount_x) |tx| {
+        if (meta.threadcount_x != tx) @compileError("Compute threadcount_x mismatch");
+    }
+    if (expected.threadcount_y) |ty| {
+        if (meta.threadcount_y != ty) @compileError("Compute threadcount_y mismatch");
+    }
+    if (expected.threadcount_z) |tz| {
+        if (meta.threadcount_z != tz) @compileError("Compute threadcount_z mismatch");
     }
 }
 
@@ -280,4 +373,24 @@ test "comptime assertVertexLayout and assertBindings validate matching descripto
     const desc = toShaderDesc(test_meta, .vertex, "spv", null, null);
     try std.testing.expectEqual(@as(u32, 1), desc.num_uniform_buffers);
     try std.testing.expectEqual(@as(u32, 1), desc.num_samplers);
+    try std.testing.expect(isVertexFormatCompatible("uint4", .uint4));
+    try std.testing.expect(isVertexFormatCompatible("uint4", .ushort4));
+
+    const cs_meta: ComputeShaderReflection = .{
+        .readonly_storage_buffers = 1,
+        .readwrite_storage_buffers = 1,
+        .uniform_buffers = 1,
+        .threadcount_x = 64,
+    };
+    comptime {
+        assertComputeBindings(cs_meta, .{
+            .readonly_storage_buffers = 1,
+            .readwrite_storage_buffers = 1,
+            .uniform_buffers = 1,
+            .threadcount_x = 64,
+        });
+    }
+    const cs_desc = toComputePipelineDesc(cs_meta, "cs_spv", null, null, "test.cs");
+    try std.testing.expectEqual(@as(u32, 64), cs_desc.threadcount_x);
+    try std.testing.expectEqual(@as(u32, 1), cs_desc.num_readonly_storage_buffers);
 }

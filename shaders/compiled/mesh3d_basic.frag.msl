@@ -19,7 +19,7 @@ struct main0_in
 {
     float3 in_var_TEXCOORD0 [[user(locn0)]];
     float3 in_var_TEXCOORD1 [[user(locn1)]];
-    float4 in_var_TEXCOORD3 [[user(locn3)]];
+    float4 in_var_TEXCOORD2 [[user(locn2)]];
 };
 
 fragment main0_out main0(main0_in in [[stage_in]], constant type_FragmentUniform3D& FragmentUniform3D [[buffer(0)]])
@@ -87,7 +87,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant type_FragmentUniform
     {
         _132 = 0.0;
     }
-    out.out_var_SV_Target0 = float4(precise::max((((FragmentUniform3D.base_color.xyz * in.in_var_TEXCOORD3.xyz) * ((mix(float3(0.180000007152557373046875, 0.1599999964237213134765625, 0.2199999988079071044921875), float3(0.550000011920928955078125, 0.7200000286102294921875, 1.0), float3((_62.y * 0.5) + 0.5)) * FragmentUniform3D.light_dir_ambient.w) + (float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * _89))) + ((float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * _132) * 1.35000002384185791015625)) + ((float3(0.3499999940395355224609375, 0.64999997615814208984375, 1.0) * ((_102 * _102) * _102)) * 0.449999988079071044921875), float3(0.0)), FragmentUniform3D.base_color.w * in.in_var_TEXCOORD3.w);
+    out.out_var_SV_Target0 = float4(precise::max((((FragmentUniform3D.base_color.xyz * in.in_var_TEXCOORD2.xyz) * ((mix(float3(0.180000007152557373046875, 0.1599999964237213134765625, 0.2199999988079071044921875), float3(0.550000011920928955078125, 0.7200000286102294921875, 1.0), float3((_62.y * 0.5) + 0.5)) * FragmentUniform3D.light_dir_ambient.w) + (float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * _89))) + ((float3(1.0, 0.9700000286102294921875, 0.920000016689300537109375) * _132) * 1.35000002384185791015625)) + ((float3(0.3499999940395355224609375, 0.64999997615814208984375, 1.0) * ((_102 * _102) * _102)) * 0.449999988079071044921875), float3(0.0)), FragmentUniform3D.base_color.w * in.in_var_TEXCOORD2.w);
     return out;
 }
 

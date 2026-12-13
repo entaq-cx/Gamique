@@ -13,8 +13,12 @@ pub const GraphDepthAttachment = graph.GraphDepthAttachment;
 pub const UploadFn = graph.UploadFn;
 pub const RenderFn = graph.RenderFn;
 pub const GraphRenderFn = graph.GraphRenderFn;
+pub const ComputeFn = graph.ComputeFn;
+pub const GraphComputeFn = graph.GraphComputeFn;
+pub const GraphStorageTextureBinding = graph.GraphStorageTextureBinding;
 pub const UploadTask = graph.UploadTask;
 pub const GraphicsPassDesc = graph.GraphicsPassDesc;
+pub const ComputePassDesc = graph.ComputePassDesc;
 pub const CompileError = graph.CompileError;
 pub const RenderGraph = graph.RenderGraph;
 

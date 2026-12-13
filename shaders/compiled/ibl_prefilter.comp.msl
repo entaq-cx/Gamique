@@ -1,0 +1,115 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_IblParams
+{
+    uint face_index;
+    uint face_size;
+    float roughness;
+    uint sample_count;
+};
+
+kernel void main0(constant type_IblParams& IblParams [[buffer(0)]], texturecube<float> env_map [[texture(0)]], texture2d<float, access::write> out_face [[texture(1)]], sampler env_smp [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    do
+    {
+        bool _81;
+        if (gl_GlobalInvocationID.x < IblParams.face_size)
+        {
+            _81 = gl_GlobalInvocationID.y >= IblParams.face_size;
+        }
+        else
+        {
+            _81 = true;
+        }
+        if (_81)
+        {
+            break;
+        }
+        float2 _93 = (((float2(gl_GlobalInvocationID.xy) + float2(0.5)) / float2(float(IblParams.face_size))) * 2.0) - float2(1.0);
+        float3 _143;
+        if (IblParams.face_index == 0u)
+        {
+            _143 = float3(1.0, -_93.y, -_93.x);
+        }
+        else
+        {
+            float3 _142;
+            if (IblParams.face_index == 1u)
+            {
+                _142 = float3(-1.0, -_93.y, _93.x);
+            }
+            else
+            {
+                float3 _141;
+                if (IblParams.face_index == 2u)
+                {
+                    _141 = float3(_93.x, 1.0, _93.y);
+                }
+                else
+                {
+                    float3 _140;
+                    if (IblParams.face_index == 3u)
+                    {
+                        _140 = float3(_93.x, -1.0, -_93.y);
+                    }
+                    else
+                    {
+                        float3 _139;
+                        if (IblParams.face_index == 4u)
+                        {
+                            _139 = float3(_93.x, -_93.y, 1.0);
+                        }
+                        else
+                        {
+                            _139 = float3(-_93.x, -_93.y, -1.0);
+                        }
+                        _140 = _139;
+                    }
+                    _141 = _140;
+                }
+                _142 = _141;
+            }
+            _143 = _142;
+        }
+        float3 _144 = fast::normalize(_143);
+        uint _147 = max(IblParams.sample_count, 1u);
+        float3 _149;
+        float _152;
+        _149 = float3(0.0);
+        _152 = 0.0;
+        float3 _150;
+        float _153;
+        for (uint _154 = 0u; _154 < _147; _149 = _150, _152 = _153, _154++)
+        {
+            uint _164 = (_154 << 16u) | (_154 >> 16u);
+            uint _169 = ((_164 & 1431655765u) << 1u) | ((_164 & 2863311530u) >> 1u);
+            uint _174 = ((_169 & 858993459u) << 2u) | ((_169 & 3435973836u) >> 2u);
+            uint _179 = ((_174 & 252645135u) << 4u) | ((_174 & 4042322160u) >> 4u);
+            float _186 = float(((_179 & 16711935u) << 8u) | ((_179 & 4278255360u) >> 8u)) * 2.3283064365386962890625e-10;
+            float _189 = IblParams.roughness * IblParams.roughness;
+            float _190 = 6.283185482025146484375 * (float(_154) / float(_147));
+            float _197 = sqrt((1.0 - _186) / (1.0 + (((_189 * _189) - 1.0) * _186)));
+            float _201 = sqrt(precise::max(1.0 - (_197 * _197), 0.0));
+            float3 _212 = fast::normalize(cross(select(float3(1.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), bool3(abs(_144.z) < 0.999000012874603271484375)), _144));
+            float3 _219 = fast::normalize(((_212 * (cos(_190) * _201)) + (cross(_144, _212) * (sin(_190) * _201))) + (_144 * _197));
+            float3 _224 = fast::normalize((_219 * (2.0 * dot(_144, _219))) - _144);
+            float _226 = precise::max(dot(_144, _224), 0.0);
+            if (_226 > 0.0)
+            {
+                _150 = _149 + (env_map.sample(env_smp, _224, level(0.0)).xyz * _226);
+                _153 = _152 + _226;
+            }
+            else
+            {
+                _150 = _149;
+                _153 = _152;
+            }
+        }
+        out_face.write(float4(_149 / float3(precise::max(_152, 9.9999997473787516355514526367188e-05)), 1.0), uint2(gl_GlobalInvocationID.xy));
+        break;
+    } while(false);
+}
+

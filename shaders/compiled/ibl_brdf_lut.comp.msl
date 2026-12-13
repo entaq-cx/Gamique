@@ -1,0 +1,76 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_LutParams
+{
+    uint2 lut_size;
+    uint sample_count;
+    uint pad0;
+};
+
+kernel void main0(constant type_LutParams& LutParams [[buffer(0)]], texture2d<float, access::write> out_lut [[texture(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    do
+    {
+        bool _70;
+        if (gl_GlobalInvocationID.x < LutParams.lut_size.x)
+        {
+            _70 = gl_GlobalInvocationID.y >= LutParams.lut_size.y;
+        }
+        else
+        {
+            _70 = true;
+        }
+        if (_70)
+        {
+            break;
+        }
+        float _77 = precise::max((float(gl_GlobalInvocationID.x) + 0.5) / float(LutParams.lut_size.x), 0.001000000047497451305389404296875);
+        float _86 = fast::clamp((float(gl_GlobalInvocationID.y) + 0.5) / float(LutParams.lut_size.y), 0.0199999995529651641845703125, 1.0);
+        float3 _91 = float3(sqrt(precise::max(1.0 - (_77 * _77), 0.0)), 0.0, _77);
+        uint _94 = max(LutParams.sample_count, 1u);
+        float _96;
+        float _99;
+        _96 = 0.0;
+        _99 = 0.0;
+        float _97;
+        float _100;
+        for (uint _101 = 0u; _101 < _94; _96 = _97, _99 = _100, _101++)
+        {
+            uint _111 = (_101 << 16u) | (_101 >> 16u);
+            uint _116 = ((_111 & 1431655765u) << 1u) | ((_111 & 2863311530u) >> 1u);
+            uint _121 = ((_116 & 858993459u) << 2u) | ((_116 & 3435973836u) >> 2u);
+            uint _126 = ((_121 & 252645135u) << 4u) | ((_121 & 4042322160u) >> 4u);
+            float _133 = float(((_126 & 16711935u) << 8u) | ((_126 & 4278255360u) >> 8u)) * 2.3283064365386962890625e-10;
+            float _134 = _86 * _86;
+            float _135 = 6.283185482025146484375 * (float(_101) / float(_94));
+            float _142 = sqrt((1.0 - _133) / (1.0 + (((_134 * _134) - 1.0) * _133)));
+            float _146 = sqrt(precise::max(1.0 - (_142 * _142), 0.0));
+            float3 _156 = fast::normalize(cross(select(float3(1.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), bool3(abs(1.0) < 0.999000012874603271484375)), float3(0.0, 0.0, 1.0)));
+            float3 _163 = fast::normalize(((_156 * (cos(_135) * _146)) + (cross(float3(0.0, 0.0, 1.0), _156) * (sin(_135) * _146))) + (float3(0.0, 0.0, 1.0) * _142));
+            float _164 = dot(_91, _163);
+            float _170 = precise::max(fast::normalize((_163 * (2.0 * _164)) - _91).z, 0.0);
+            float _173 = precise::max(_164, 0.0);
+            if (_170 > 0.0)
+            {
+                float _177 = _134 * 0.5;
+                float _178 = 1.0 - _177;
+                float _191 = (((_77 / precise::max((_77 * _178) + _177, 9.9999997473787516355514526367188e-06)) * (_170 / precise::max((_170 * _178) + _177, 9.9999997473787516355514526367188e-06))) * _173) / precise::max(precise::max(_163.z, 0.0) * _77, 9.9999997473787516355514526367188e-06);
+                float _193 = powr(1.0 - _173, 5.0);
+                _97 = _96 + (_193 * _191);
+                _100 = _99 + ((1.0 - _193) * _191);
+            }
+            else
+            {
+                _97 = _96;
+                _100 = _99;
+            }
+        }
+        float _199 = float(_94);
+        out_lut.write(float4(_99 / _199, _96 / _199, 0.0, 1.0), uint2(gl_GlobalInvocationID.xy));
+        break;
+    } while(false);
+}
+

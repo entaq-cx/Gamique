@@ -35,6 +35,7 @@ pub const GraphColorAttachment = struct {
     load_op: rhi.LoadOp = .clear,
     store_op: rhi.StoreOp = .store,
     clear_color: math.Color = math.Color.slate_dark,
+    layer: u32 = 0,
     mip_level: u32 = 0,
     resolve_mip_level: u32 = 0,
     cycle: bool = false,
@@ -49,11 +50,34 @@ pub const GraphDepthAttachment = struct {
     stencil_store_op: rhi.StoreOp = .dont_care,
     clear_depth: f32 = 1.0,
     clear_stencil: u8 = 0,
+    layer: u8 = 0,
+    mip_level: u8 = 0,
+    cycle: ?bool = null,
 };
 
 pub const UploadFn = *const fn (copy_pass: *rhi.CopyPass, user_ctx: ?*anyopaque) anyerror!void;
 pub const RenderFn = *const fn (render_pass: *rhi.RenderPass, user_ctx: ?*anyopaque) anyerror!void;
 pub const GraphRenderFn = *const fn (graph: *const RenderGraph, render_pass: *rhi.RenderPass, user_ctx: ?*anyopaque) anyerror!void;
+pub const ComputeFn = *const fn (compute_pass: *rhi.ComputePass, user_ctx: ?*anyopaque) anyerror!void;
+pub const GraphComputeFn = *const fn (graph: *const RenderGraph, compute_pass: *rhi.ComputePass, user_ctx: ?*anyopaque) anyerror!void;
+
+pub const GraphStorageTextureBinding = struct {
+    target: TargetRef,
+    mip_level: u32 = 0,
+    layer: u32 = 0,
+    cycle: bool = false,
+};
+
+pub const ComputePassDesc = struct {
+    name: []const u8,
+    reads: []const ResourceId = &.{},
+    writes: []const ResourceId = &.{},
+    storage_textures: []const GraphStorageTextureBinding = &.{},
+    storage_buffers: []const rhi.StorageBufferRWBinding = &.{},
+    ctx: ?*anyopaque = null,
+    execute: ?ComputeFn = null,
+    execute_with_graph: ?GraphComputeFn = null,
+};
 
 pub const UploadTask = struct {
     name: []const u8,
@@ -91,11 +115,16 @@ const TransientRecord = struct {
     resolved_handle: rhi.TextureHandle = .invalid,
 };
 
+const PassNode = union(enum) {
+    graphics: GraphicsPassDesc,
+    compute: ComputePassDesc,
+};
+
 pub const RenderGraph = struct {
     arena: Allocator,
     next_resource_id: ResourceId = builtin_resources.first_custom,
     uploads: std.ArrayList(UploadTask) = .empty,
-    passes: std.ArrayList(GraphicsPassDesc) = .empty,
+    passes: std.ArrayList(PassNode) = .empty,
     transients: std.ArrayList(TransientRecord) = .empty,
     execution_order: std.ArrayList(u16) = .empty,
     compiled: bool = false,
@@ -152,7 +181,27 @@ pub const RenderGraph = struct {
             copy.writes = try self.arena.dupe(ResourceId, desc.writes);
         }
         const idx: u16 = @intCast(self.passes.items.len);
-        try self.passes.append(self.arena, copy);
+        try self.passes.append(self.arena, .{ .graphics = copy });
+        self.compiled = false;
+        return idx;
+    }
+
+    pub fn addComputePass(self: *RenderGraph, desc: ComputePassDesc) !u16 {
+        var copy = desc;
+        if (desc.reads.len > 0) {
+            copy.reads = try self.arena.dupe(ResourceId, desc.reads);
+        }
+        if (desc.writes.len > 0) {
+            copy.writes = try self.arena.dupe(ResourceId, desc.writes);
+        }
+        if (desc.storage_textures.len > 0) {
+            copy.storage_textures = try self.arena.dupe(GraphStorageTextureBinding, desc.storage_textures);
+        }
+        if (desc.storage_buffers.len > 0) {
+            copy.storage_buffers = try self.arena.dupe(rhi.StorageBufferRWBinding, desc.storage_buffers);
+        }
+        const idx: u16 = @intCast(self.passes.items.len);
+        try self.passes.append(self.arena, .{ .compute = copy });
         self.compiled = false;
         return idx;
     }
@@ -166,29 +215,44 @@ pub const RenderGraph = struct {
         };
     }
 
-    fn passWritesResource(pass: GraphicsPassDesc, res: ResourceId) bool {
-        for (pass.writes) |w| {
-            if (w == res) return true;
-        }
-        for (pass.color_targets) |ct| {
-            if (targetToResourceId(ct.target)) |id| {
-                if (id == res) return true;
-            }
-            if (ct.resolve_target) |rt| {
-                if (targetToResourceId(rt)) |id| {
-                    if (id == res) return true;
+    fn passWritesResource(node: PassNode, res: ResourceId) bool {
+        switch (node) {
+            .compute => |cpass| {
+                for (cpass.writes) |w| {
+                    if (w == res) return true;
                 }
-            }
+                for (cpass.storage_textures) |st| {
+                    if (targetToResourceId(st.target)) |id| {
+                        if (id == res) return true;
+                    }
+                }
+                return false;
+            },
+            .graphics => |pass| {
+                for (pass.writes) |w| {
+                    if (w == res) return true;
+                }
+                for (pass.color_targets) |ct| {
+                    if (targetToResourceId(ct.target)) |id| {
+                        if (id == res) return true;
+                    }
+                    if (ct.resolve_target) |rt| {
+                        if (targetToResourceId(rt)) |id| {
+                            if (id == res) return true;
+                        }
+                    }
+                }
+                if (pass.depth_target) |dt| {
+                    if (targetToResourceId(dt.target)) |id| {
+                        if (id == res) return true;
+                    }
+                }
+                if (pass.writes.len == 0 and pass.color_targets.len == 0 and pass.depth_target == null and res == builtin_resources.swapchain) {
+                    return true;
+                }
+                return false;
+            },
         }
-        if (pass.depth_target) |dt| {
-            if (targetToResourceId(dt.target)) |id| {
-                if (id == res) return true;
-            }
-        }
-        if (pass.writes.len == 0 and pass.color_targets.len == 0 and pass.depth_target == null and res == builtin_resources.swapchain) {
-            return true;
-        }
-        return false;
     }
 
     const ResourceAccess = enum {
@@ -202,14 +266,28 @@ pub const RenderGraph = struct {
         access: ResourceAccess,
     };
 
-    fn passReadsResource(pass: GraphicsPassDesc, res: ResourceId) bool {
-        for (pass.reads) |r| {
-            if (r == res) return true;
+    fn passReadsResource(node: PassNode, res: ResourceId) bool {
+        switch (node) {
+            .compute => |cpass| {
+                for (cpass.reads) |r| {
+                    if (r == res) return true;
+                }
+                return false;
+            },
+            .graphics => |pass| {
+                for (pass.reads) |r| {
+                    if (r == res) return true;
+                }
+                return false;
+            },
         }
-        return false;
     }
 
-    fn passLoadsResource(pass: GraphicsPassDesc, res: ResourceId) bool {
+    fn passLoadsResource(node: PassNode, res: ResourceId) bool {
+        const pass = switch (node) {
+            .compute => return false,
+            .graphics => |g| g,
+        };
         for (pass.color_targets) |ct| {
             if (ct.load_op == .load) {
                 if (targetToResourceId(ct.target)) |id| {
@@ -370,22 +448,56 @@ pub const RenderGraph = struct {
             }
         }
 
-        // Kahn's topological sort (tie-broken by declaration index for determinism).
-        var queue: std.ArrayList(u16) = .empty;
+        // Kahn's topological sort (tie-broken by lowest declaration index via min-heap for determinism).
+        const MinHeap = struct {
+            fn push(heap: *std.ArrayList(u16), arena: Allocator, val: u16) !void {
+                try heap.append(arena, val);
+                var idx = heap.items.len - 1;
+                while (idx > 0) {
+                    const parent = (idx - 1) / 2;
+                    if (heap.items[parent] <= heap.items[idx]) break;
+                    std.mem.swap(u16, &heap.items[parent], &heap.items[idx]);
+                    idx = parent;
+                }
+            }
+
+            fn pop(heap: *std.ArrayList(u16)) u16 {
+                const top = heap.items[0];
+                const last = heap.pop().?;
+                if (heap.items.len > 0) {
+                    heap.items[0] = last;
+                    var idx: usize = 0;
+                    while (true) {
+                        const left = idx * 2 + 1;
+                        if (left >= heap.items.len) break;
+                        const right = left + 1;
+                        var smallest = left;
+                        if (right < heap.items.len and heap.items[right] < heap.items[left]) {
+                            smallest = right;
+                        }
+                        if (heap.items[idx] <= heap.items[smallest]) break;
+                        std.mem.swap(u16, &heap.items[idx], &heap.items[smallest]);
+                        idx = smallest;
+                    }
+                }
+                return top;
+            }
+        };
+
+        var ready_heap: std.ArrayList(u16) = .empty;
         for (0..n) |i| {
             if (in_degree[i] == 0) {
-                try queue.append(self.arena, @intCast(i));
+                try MinHeap.push(&ready_heap, self.arena, @intCast(i));
             }
         }
 
-        var head: usize = 0;
-        while (head < queue.items.len) : (head += 1) {
-            const u = queue.items[head];
+        while (ready_heap.items.len > 0) {
+            const u = MinHeap.pop(&ready_heap);
             try self.execution_order.append(self.arena, u);
             for (adj[u].items) |v| {
                 in_degree[v] -= 1;
                 if (in_degree[v] == 0) {
-                    try queue.append(self.arena, v);
+                    try MinHeap.push(&ready_heap, self.arena, v);
                 }
             }
         }
@@ -397,17 +509,27 @@ pub const RenderGraph = struct {
         // Compute transient resource lifetimes in topological execution order.
         for (self.execution_order.items, 0..) |pass_idx, exec_i| {
             const exec_u16: u16 = @intCast(exec_i);
-            const pass = self.passes.items[pass_idx];
-            for (pass.reads) |r| self.markTransientUse(r, exec_u16);
-            for (pass.writes) |w| self.markTransientUse(w, exec_u16);
-            for (pass.color_targets) |ct| {
-                if (ct.target == .transient) self.markTransientUse(ct.target.transient, exec_u16);
-                if (ct.resolve_target) |rt| {
-                    if (rt == .transient) self.markTransientUse(rt.transient, exec_u16);
-                }
-            }
-            if (pass.depth_target) |dt| {
-                if (dt.target == .transient) self.markTransientUse(dt.target.transient, exec_u16);
+            switch (self.passes.items[pass_idx]) {
+                .graphics => |pass| {
+                    for (pass.reads) |r| self.markTransientUse(r, exec_u16);
+                    for (pass.writes) |w| self.markTransientUse(w, exec_u16);
+                    for (pass.color_targets) |ct| {
+                        if (ct.target == .transient) self.markTransientUse(ct.target.transient, exec_u16);
+                        if (ct.resolve_target) |rt| {
+                            if (rt == .transient) self.markTransientUse(rt.transient, exec_u16);
+                        }
+                    }
+                    if (pass.depth_target) |dt| {
+                        if (dt.target == .transient) self.markTransientUse(dt.target.transient, exec_u16);
+                    }
+                },
+                .compute => |cpass| {
+                    for (cpass.reads) |r| self.markTransientUse(r, exec_u16);
+                    for (cpass.writes) |w| self.markTransientUse(w, exec_u16);
+                    for (cpass.storage_textures) |st| {
+                        if (st.target == .transient) self.markTransientUse(st.target.transient, exec_u16);
+                    }
+                },
             }
         }
 
@@ -427,104 +549,165 @@ pub const RenderGraph = struct {
         self: *const RenderGraph,
         device: *rhi.Device,
         cmd: *rhi.CommandBuffer,
-        pass: GraphicsPassDesc,
+        node: PassNode,
         profiler: ?*core.Profiler,
         io: ?core.Io,
     ) !void {
-        var color_buf: [rhi.max_color_targets]rhi.ColorAttachment = undefined;
-        var depth_buf: rhi.DepthAttachment = .{};
-
-        const resolved_desc: rhi.RenderPassDesc = if (pass.color_targets.len > 0 or pass.depth_target != null) blk: {
-            if (pass.color_targets.len > color_buf.len) return rhi.Error.PassFailed;
-            const count = pass.color_targets.len;
-            for (0..count) |i| {
-                const ct = pass.color_targets[i];
-                color_buf[i] = .{
-                    .target = try self.resolveAttachmentTarget(ct.target),
-                    .resolve_target = if (ct.resolve_target) |rt| try self.resolveAttachmentTarget(rt) else null,
-                    .load_op = ct.load_op,
-                    .store_op = ct.store_op,
-                    .clear_color = ct.clear_color,
-                    .mip_level = ct.mip_level,
-                    .resolve_mip_level = ct.resolve_mip_level,
-                    .cycle = ct.cycle,
-                    .cycle_resolve_texture = ct.cycle_resolve_texture,
-                };
-            }
-
-            const depth_opt: ?rhi.DepthAttachment = if (pass.depth_target) |dt| dblk: {
-                switch (dt.target) {
-                    .default_depth => {
-                        depth_buf = .{
-                            .use_default_depth = true,
-                            .load_op = dt.load_op,
-                            .store_op = dt.store_op,
-                            .stencil_load_op = dt.stencil_load_op,
-                            .stencil_store_op = dt.stencil_store_op,
-                            .clear_depth = dt.clear_depth,
-                            .clear_stencil = dt.clear_stencil,
-                        };
-                    },
-                    .external => |h| {
-                        depth_buf = .{
-                            .use_default_depth = false,
-                            .texture = h,
-                            .load_op = dt.load_op,
-                            .store_op = dt.store_op,
-                            .stencil_load_op = dt.stencil_load_op,
-                            .stencil_store_op = dt.stencil_store_op,
-                            .clear_depth = dt.clear_depth,
-                            .clear_stencil = dt.clear_stencil,
-                        };
-                    },
-                    .transient => |id| {
-                        depth_buf = .{
-                            .use_default_depth = false,
-                            .texture = self.resolveTexture(id) orelse return error.UnresolvedTransientResource,
-                            .load_op = dt.load_op,
-                            .store_op = dt.store_op,
-                            .stencil_load_op = dt.stencil_load_op,
-                            .stencil_store_op = dt.stencil_store_op,
-                            .clear_depth = dt.clear_depth,
-                            .clear_stencil = dt.clear_stencil,
-                        };
-                    },
-                    .swapchain => return error.InvalidRenderTarget,
+        switch (node) {
+            .compute => |cpass| {
+                var st_buf: [8]rhi.StorageTextureRWBinding = undefined;
+                if (cpass.storage_textures.len > st_buf.len) return rhi.Error.PassFailed;
+                for (cpass.storage_textures, 0..) |st, i| {
+                    const tex_handle: rhi.TextureHandle = switch (st.target) {
+                        .external => |h| h,
+                        .transient => |id| self.resolveTexture(id) orelse return error.UnresolvedTransientResource,
+                        .swapchain, .default_depth => return error.InvalidRenderTarget,
+                    };
+                    st_buf[i] = .{
+                        .texture = tex_handle,
+                        .mip_level = st.mip_level,
+                        .layer = st.layer,
+                        .cycle = st.cycle,
+                    };
                 }
-                break :dblk depth_buf;
-            } else null;
 
-            break :blk .{
-                .color_attachments = color_buf[0..count],
-                .depth_attachment = depth_opt,
-                .label = pass.name,
-            };
-        } else pass.pass_desc orelse return error.MissingPassDescriptor;
+                var dbg_name: [64]u8 = undefined;
+                const dbg_len = @min(cpass.name.len, dbg_name.len - 1);
+                @memcpy(dbg_name[0..dbg_len], cpass.name[0..dbg_len]);
+                dbg_name[dbg_len] = 0;
+                device.pushDebugGroup(cmd, dbg_name[0..dbg_len :0]);
+                defer device.popDebugGroup(cmd);
 
-        var dbg_name: [64]u8 = undefined;
-        const dbg_len = @min(pass.name.len, dbg_name.len - 1);
-        @memcpy(dbg_name[0..dbg_len], pass.name[0..dbg_len]);
-        dbg_name[dbg_len] = 0;
-        device.pushDebugGroup(cmd, dbg_name[0..dbg_len :0]);
-        defer device.popDebugGroup(cmd);
+                var cp = try device.beginComputePass(cmd, .{
+                    .storage_textures = st_buf[0..cpass.storage_textures.len],
+                    .storage_buffers = cpass.storage_buffers,
+                    .label = cpass.name,
+                });
+                defer cp.end();
 
-        var rp = try device.beginRenderPass(cmd, resolved_desc);
-        defer rp.end();
+                if (profiler != null and io != null and core.profiler.enabled) {
+                    const start = core.compat.now(io.?);
+                    if (cpass.execute_with_graph) |fn_graph| {
+                        try fn_graph(self, &cp, cpass.ctx);
+                    } else if (cpass.execute) |fn_plain| {
+                        try fn_plain(&cp, cpass.ctx);
+                    }
+                    profiler.?.recordSample(cpass.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+                } else {
+                    if (cpass.execute_with_graph) |fn_graph| {
+                        try fn_graph(self, &cp, cpass.ctx);
+                    } else if (cpass.execute) |fn_plain| {
+                        try fn_plain(&cp, cpass.ctx);
+                    }
+                }
+            },
+            .graphics => |pass| {
+                var color_buf: [rhi.max_color_targets]rhi.ColorAttachment = undefined;
+                var depth_buf: rhi.DepthAttachment = .{};
 
-        if (profiler != null and io != null and core.profiler.enabled) {
-            const start = core.compat.now(io.?);
-            if (pass.execute_with_graph) |fn_graph| {
-                try fn_graph(self, &rp, pass.ctx);
-            } else if (pass.execute) |fn_plain| {
-                try fn_plain(&rp, pass.ctx);
-            }
-            profiler.?.recordSample(pass.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
-        } else {
-            if (pass.execute_with_graph) |fn_graph| {
-                try fn_graph(self, &rp, pass.ctx);
-            } else if (pass.execute) |fn_plain| {
-                try fn_plain(&rp, pass.ctx);
-            }
+                const resolved_desc: rhi.RenderPassDesc = if (pass.color_targets.len > 0 or pass.depth_target != null) blk: {
+                    if (pass.color_targets.len > color_buf.len) return rhi.Error.PassFailed;
+                    const count = pass.color_targets.len;
+                    for (0..count) |i| {
+                        const ct = pass.color_targets[i];
+                        color_buf[i] = .{
+                            .target = try self.resolveAttachmentTarget(ct.target),
+                            .resolve_target = if (ct.resolve_target) |rt| try self.resolveAttachmentTarget(rt) else null,
+                            .load_op = ct.load_op,
+                            .store_op = ct.store_op,
+                            .clear_color = ct.clear_color,
+                            .layer = ct.layer,
+                            .mip_level = ct.mip_level,
+                            .resolve_mip_level = ct.resolve_mip_level,
+                            .cycle = ct.cycle,
+                            .cycle_resolve_texture = ct.cycle_resolve_texture,
+                        };
+                    }
+
+                    const depth_opt: ?rhi.DepthAttachment = if (pass.depth_target) |dt| dblk: {
+                        switch (dt.target) {
+                            .default_depth => {
+                                depth_buf = .{
+                                    .use_default_depth = true,
+                                    .load_op = dt.load_op,
+                                    .store_op = dt.store_op,
+                                    .stencil_load_op = dt.stencil_load_op,
+                                    .stencil_store_op = dt.stencil_store_op,
+                                    .clear_depth = dt.clear_depth,
+                                    .clear_stencil = dt.clear_stencil,
+                                    .layer = dt.layer,
+                                    .mip_level = dt.mip_level,
+                                    .cycle = dt.cycle,
+                                };
+                            },
+                            .external => |h| {
+                                depth_buf = .{
+                                    .use_default_depth = false,
+                                    .texture = h,
+                                    .load_op = dt.load_op,
+                                    .store_op = dt.store_op,
+                                    .stencil_load_op = dt.stencil_load_op,
+                                    .stencil_store_op = dt.stencil_store_op,
+                                    .clear_depth = dt.clear_depth,
+                                    .clear_stencil = dt.clear_stencil,
+                                    .layer = dt.layer,
+                                    .mip_level = dt.mip_level,
+                                    .cycle = dt.cycle,
+                                };
+                            },
+                            .transient => |id| {
+                                depth_buf = .{
+                                    .use_default_depth = false,
+                                    .texture = self.resolveTexture(id) orelse return error.UnresolvedTransientResource,
+                                    .load_op = dt.load_op,
+                                    .store_op = dt.store_op,
+                                    .stencil_load_op = dt.stencil_load_op,
+                                    .stencil_store_op = dt.stencil_store_op,
+                                    .clear_depth = dt.clear_depth,
+                                    .clear_stencil = dt.clear_stencil,
+                                    .layer = dt.layer,
+                                    .mip_level = dt.mip_level,
+                                    .cycle = dt.cycle,
+                                };
+                            },
+                            .swapchain => return error.InvalidRenderTarget,
+                        }
+                        break :dblk depth_buf;
+                    } else null;
+
+                    break :blk .{
+                        .color_attachments = color_buf[0..count],
+                        .depth_attachment = depth_opt,
+                        .label = pass.name,
+                    };
+                } else pass.pass_desc orelse return error.MissingPassDescriptor;
+
+                var dbg_name: [64]u8 = undefined;
+                const dbg_len = @min(pass.name.len, dbg_name.len - 1);
+                @memcpy(dbg_name[0..dbg_len], pass.name[0..dbg_len]);
+                dbg_name[dbg_len] = 0;
+                device.pushDebugGroup(cmd, dbg_name[0..dbg_len :0]);
+                defer device.popDebugGroup(cmd);
+
+                var rp = try device.beginRenderPass(cmd, resolved_desc);
+                defer rp.end();
+
+                if (profiler != null and io != null and core.profiler.enabled) {
+                    const start = core.compat.now(io.?);
+                    if (pass.execute_with_graph) |fn_graph| {
+                        try fn_graph(self, &rp, pass.ctx);
+                    } else if (pass.execute) |fn_plain| {
+                        try fn_plain(&rp, pass.ctx);
+                    }
+                    profiler.?.recordSample(pass.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+                } else {
+                    if (pass.execute_with_graph) |fn_graph| {
+                        try fn_graph(self, &rp, pass.ctx);
+                    } else if (pass.execute) |fn_plain| {
+                        try fn_plain(&rp, pass.ctx);
+                    }
+                }
+            },
         }
     }
 
@@ -882,4 +1065,139 @@ test "RenderGraph schedules out-of-order in-place read+write passes after produc
         });
         try std.testing.expectError(CompileError.CyclicDependency, g.compile());
     }
+}
+
+test "RenderGraph topological sort tie-breaks by lowest declaration index via min-heap" {
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const dummy_att = [_]rhi.ColorAttachment{.{}};
+    const noop = struct {
+        fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
+    }.run;
+
+    // Pass 0 reads res_a (depends on Pass 1).
+    // Pass 1 writes res_a (in_degree 0).
+    // Pass 2 is independent (in_degree 0), writing res_b.
+    // Ready set starts as {1, 2}. Popping 1 unlocks 0 -> ready set {0, 2}.
+    // Min-heap MUST pick 0 before 2 -> [1, 0, 2] (FIFO would produce [1, 2, 0]).
+    var g = RenderGraph.init(arena_state.allocator());
+    const res_a = g.declareResource();
+    const res_b = g.declareResource();
+
+    _ = try g.addGraphicsPass(.{
+        .name = "consumer_0",
+        .pass_desc = .{ .color_attachments = &dummy_att },
+        .reads = &.{res_a},
+        .execute = noop,
+    });
+    _ = try g.addGraphicsPass(.{
+        .name = "producer_1",
+        .pass_desc = .{ .color_attachments = &dummy_att },
+        .writes = &.{res_a},
+        .execute = noop,
+    });
+    _ = try g.addGraphicsPass(.{
+        .name = "independent_2",
+        .pass_desc = .{ .color_attachments = &dummy_att },
+        .writes = &.{res_b},
+        .execute = noop,
+    });
+
+    try g.compile();
+    try std.testing.expectEqualSlices(u16, &.{ 1, 0, 2 }, g.execution_order.items);
+}
+
+test "RenderGraph schedules compute passes before dependent graphics passes and aliases transient storage textures" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var pool = pool_mod.TransientTexturePool.init(std.testing.allocator);
+    defer pool.deinit(&dev);
+
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var g = RenderGraph.init(arena_state.allocator());
+    const indirect_res = g.declareResource();
+    const storage_tex_a = try g.createTransientTexture("cs_tex_a", .{
+        .width = 128,
+        .height = 128,
+        .format = .rgba16_float,
+        .usage = .{ .sampler = true, .compute_storage_write = true },
+    });
+    const storage_tex_b = try g.createTransientTexture("cs_tex_b", .{
+        .width = 128,
+        .height = 128,
+        .format = .rgba16_float,
+        .usage = .{ .sampler = true, .compute_storage_write = true },
+    });
+
+    const OrderTrack = struct {
+        steps: [3]u8 = @splat(0),
+        len: usize = 0,
+        fn push(self: *@This(), id: u8) void {
+            self.steps[self.len] = id;
+            self.len += 1;
+        }
+    };
+    var tracker: OrderTrack = .{};
+
+    // Register graphics consumer BEFORE compute producer to verify topological reordering!
+    _ = try g.addGraphicsPass(.{
+        .name = "gfx_consumer",
+        .reads = &.{ indirect_res, storage_tex_a },
+        .color_targets = &.{.{ .target = .swapchain }},
+        .ctx = &tracker,
+        .execute = struct {
+            fn run(_: *rhi.RenderPass, raw: ?*anyopaque) !void {
+                const tr: *OrderTrack = @ptrCast(@alignCast(raw.?));
+                tr.push(1);
+            }
+        }.run,
+    });
+    _ = try g.addComputePass(.{
+        .name = "cs_producer_a",
+        .writes = &.{indirect_res},
+        .storage_textures = &.{.{ .target = .{ .transient = storage_tex_a }, .cycle = true }},
+        .ctx = &tracker,
+        .execute = struct {
+            fn run(cp: *rhi.ComputePass, raw: ?*anyopaque) !void {
+                const tr: *OrderTrack = @ptrCast(@alignCast(raw.?));
+                tr.push(0);
+                cp.dispatch(2, 1, 1);
+            }
+        }.run,
+    });
+    // Disjoint compute pass writing storage_tex_b after gfx_consumer -> aliases storage_tex_a!
+    _ = try g.addComputePass(.{
+        .name = "cs_producer_b",
+        .reads = &.{indirect_res},
+        .storage_textures = &.{.{ .target = .{ .transient = storage_tex_b }, .cycle = true }},
+        .ctx = &tracker,
+        .execute = struct {
+            fn run(cp: *rhi.ComputePass, raw: ?*anyopaque) !void {
+                const tr: *OrderTrack = @ptrCast(@alignCast(raw.?));
+                tr.push(2);
+                cp.dispatch(1, 1, 1);
+            }
+        }.run,
+    });
+
+    var cmd = try dev.beginCommandBuffer();
+    _ = try dev.acquireSwapchain(&cmd, &win);
+    const stats = try g.executeWithPool(&dev, &cmd, &pool, 1, null, null);
+    try dev.submit(&cmd);
+
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2 }, &tracker.steps);
+    try std.testing.expectEqual(@as(u32, 2), stats.virtual_textures);
+    try std.testing.expectEqual(@as(u32, 1), stats.physical_textures_used);
+    try std.testing.expectEqual(@as(u32, 1), stats.aliased_count);
+    try std.testing.expect(g.resolveTexture(storage_tex_a).?.eql(g.resolveTexture(storage_tex_b).?));
+    try std.testing.expectEqual(@as(u32, 2), dev.frameCounters().compute_passes);
+    try std.testing.expectEqual(@as(u32, 2), dev.frameCounters().compute_dispatches);
 }

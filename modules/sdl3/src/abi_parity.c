@@ -87,6 +87,7 @@ static const GamiqueSdl3AbiEntry g_entries[] = {
     ENTRY_VAL(SDL_GPU_TEXTUREFORMAT_B5G5R5A1_UNORM),
     ENTRY_VAL(SDL_GPU_TEXTUREFORMAT_B4G4R4A4_UNORM),
     ENTRY_VAL(SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM),
+    ENTRY_VAL(SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT),
     ENTRY_VAL(SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT),
     ENTRY_VAL(SDL_GPU_TEXTUREFORMAT_R32_FLOAT),
     ENTRY_VAL(SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT),
@@ -272,6 +273,22 @@ static const GamiqueSdl3AbiEntry g_entries[] = {
     ENTRY_VAL(SDL_GPU_SWAPCHAINCOMPOSITION_HDR_EXTENDED_LINEAR),
     ENTRY_VAL(SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084),
 
+    // Audio
+    ENTRY_VAL(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK),
+    ENTRY_VAL(SDL_AUDIO_DEVICE_DEFAULT_RECORDING),
+    ENTRY_VAL(SDL_AUDIO_UNKNOWN),
+    ENTRY_VAL(SDL_AUDIO_U8),
+    ENTRY_VAL(SDL_AUDIO_S8),
+    ENTRY_VAL(SDL_AUDIO_S16LE),
+    ENTRY_VAL(SDL_AUDIO_S16BE),
+    ENTRY_VAL(SDL_AUDIO_S32LE),
+    ENTRY_VAL(SDL_AUDIO_S32BE),
+    ENTRY_VAL(SDL_AUDIO_F32LE),
+    ENTRY_VAL(SDL_AUDIO_F32BE),
+    ENTRY_VAL(SDL_AUDIO_S16),
+    ENTRY_VAL(SDL_AUDIO_S32),
+    ENTRY_VAL(SDL_AUDIO_F32),
+
     // Struct sizes & alignments
     ENTRY_SIZE(SDL_FColor), ENTRY_ALIGN(SDL_FColor),
     ENTRY_SIZE(SDL_Rect), ENTRY_ALIGN(SDL_Rect),
@@ -309,6 +326,10 @@ static const GamiqueSdl3AbiEntry g_entries[] = {
     ENTRY_SIZE(SDL_GPUTextureSamplerBinding), ENTRY_ALIGN(SDL_GPUTextureSamplerBinding),
     ENTRY_SIZE(SDL_GPUStorageBufferReadWriteBinding), ENTRY_ALIGN(SDL_GPUStorageBufferReadWriteBinding),
     ENTRY_SIZE(SDL_GPUStorageTextureReadWriteBinding), ENTRY_ALIGN(SDL_GPUStorageTextureReadWriteBinding),
+    ENTRY_SIZE(SDL_GPUIndirectDrawCommand), ENTRY_ALIGN(SDL_GPUIndirectDrawCommand),
+    ENTRY_SIZE(SDL_GPUIndexedIndirectDrawCommand), ENTRY_ALIGN(SDL_GPUIndexedIndirectDrawCommand),
+    ENTRY_SIZE(SDL_GPUIndirectDispatchCommand), ENTRY_ALIGN(SDL_GPUIndirectDispatchCommand),
+    ENTRY_SIZE(SDL_AudioSpec), ENTRY_ALIGN(SDL_AudioSpec),
 
     // Key field offsets across structs with bools, padding, pointers, and nested structs
     ENTRY_OFF(SDL_KeyboardEvent, down),
@@ -346,6 +367,13 @@ static const GamiqueSdl3AbiEntry g_entries[] = {
     ENTRY_OFF(SDL_GPUDepthStencilTargetInfo, layer),
     ENTRY_OFF(SDL_GPUStorageBufferReadWriteBinding, cycle),
     ENTRY_OFF(SDL_GPUStorageTextureReadWriteBinding, cycle),
+    ENTRY_OFF(SDL_GPUIndirectDrawCommand, first_instance),
+    ENTRY_OFF(SDL_GPUIndexedIndirectDrawCommand, vertex_offset),
+    ENTRY_OFF(SDL_GPUIndexedIndirectDrawCommand, first_instance),
+    ENTRY_OFF(SDL_GPUIndirectDispatchCommand, groupcount_z),
+    ENTRY_OFF(SDL_AudioSpec, format),
+    ENTRY_OFF(SDL_AudioSpec, channels),
+    ENTRY_OFF(SDL_AudioSpec, freq),
 };
 
 const GamiqueSdl3AbiEntry *gamique_sdl3_abi_entries(size_t *out_count) {

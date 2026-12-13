@@ -1,0 +1,1 @@
+{ "samplers": 0, "storage_textures": 0, "storage_buffers": 2, "uniform_buffers": 1, "inputs": [{ "name": "in.var.TEXCOORD0", "type": "float3", "location": 0 }, { "name": "in.var.TEXCOORD5", "type": "uint4", "location": 5 }, { "name": "in.var.TEXCOORD6", "type": "float4", "location": 6 }, { "name": "in.var.TEXCOORD7", "type": "uint", "location": 7 }], "outputs": [] }

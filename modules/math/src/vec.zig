@@ -179,6 +179,10 @@ pub const Vec3 = extern struct {
     pub inline fn toArray(a: Vec3) [3]f32 {
         return .{ a.x, a.y, a.z };
     }
+
+    pub inline fn fromArray(a: [3]f32) Vec3 {
+        return .{ .x = a[0], .y = a[1], .z = a[2] };
+    }
 };
 
 pub const Vec4 = extern struct {

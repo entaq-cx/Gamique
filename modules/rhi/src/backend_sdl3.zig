@@ -22,8 +22,15 @@ const TextureEntry = struct {
     handle: *c.GPUTexture,
     width: u32,
     height: u32,
+    layer_count: u32,
     mip_levels: u32,
+    texture_type: types.TextureType,
     format: types.TextureFormat,
+};
+
+const PipelineEntry = struct {
+    handle: *c.GPUGraphicsPipeline,
+    topology: types.PrimitiveTopology,
 };
 
 pub const SwapchainFrame = struct {
@@ -89,9 +96,10 @@ pub const CopyPass = struct {
     ) types.Error!void {
         const entry = self.device.textures.getConst(handle) orelse return types.Error.InvalidHandle;
         if (region.width == 0 or region.height == 0) return;
-        const expected_bytes = try types.validateTextureUpload(
+        const expected_bytes = try types.validateTextureUploadLayered(
             entry.width,
             entry.height,
+            entry.layer_count,
             entry.mip_levels,
             entry.format,
             region,
@@ -137,10 +145,12 @@ pub const RenderPass = struct {
     device: *Sdl3Device,
     cmd: *c.GPUCommandBuffer,
     raw: *c.GPURenderPass,
+    bound_topology: types.PrimitiveTopology = .triangle_list,
 
     pub fn bindPipeline(self: *RenderPass, handle: types.PipelineHandle) void {
         if (self.device.pipelines.getConst(handle)) |pipe| {
-            c.SDL_BindGPUGraphicsPipeline(self.raw, pipe.*);
+            c.SDL_BindGPUGraphicsPipeline(self.raw, pipe.handle);
+            self.bound_topology = pipe.topology;
         } else {
             core.log.rhi.warn("bindPipeline: invalid pipeline handle", .{});
         }
@@ -172,15 +182,15 @@ pub const RenderPass = struct {
         c.SDL_SetGPUStencilReference(self.raw, reference);
     }
 
-    pub fn bindFragmentSamplers(self: *RenderPass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
+    pub fn bindVertexSamplers(self: *RenderPass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
         if (bindings.len == 0) return;
         if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
-            core.log.rhi.warn("bindFragmentSamplers: slot range overflow", .{});
+            core.log.rhi.warn("bindVertexSamplers: slot range overflow", .{});
             return;
         }
         for (bindings, 0..) |b, i| {
             if (!self.device.textures.isValid(b.texture) or !self.device.samplers.isValid(b.sampler)) {
-                core.log.rhi.warn("bindFragmentSamplers: invalid texture or sampler handle at slot {d}", .{
+                core.log.rhi.warn("bindVertexSamplers: invalid texture or sampler handle at slot {d}", .{
                     first_slot + @as(u32, @intCast(i)),
                 });
                 return;
@@ -198,10 +208,170 @@ pub const RenderPass = struct {
                     .sampler = smp.*,
                 };
             }
+            c.SDL_BindGPUVertexSamplers(
+                self.raw,
+                first_slot + @as(u32, @intCast(base)),
+                &sdl_bindings,
+                @intCast(chunk),
+            );
+            base += chunk;
+        }
+    }
+
+    pub fn bindVertexStorageTextures(self: *RenderPass, first_slot: u32, textures: []const types.TextureHandle) void {
+        if (textures.len == 0) return;
+        if (textures.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(textures.len)) == error.Overflow) {
+            core.log.rhi.warn("bindVertexStorageTextures: slot range overflow", .{});
+            return;
+        }
+        for (textures, 0..) |th, i| {
+            if (!self.device.textures.isValid(th)) {
+                core.log.rhi.warn("bindVertexStorageTextures: invalid texture handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < textures.len) {
+            var sdl_texs: [8]*c.GPUTexture = undefined;
+            const chunk = @min(textures.len - base, sdl_texs.len);
+            for (0..chunk) |i| {
+                sdl_texs[i] = self.device.textures.getConst(textures[base + i]).?.handle;
+            }
+            c.SDL_BindGPUVertexStorageTextures(
+                self.raw,
+                first_slot + @as(u32, @intCast(base)),
+                &sdl_texs,
+                @intCast(chunk),
+            );
+            base += chunk;
+        }
+    }
+
+    pub fn bindVertexStorageBuffers(self: *RenderPass, first_slot: u32, buffers: []const types.BufferHandle) void {
+        if (buffers.len == 0) return;
+        if (buffers.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(buffers.len)) == error.Overflow) {
+            core.log.rhi.warn("bindVertexStorageBuffers: slot range overflow", .{});
+            return;
+        }
+        for (buffers, 0..) |bh, i| {
+            if (!self.device.buffers.isValid(bh)) {
+                core.log.rhi.warn("bindVertexStorageBuffers: invalid buffer handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < buffers.len) {
+            var sdl_bufs: [8]*c.GPUBuffer = undefined;
+            const chunk = @min(buffers.len - base, sdl_bufs.len);
+            for (0..chunk) |i| {
+                sdl_bufs[i] = self.device.buffers.getConst(buffers[base + i]).?.handle;
+            }
+            c.SDL_BindGPUVertexStorageBuffers(
+                self.raw,
+                first_slot + @as(u32, @intCast(base)),
+                &sdl_bufs,
+                @intCast(chunk),
+            );
+            base += chunk;
+        }
+    }
+
+    pub fn bindFragmentSamplers(self: *RenderPass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
+        if (bindings.len == 0) return;
+        if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
+            core.log.rhi.warn("bindFragmentSamplers: slot range overflow", .{});
+            return;
+        }
+        for (bindings, 0..) |b, i| {
+            if (!self.device.textures.isValid(b.texture) or !self.device.samplers.isValid(b.sampler)) {
+                core.log.rhi.warn("bindFragmentSamplers: invalid texture or sampler handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < bindings.len) {
+            var sdl_bindings: [16]c.GPUTextureSamplerBinding = undefined;
+            const chunk = @min(bindings.len - base, sdl_bindings.len);
+            for (0..chunk) |i| {
+                const tex = self.device.textures.getConst(bindings[base + i].texture).?;
+                const smp = self.device.samplers.getConst(bindings[base + i].sampler).?;
+                sdl_bindings[i] = .{
+                    .texture = tex.handle,
+                    .sampler = smp.*,
+                };
+            }
             c.SDL_BindGPUFragmentSamplers(
                 self.raw,
                 first_slot + @as(u32, @intCast(base)),
                 &sdl_bindings,
+                @intCast(chunk),
+            );
+            base += chunk;
+        }
+    }
+
+    pub fn bindFragmentStorageTextures(self: *RenderPass, first_slot: u32, textures: []const types.TextureHandle) void {
+        if (textures.len == 0) return;
+        if (textures.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(textures.len)) == error.Overflow) {
+            core.log.rhi.warn("bindFragmentStorageTextures: slot range overflow", .{});
+            return;
+        }
+        for (textures, 0..) |th, i| {
+            if (!self.device.textures.isValid(th)) {
+                core.log.rhi.warn("bindFragmentStorageTextures: invalid texture handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < textures.len) {
+            var sdl_texs: [8]*c.GPUTexture = undefined;
+            const chunk = @min(textures.len - base, sdl_texs.len);
+            for (0..chunk) |i| {
+                sdl_texs[i] = self.device.textures.getConst(textures[base + i]).?.handle;
+            }
+            c.SDL_BindGPUFragmentStorageTextures(
+                self.raw,
+                first_slot + @as(u32, @intCast(base)),
+                &sdl_texs,
+                @intCast(chunk),
+            );
+            base += chunk;
+        }
+    }
+
+    pub fn bindFragmentStorageBuffers(self: *RenderPass, first_slot: u32, buffers: []const types.BufferHandle) void {
+        if (buffers.len == 0) return;
+        if (buffers.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(buffers.len)) == error.Overflow) {
+            core.log.rhi.warn("bindFragmentStorageBuffers: slot range overflow", .{});
+            return;
+        }
+        for (buffers, 0..) |bh, i| {
+            if (!self.device.buffers.isValid(bh)) {
+                core.log.rhi.warn("bindFragmentStorageBuffers: invalid buffer handle at slot {d}", .{
+                    first_slot + @as(u32, @intCast(i)),
+                });
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < buffers.len) {
+            var sdl_bufs: [8]*c.GPUBuffer = undefined;
+            const chunk = @min(buffers.len - base, sdl_bufs.len);
+            for (0..chunk) |i| {
+                sdl_bufs[i] = self.device.buffers.getConst(buffers[base + i]).?.handle;
+            }
+            c.SDL_BindGPUFragmentStorageBuffers(
+                self.raw,
+                first_slot + @as(u32, @intCast(base)),
+                &sdl_bufs,
                 @intCast(chunk),
             );
             base += chunk;
@@ -273,18 +443,149 @@ pub const RenderPass = struct {
         c.SDL_DrawGPUPrimitives(self.raw, vertex_count, instance_count, first_vertex, first_instance);
         self.device.counters.draw_calls += 1;
         self.device.counters.instances += instance_count;
-        self.device.counters.triangles += (vertex_count / 3) * instance_count;
+        self.device.counters.triangles += types.triangleCount(self.bound_topology, vertex_count, instance_count);
     }
 
     pub fn drawIndexed(self: *RenderPass, index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32) void {
         c.SDL_DrawGPUIndexedPrimitives(self.raw, index_count, instance_count, first_index, vertex_offset, first_instance);
         self.device.counters.draw_calls += 1;
         self.device.counters.instances += instance_count;
-        self.device.counters.triangles += (index_count / 3) * instance_count;
+        self.device.counters.triangles += types.triangleCount(self.bound_topology, index_count, instance_count);
+    }
+
+    pub fn drawIndirect(self: *RenderPass, buffer: types.BufferHandle, offset: u32, draw_count: u32) void {
+        const buf = self.device.buffers.getConst(buffer) orelse {
+            core.log.rhi.warn("drawIndirect: invalid buffer handle", .{});
+            return;
+        };
+        c.SDL_DrawGPUPrimitivesIndirect(self.raw, buf.handle, offset, draw_count);
+        self.device.counters.draw_calls += 1;
+        self.device.counters.indirect_draw_calls += draw_count;
+    }
+
+    pub fn drawIndexedIndirect(self: *RenderPass, buffer: types.BufferHandle, offset: u32, draw_count: u32) void {
+        const buf = self.device.buffers.getConst(buffer) orelse {
+            core.log.rhi.warn("drawIndexedIndirect: invalid buffer handle", .{});
+            return;
+        };
+        c.SDL_DrawGPUIndexedPrimitivesIndirect(self.raw, buf.handle, offset, draw_count);
+        self.device.counters.draw_calls += 1;
+        self.device.counters.indirect_draw_calls += draw_count;
     }
 
     pub fn end(self: *RenderPass) void {
         c.SDL_EndGPURenderPass(self.raw);
+    }
+};
+
+pub const ComputePass = struct {
+    device: *Sdl3Device,
+    cmd: *c.GPUCommandBuffer,
+    raw: *c.GPUComputePass,
+
+    pub fn bindPipeline(self: *ComputePass, handle: types.ComputePipelineHandle) void {
+        if (self.device.compute_pipelines.getConst(handle)) |pipe| {
+            c.SDL_BindGPUComputePipeline(self.raw, pipe.*);
+        } else {
+            core.log.rhi.warn("ComputePass.bindPipeline: invalid compute pipeline handle", .{});
+        }
+    }
+
+    pub fn bindSamplers(self: *ComputePass, first_slot: u32, bindings: []const types.TextureSamplerBinding) void {
+        if (bindings.len == 0) return;
+        if (bindings.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(bindings.len)) == error.Overflow) {
+            core.log.rhi.warn("ComputePass.bindSamplers: slot range overflow", .{});
+            return;
+        }
+        for (bindings, 0..) |b, i| {
+            if (!self.device.textures.isValid(b.texture) or !self.device.samplers.isValid(b.sampler)) {
+                core.log.rhi.warn("ComputePass.bindSamplers: invalid handle at slot {d}", .{first_slot + @as(u32, @intCast(i))});
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < bindings.len) {
+            var sdl_bindings: [8]c.GPUTextureSamplerBinding = undefined;
+            const chunk = @min(bindings.len - base, sdl_bindings.len);
+            for (0..chunk) |i| {
+                const tex = self.device.textures.getConst(bindings[base + i].texture).?;
+                const smp = self.device.samplers.getConst(bindings[base + i].sampler).?;
+                sdl_bindings[i] = .{ .texture = tex.handle, .sampler = smp.* };
+            }
+            c.SDL_BindGPUComputeSamplers(self.raw, first_slot + @as(u32, @intCast(base)), &sdl_bindings, @intCast(chunk));
+            base += chunk;
+        }
+    }
+
+    pub fn bindStorageTextures(self: *ComputePass, first_slot: u32, textures: []const types.TextureHandle) void {
+        if (textures.len == 0) return;
+        if (textures.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(textures.len)) == error.Overflow) {
+            core.log.rhi.warn("ComputePass.bindStorageTextures: slot range overflow", .{});
+            return;
+        }
+        for (textures, 0..) |th, i| {
+            if (!self.device.textures.isValid(th)) {
+                core.log.rhi.warn("ComputePass.bindStorageTextures: invalid texture at slot {d}", .{first_slot + @as(u32, @intCast(i))});
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < textures.len) {
+            var sdl_texs: [8]*c.GPUTexture = undefined;
+            const chunk = @min(textures.len - base, sdl_texs.len);
+            for (0..chunk) |i| {
+                sdl_texs[i] = self.device.textures.getConst(textures[base + i]).?.handle;
+            }
+            c.SDL_BindGPUComputeStorageTextures(self.raw, first_slot + @as(u32, @intCast(base)), &sdl_texs, @intCast(chunk));
+            base += chunk;
+        }
+    }
+
+    pub fn bindStorageBuffers(self: *ComputePass, first_slot: u32, buffers: []const types.BufferHandle) void {
+        if (buffers.len == 0) return;
+        if (buffers.len > std.math.maxInt(u32) or std.math.add(u32, first_slot, @intCast(buffers.len)) == error.Overflow) {
+            core.log.rhi.warn("ComputePass.bindStorageBuffers: slot range overflow", .{});
+            return;
+        }
+        for (buffers, 0..) |bh, i| {
+            if (!self.device.buffers.isValid(bh)) {
+                core.log.rhi.warn("ComputePass.bindStorageBuffers: invalid buffer at slot {d}", .{first_slot + @as(u32, @intCast(i))});
+                return;
+            }
+        }
+        var base: usize = 0;
+        while (base < buffers.len) {
+            var sdl_bufs: [8]*c.GPUBuffer = undefined;
+            const chunk = @min(buffers.len - base, sdl_bufs.len);
+            for (0..chunk) |i| {
+                sdl_bufs[i] = self.device.buffers.getConst(buffers[base + i]).?.handle;
+            }
+            c.SDL_BindGPUComputeStorageBuffers(self.raw, first_slot + @as(u32, @intCast(base)), &sdl_bufs, @intCast(chunk));
+            base += chunk;
+        }
+    }
+
+    pub fn pushUniform(self: *ComputePass, slot: u32, data: []const u8) void {
+        if (data.len == 0) return;
+        c.SDL_PushGPUComputeUniformData(self.cmd, slot, data.ptr, @intCast(data.len));
+    }
+
+    pub fn dispatch(self: *ComputePass, group_x: u32, group_y: u32, group_z: u32) void {
+        c.SDL_DispatchGPUCompute(self.raw, group_x, group_y, group_z);
+        self.device.counters.compute_dispatches += 1;
+    }
+
+    pub fn dispatchIndirect(self: *ComputePass, buffer: types.BufferHandle, offset: u32) void {
+        const buf = self.device.buffers.getConst(buffer) orelse {
+            core.log.rhi.warn("ComputePass.dispatchIndirect: invalid buffer handle", .{});
+            return;
+        };
+        c.SDL_DispatchGPUComputeIndirect(self.raw, buf.handle, offset);
+        self.device.counters.compute_dispatches += 1;
+    }
+
+    pub fn end(self: *ComputePass) void {
+        c.SDL_EndGPUComputePass(self.raw);
     }
 };
 
@@ -398,7 +699,8 @@ pub const Sdl3Device = struct {
     textures: core.HandlePool(types.TextureHandle.tag_type, TextureEntry) = .{},
     samplers: core.HandlePool(types.SamplerHandle.tag_type, *c.GPUSampler) = .{},
     shaders: core.HandlePool(types.ShaderHandle.tag_type, *c.GPUShader) = .{},
-    pipelines: core.HandlePool(types.PipelineHandle.tag_type, *c.GPUGraphicsPipeline) = .{},
+    pipelines: core.HandlePool(types.PipelineHandle.tag_type, PipelineEntry) = .{},
+    compute_pipelines: core.HandlePool(types.ComputePipelineHandle.tag_type, *c.GPUComputePipeline) = .{},
     counters: types.DrawCounters = .{},
 
     in_flight_fences: FenceQueue(*c.GPUFence, 8) = .{},
@@ -465,8 +767,11 @@ pub const Sdl3Device = struct {
         }
         self.timing_stats.in_flight_frames = 0;
 
+        for (self.compute_pipelines.slots.items) |slot| {
+            if (slot.occupied) c.SDL_ReleaseGPUComputePipeline(self.raw, slot.value);
+        }
         for (self.pipelines.slots.items) |slot| {
-            if (slot.occupied) c.SDL_ReleaseGPUGraphicsPipeline(self.raw, slot.value);
+            if (slot.occupied) c.SDL_ReleaseGPUGraphicsPipeline(self.raw, slot.value.handle);
         }
         for (self.shaders.slots.items) |slot| {
             if (slot.occupied) c.SDL_ReleaseGPUShader(self.raw, slot.value);
@@ -484,6 +789,7 @@ pub const Sdl3Device = struct {
         if (self.depth_tex) |dt| c.SDL_ReleaseGPUTexture(self.raw, dt);
         if (self.staging_buffer) |sb| c.SDL_ReleaseGPUTransferBuffer(self.raw, sb);
 
+        self.compute_pipelines.deinit(self.gpa);
         self.pipelines.deinit(self.gpa);
         self.shaders.deinit(self.gpa);
         self.samplers.deinit(self.gpa);
@@ -519,10 +825,19 @@ pub const Sdl3Device = struct {
     }
 
     pub fn supportsTextureFormat(self: *const Sdl3Device, format: types.TextureFormat, usage: types.TextureUsage) bool {
+        return self.supportsTextureFormatTyped(format, .@"2d", usage);
+    }
+
+    pub fn supportsTextureFormatTyped(
+        self: *const Sdl3Device,
+        format: types.TextureFormat,
+        tex_type: types.TextureType,
+        usage: types.TextureUsage,
+    ) bool {
         return c.SDL_GPUTextureSupportsFormat(
             self.raw,
             toSdlTextureFormat(format),
-            .@"2d",
+            toSdlTextureType(tex_type),
             toSdlTextureUsage(usage),
         );
     }
@@ -635,16 +950,22 @@ pub const Sdl3Device = struct {
     }
 
     pub fn createTexture(self: *Sdl3Device, desc: types.TextureDesc) types.Error!types.TextureHandle {
-        if (desc.width == 0 or desc.height == 0 or desc.mip_levels == 0) {
+        if (desc.width == 0 or desc.height == 0 or desc.mip_levels == 0 or desc.layer_count == 0) {
+            return types.Error.ResourceCreationFailed;
+        }
+        if (desc.texture_type == .cube and desc.layer_count != 6) {
+            return types.Error.ResourceCreationFailed;
+        }
+        if (desc.texture_type == .cube_array and (desc.layer_count < 6 or (desc.layer_count % 6) != 0)) {
             return types.Error.ResourceCreationFailed;
         }
         const info: c.GPUTextureCreateInfo = .{
-            .type = .@"2d",
+            .type = toSdlTextureType(desc.texture_type),
             .format = toSdlTextureFormat(desc.format),
             .usage = toSdlTextureUsage(desc.usage),
             .width = desc.width,
             .height = desc.height,
-            .layer_count_or_depth = 1,
+            .layer_count_or_depth = desc.layer_count,
             .num_levels = desc.mip_levels,
             .sample_count = toSdlSampleCount(desc.sample_count),
         };
@@ -660,7 +981,9 @@ pub const Sdl3Device = struct {
             .handle = tex,
             .width = desc.width,
             .height = desc.height,
+            .layer_count = desc.layer_count,
             .mip_levels = desc.mip_levels,
+            .texture_type = desc.texture_type,
             .format = desc.format,
         }) catch {
             c.SDL_ReleaseGPUTexture(self.raw, tex);
@@ -682,10 +1005,12 @@ pub const Sdl3Device = struct {
             .address_mode_u = toSdlAddressMode(desc.address_mode_u),
             .address_mode_v = toSdlAddressMode(desc.address_mode_v),
             .address_mode_w = toSdlAddressMode(desc.address_mode_w),
+            .compare_op = if (desc.compare_op) |op| toSdlCompareOp(op) else .invalid,
             .min_lod = desc.min_lod,
             .max_lod = desc.max_lod,
             .max_anisotropy = desc.max_anisotropy,
             .enable_anisotropy = desc.enable_anisotropy,
+            .enable_compare = desc.compare_op != null,
         };
         const smp = c.SDL_CreateGPUSampler(self.raw, &info) orelse {
             sdl3.gpu.logLastError("SDL_CreateGPUSampler");
@@ -832,6 +1157,10 @@ pub const Sdl3Device = struct {
                     .ccw => .counter_clockwise,
                     .cw => .clockwise,
                 },
+                .depth_bias_constant_factor = desc.depth_bias_constant,
+                .depth_bias_clamp = desc.depth_bias_clamp,
+                .depth_bias_slope_factor = desc.depth_bias_slope,
+                .enable_depth_bias = desc.enable_depth_bias,
                 .enable_depth_clip = true,
             },
             .multisample_state = .{
@@ -859,7 +1188,10 @@ pub const Sdl3Device = struct {
             sdl3.gpu.logLastError("SDL_CreateGPUGraphicsPipeline");
             return types.Error.ResourceCreationFailed;
         };
-        return self.pipelines.insert(self.gpa, pipe) catch {
+        return self.pipelines.insert(self.gpa, .{
+            .handle = pipe,
+            .topology = desc.topology,
+        }) catch {
             c.SDL_ReleaseGPUGraphicsPipeline(self.raw, pipe);
             return types.Error.OutOfMemory;
         };
@@ -867,7 +1199,56 @@ pub const Sdl3Device = struct {
 
     pub fn destroyGraphicsPipeline(self: *Sdl3Device, handle: types.PipelineHandle) void {
         if (self.pipelines.remove(self.gpa, handle)) |pipe| {
-            c.SDL_ReleaseGPUGraphicsPipeline(self.raw, pipe);
+            c.SDL_ReleaseGPUGraphicsPipeline(self.raw, pipe.handle);
+        }
+    }
+
+    pub fn createComputePipeline(self: *Sdl3Device, desc: types.ComputePipelineDesc) types.Error!types.ComputePipelineHandle {
+        var selected_code: ?[]const u8 = null;
+        var selected_fmt: c.GPUShaderFormat = c.GPU_SHADERFORMAT_INVALID;
+        var entrypoint: [*:0]const u8 = desc.entrypoint.ptr;
+
+        if ((self.supported_formats & c.GPU_SHADERFORMAT_SPIRV) != 0 and desc.spirv != null) {
+            selected_code = desc.spirv.?;
+            selected_fmt = c.GPU_SHADERFORMAT_SPIRV;
+        } else if ((self.supported_formats & c.GPU_SHADERFORMAT_DXIL) != 0 and desc.dxil != null) {
+            selected_code = desc.dxil.?;
+            selected_fmt = c.GPU_SHADERFORMAT_DXIL;
+        } else if ((self.supported_formats & c.GPU_SHADERFORMAT_MSL) != 0 and desc.msl != null) {
+            selected_code = desc.msl.?;
+            selected_fmt = c.GPU_SHADERFORMAT_MSL;
+            if (std.mem.eql(u8, desc.entrypoint, "main")) entrypoint = "main0";
+        }
+
+        const code = selected_code orelse return types.Error.UnsupportedShaderFormat;
+        const info: c.GPUComputePipelineCreateInfo = .{
+            .code_size = code.len,
+            .code = code.ptr,
+            .entrypoint = entrypoint,
+            .format = selected_fmt,
+            .num_samplers = desc.num_samplers,
+            .num_readonly_storage_textures = desc.num_readonly_storage_textures,
+            .num_readonly_storage_buffers = desc.num_readonly_storage_buffers,
+            .num_readwrite_storage_textures = desc.num_readwrite_storage_textures,
+            .num_readwrite_storage_buffers = desc.num_readwrite_storage_buffers,
+            .num_uniform_buffers = desc.num_uniform_buffers,
+            .threadcount_x = @max(desc.threadcount_x, 1),
+            .threadcount_y = @max(desc.threadcount_y, 1),
+            .threadcount_z = @max(desc.threadcount_z, 1),
+        };
+        const pipe = c.SDL_CreateGPUComputePipeline(self.raw, &info) orelse {
+            sdl3.gpu.logLastError("SDL_CreateGPUComputePipeline");
+            return types.Error.ResourceCreationFailed;
+        };
+        return self.compute_pipelines.insert(self.gpa, pipe) catch {
+            c.SDL_ReleaseGPUComputePipeline(self.raw, pipe);
+            return types.Error.OutOfMemory;
+        };
+    }
+
+    pub fn destroyComputePipeline(self: *Sdl3Device, handle: types.ComputePipelineHandle) void {
+        if (self.compute_pipelines.remove(self.gpa, handle)) |pipe| {
+            c.SDL_ReleaseGPUComputePipeline(self.raw, pipe);
         }
     }
 
@@ -931,6 +1312,7 @@ pub const Sdl3Device = struct {
             color_infos[i] = .{
                 .texture = tex,
                 .mip_level = att.mip_level,
+                .layer_or_depth_plane = att.layer,
                 .clear_color = .{
                     .r = att.clear_color.r,
                     .g = att.clear_color.g,
@@ -968,8 +1350,10 @@ pub const Sdl3Device = struct {
                 .store_op = toSdlStoreOp(da.store_op),
                 .stencil_load_op = toSdlLoadOp(effective_stencil_load),
                 .stencil_store_op = toSdlStoreOp(effective_stencil_store),
-                .cycle = types.shouldCycleDepthTarget(da.load_op, effective_stencil_load, has_stencil),
+                .cycle = da.cycle orelse types.shouldCycleDepthTarget(da.load_op, effective_stencil_load, has_stencil),
                 .clear_stencil = da.clear_stencil,
+                .mip_level = da.mip_level,
+                .layer = da.layer,
             };
             depth_ptr = &depth_info;
         }
@@ -985,6 +1369,49 @@ pub const Sdl3Device = struct {
         };
         self.counters.render_passes += 1;
         return .{ .device = self, .cmd = cmd.raw, .raw = raw };
+    }
+
+    pub fn beginComputePass(self: *Sdl3Device, cmd: *CommandBuffer, desc: types.ComputePassDesc) types.Error!ComputePass {
+        var tex_buf: [8]c.GPUStorageTextureReadWriteBinding = undefined;
+        var buf_buf: [8]c.GPUStorageBufferReadWriteBinding = undefined;
+        if (desc.storage_textures.len > tex_buf.len or desc.storage_buffers.len > buf_buf.len) {
+            return types.Error.PassFailed;
+        }
+        for (desc.storage_textures, 0..) |st, i| {
+            const entry = self.textures.getConst(st.texture) orelse return types.Error.InvalidHandle;
+            tex_buf[i] = .{
+                .texture = entry.handle,
+                .mip_level = st.mip_level,
+                .layer = st.layer,
+                .cycle = st.cycle,
+            };
+        }
+        for (desc.storage_buffers, 0..) |sb, i| {
+            const entry = self.buffers.getConst(sb.buffer) orelse return types.Error.InvalidHandle;
+            buf_buf[i] = .{
+                .buffer = entry.handle,
+                .cycle = sb.cycle,
+            };
+        }
+
+        const raw = c.SDL_BeginGPUComputePass(
+            cmd.raw,
+            if (desc.storage_textures.len > 0) &tex_buf else null,
+            @intCast(desc.storage_textures.len),
+            if (desc.storage_buffers.len > 0) &buf_buf else null,
+            @intCast(desc.storage_buffers.len),
+        ) orelse {
+            sdl3.gpu.logLastError("SDL_BeginGPUComputePass");
+            return types.Error.PassFailed;
+        };
+        self.counters.compute_passes += 1;
+        return .{ .device = self, .cmd = cmd.raw, .raw = raw };
+    }
+
+    pub fn generateMipmaps(self: *Sdl3Device, cmd: *CommandBuffer, handle: types.TextureHandle) types.Error!void {
+        const entry = self.textures.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (entry.mip_levels <= 1) return;
+        c.SDL_GenerateMipmapsForGPUTexture(cmd.raw, entry.handle);
     }
 
     pub fn pushDebugGroup(self: *Sdl3Device, cmd: *CommandBuffer, name: [:0]const u8) void {
@@ -1094,13 +1521,25 @@ fn chooseDepthStencilFormat(dev: *c.GPUDevice, fallback_depth: types.TextureForm
     return fallback_depth;
 }
 
+fn toSdlTextureType(tt: types.TextureType) c.GPUTextureType {
+    return switch (tt) {
+        .@"2d" => .@"2d",
+        .@"2d_array" => .@"2d_array",
+        .@"3d" => .@"3d",
+        .cube => .cube,
+        .cube_array => .cube_array,
+    };
+}
+
 fn toSdlTextureUsage(usage: types.TextureUsage) c.GPUTextureUsageFlags {
     var flags: c.GPUTextureUsageFlags = 0;
     if (usage.sampler) flags |= c.GPU_TEXTUREUSAGE_SAMPLER;
     if (usage.color_target) flags |= c.GPU_TEXTUREUSAGE_COLOR_TARGET;
     if (usage.depth_stencil_target) flags |= c.GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    if (usage.graphics_storage_read) flags |= c.GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
     if (usage.compute_storage_read) flags |= c.GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ;
     if (usage.compute_storage_write) flags |= c.GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+    if (usage.compute_storage_simultaneous_rw) flags |= c.GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
     return flags;
 }
 
@@ -1164,6 +1603,7 @@ fn toSdlTextureFormat(fmt: types.TextureFormat) c.GPUTextureFormat {
         .rgba8_srgb => .r8g8b8a8_unorm_srgb,
         .bgra8_unorm => .b8g8r8a8_unorm,
         .bgra8_srgb => .b8g8r8a8_unorm_srgb,
+        .r16g16_float => .r16g16_float,
         .r32_float => .r32_float,
         .rgba16_float => .r16g16b16a16_float,
         .rgba32_float => .r32g32b32a32_float,
@@ -1182,6 +1622,7 @@ fn fromSdlTextureFormat(fmt: c.GPUTextureFormat) types.TextureFormat {
         .r8g8b8a8_unorm_srgb => .rgba8_srgb,
         .b8g8r8a8_unorm => .bgra8_unorm,
         .b8g8r8a8_unorm_srgb => .bgra8_srgb,
+        .r16g16_float => .r16g16_float,
         .r32_float => .r32_float,
         .r16g16b16a16_float => .rgba16_float,
         .r32g32b32a32_float => .rgba32_float,
@@ -1201,6 +1642,8 @@ fn toSdlVertexFormat(fmt: types.VertexFormat) c.GPUVertexElementFormat {
         .float3 => .float3,
         .float4 => .float4,
         .uint => .uint,
+        .uint4 => .uint4,
+        .ushort4 => .ushort4,
         .ubyte4_norm => .ubyte4_norm,
     };
 }
@@ -1359,4 +1802,12 @@ test "Sdl3Device FenceQueue maintains strict FIFO oldest-wait, wrap-around order
         try std.testing.expectEqual(exp, q.popOldest().?.fence);
     }
     try std.testing.expect(q.isEmpty());
+}
+
+test "Sdl3Device texture format mapping round-trips every TextureFormat" {
+    inline for (@typeInfo(types.TextureFormat).@"enum".field_values) |val| {
+        const fmt: types.TextureFormat = @enumFromInt(val);
+        const sdl_fmt = toSdlTextureFormat(fmt);
+        try std.testing.expectEqual(fmt, fromSdlTextureFormat(sdl_fmt));
+    }
 }

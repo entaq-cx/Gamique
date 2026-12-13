@@ -1,0 +1,417 @@
+//! WAV audio decoding/encoding, procedural test tone synthesis, and chunked streaming.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const core = @import("gamique_core");
+const ring_buffer = @import("ring_buffer.zig");
+
+pub const AudioClip = struct {
+    samples: []f32, // Interleaved f32 in [-1.0, 1.0]
+    sample_rate: u32,
+    channels: u8,
+    frame_count: usize,
+
+    pub fn durationSeconds(self: *const AudioClip) f64 {
+        if (self.sample_rate == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.frame_count)) / @as(f64, @floatFromInt(self.sample_rate));
+    }
+
+    pub fn deinit(self: *AudioClip, gpa: Allocator) void {
+        if (self.samples.len > 0) gpa.free(self.samples);
+        self.samples = &.{};
+        self.frame_count = 0;
+    }
+};
+
+pub const WavHeaderInfo = struct {
+    audio_format: u16, // 1 = PCM, 3 = IEEE float
+    channels: u8,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data_offset: usize,
+    data_size: usize,
+    frame_count: usize,
+};
+
+pub fn parseWavHeader(bytes: []const u8) !WavHeaderInfo {
+    if (bytes.len < 44) return error.InvalidWav;
+    if (!std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WAVE")) {
+        return error.InvalidWav;
+    }
+
+    var offset: usize = 12;
+    var found_fmt = false;
+    var audio_format: u16 = 0;
+    var channels: u16 = 0;
+    var sample_rate: u32 = 0;
+    var bits_per_sample: u16 = 0;
+
+    while (offset + 8 <= bytes.len) {
+        const chunk_id = bytes[offset .. offset + 4];
+        const chunk_size = std.mem.readInt(u32, bytes[offset + 4 ..][0..4], .little);
+        const body_start = offset + 8;
+        const body_end = @min(bytes.len, body_start + @as(usize, chunk_size));
+
+        if (std.mem.eql(u8, chunk_id, "fmt ")) {
+            if (body_end - body_start < 16) return error.InvalidWav;
+            audio_format = std.mem.readInt(u16, bytes[body_start..][0..2], .little);
+            channels = std.mem.readInt(u16, bytes[body_start + 2 ..][0..2], .little);
+            sample_rate = std.mem.readInt(u32, bytes[body_start + 4 ..][0..4], .little);
+            bits_per_sample = std.mem.readInt(u16, bytes[body_start + 14 ..][0..2], .little);
+            found_fmt = true;
+        } else if (std.mem.eql(u8, chunk_id, "data")) {
+            if (!found_fmt) return error.InvalidWav;
+            if (channels == 0 or channels > 8 or sample_rate == 0) return error.UnsupportedWavFormat;
+            const valid_fmt = switch (audio_format) {
+                1 => bits_per_sample == 8 or bits_per_sample == 16 or bits_per_sample == 24 or bits_per_sample == 32,
+                3 => bits_per_sample == 32,
+                else => false,
+            };
+            if (!valid_fmt) return error.UnsupportedWavFormat;
+
+            const bytes_per_sample = @as(usize, bits_per_sample) / 8;
+            const frame_bytes = bytes_per_sample * @as(usize, channels);
+            const avail_data = body_end - body_start;
+            const frame_count = avail_data / frame_bytes;
+            return .{
+                .audio_format = audio_format,
+                .channels = @intCast(channels),
+                .sample_rate = sample_rate,
+                .bits_per_sample = bits_per_sample,
+                .data_offset = body_start,
+                .data_size = frame_count * frame_bytes,
+                .frame_count = frame_count,
+            };
+        }
+
+        // RIFF chunks are word-aligned (even byte padded)
+        const padded_size = @as(usize, chunk_size) + (@as(usize, chunk_size) & 1);
+        offset = body_start + padded_size;
+    }
+
+    return error.InvalidWav;
+}
+
+/// Decodes PCM (8/16/24/32-bit) or IEEE float (32-bit) WAV bytes into interleaved `f32` samples.
+pub fn decodeWav(gpa: Allocator, bytes: []const u8) !AudioClip {
+    const info = try parseWavHeader(bytes);
+    const total_samples = info.frame_count * @as(usize, info.channels);
+    const samples = try gpa.alloc(f32, total_samples);
+    errdefer gpa.free(samples);
+
+    decodePcmSamples(info.audio_format, info.bits_per_sample, bytes[info.data_offset .. info.data_offset + info.data_size], samples);
+
+    return .{
+        .samples = samples,
+        .sample_rate = info.sample_rate,
+        .channels = info.channels,
+        .frame_count = info.frame_count,
+    };
+}
+
+pub fn decodePcmSamples(audio_format: u16, bits_per_sample: u16, raw: []const u8, out: []f32) void {
+    switch (audio_format) {
+        1 => switch (bits_per_sample) {
+            8 => {
+                for (out, 0..) |*dst, i| {
+                    const u: f32 = @floatFromInt(raw[i]);
+                    dst.* = (u - 128.0) / 128.0;
+                }
+            },
+            16 => {
+                for (out, 0..) |*dst, i| {
+                    const s = std.mem.readInt(i16, raw[i * 2 ..][0..2], .little);
+                    dst.* = @as(f32, @floatFromInt(s)) / 32768.0;
+                }
+            },
+            24 => {
+                for (out, 0..) |*dst, i| {
+                    const b0: u32 = raw[i * 3];
+                    const b1: u32 = raw[i * 3 + 1];
+                    const b2: u32 = raw[i * 3 + 2];
+                    var v: u32 = b0 | (b1 << 8) | (b2 << 16);
+                    if ((b2 & 0x80) != 0) v |= 0xFF00_0000;
+                    const s: i32 = @bitCast(v);
+                    dst.* = @as(f32, @floatFromInt(s)) / 8388608.0;
+                }
+            },
+            32 => {
+                for (out, 0..) |*dst, i| {
+                    const s = std.mem.readInt(i32, raw[i * 4 ..][0..4], .little);
+                    dst.* = @floatCast(@as(f64, @floatFromInt(s)) / 2147483648.0);
+                }
+            },
+            else => unreachable,
+        },
+        3 => {
+            for (out, 0..) |*dst, i| {
+                const bits = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+                dst.* = @bitCast(bits);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+/// Encodes interleaved `f32` samples as a standard 16-bit PCM WAV file.
+pub fn encodeWavPcm16(gpa: Allocator, samples: []const f32, sample_rate: u32, channels: u8) ![]u8 {
+    if (channels == 0 or sample_rate == 0) return error.InvalidArgument;
+    const data_size: u32 = @intCast(samples.len * 2);
+    const riff_size: u32 = 36 + data_size;
+    const out = try gpa.alloc(u8, 44 + data_size);
+
+    @memcpy(out[0..4], "RIFF");
+    std.mem.writeInt(u32, out[4..8], riff_size, .little);
+    @memcpy(out[8..12], "WAVE");
+    @memcpy(out[12..16], "fmt ");
+    std.mem.writeInt(u32, out[16..20], 16, .little);
+    std.mem.writeInt(u16, out[20..22], 1, .little); // PCM
+    std.mem.writeInt(u16, out[22..24], channels, .little);
+    std.mem.writeInt(u32, out[24..28], sample_rate, .little);
+    const byte_rate: u32 = sample_rate * @as(u32, channels) * 2;
+    const block_align: u16 = @as(u16, channels) * 2;
+    std.mem.writeInt(u32, out[28..32], byte_rate, .little);
+    std.mem.writeInt(u16, out[32..34], block_align, .little);
+    std.mem.writeInt(u16, out[34..36], 16, .little);
+    @memcpy(out[36..40], "data");
+    std.mem.writeInt(u32, out[40..44], data_size, .little);
+
+    for (samples, 0..) |s, i| {
+        const clamped = std.math.clamp(s, -1.0, 1.0);
+        const scaled = std.math.clamp(clamped * 32767.0, -32768.0, 32767.0);
+        const pcm: i16 = @intFromFloat(@round(scaled));
+        std.mem.writeInt(i16, out[44 + i * 2 ..][0..2], pcm, .little);
+    }
+
+    return out;
+}
+
+pub fn generateSine(gpa: Allocator, freq_hz: f32, duration_s: f32, sample_rate: u32, amplitude: f32) !AudioClip {
+    const frame_count: usize = @max(1, @as(usize, @intFromFloat(@round(duration_s * @as(f32, @floatFromInt(sample_rate))))));
+    const samples = try gpa.alloc(f32, frame_count);
+    const sr_f: f32 = @floatFromInt(sample_rate);
+    for (samples, 0..) |*s, i| {
+        const t = @as(f32, @floatFromInt(i)) / sr_f;
+        s.* = amplitude * @sin(2.0 * std.math.pi * freq_hz * t);
+    }
+    return .{
+        .samples = samples,
+        .sample_rate = sample_rate,
+        .channels = 1,
+        .frame_count = frame_count,
+    };
+}
+
+pub fn generateSquare(gpa: Allocator, freq_hz: f32, duration_s: f32, sample_rate: u32, amplitude: f32) !AudioClip {
+    const frame_count: usize = @max(1, @as(usize, @intFromFloat(@round(duration_s * @as(f32, @floatFromInt(sample_rate))))));
+    const samples = try gpa.alloc(f32, frame_count);
+    const sr_f: f32 = @floatFromInt(sample_rate);
+    for (samples, 0..) |*s, i| {
+        const t = @as(f32, @floatFromInt(i)) / sr_f;
+        const phase = @mod(t * freq_hz, 1.0);
+        s.* = if (phase < 0.5) amplitude else -amplitude;
+    }
+    return .{
+        .samples = samples,
+        .sample_rate = sample_rate,
+        .channels = 1,
+        .frame_count = frame_count,
+    };
+}
+
+/// Chunked streaming WAV decoder pushing interleaved stereo `f32` samples into
+/// a lock-free `SpscRingBuffer` for real-time music playback.
+pub const StreamRing = ring_buffer.SpscRingBuffer(f32, 32_768);
+
+pub const AudioStreamSource = struct {
+    pub const chunk_frames: usize = 1024;
+
+    gpa: Allocator,
+    io: core.Io,
+    ring: *StreamRing,
+    file: ?std.Io.File = null,
+    owned_bytes: ?[]u8 = null,
+    info: WavHeaderInfo,
+    cursor_frame: usize = 0,
+    looping: bool = true,
+    finished: std.atomic.Value(bool) = .init(false),
+    scratch_raw: []u8,
+    scratch_f32: []f32,
+    scratch_stereo: []f32,
+
+    pub fn openFile(gpa: Allocator, io: core.Io, path: []const u8, looping: bool) !*AudioStreamSource {
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+
+        // Read header prefix (first 4 KiB covers typical WAV headers + metadata chunks).
+        var hdr_buf: [4096]u8 = undefined;
+        const n = try file.readPositionalAll(io, &hdr_buf, 0);
+        const info = try parseWavHeader(hdr_buf[0..n]);
+
+        const bytes_per_frame = (@as(usize, info.bits_per_sample) / 8) * @as(usize, info.channels);
+        const scratch_raw = try gpa.alloc(u8, chunk_frames * bytes_per_frame);
+        errdefer gpa.free(scratch_raw);
+        const scratch_f32 = try gpa.alloc(f32, chunk_frames * @as(usize, info.channels));
+        errdefer gpa.free(scratch_f32);
+        const scratch_stereo = try gpa.alloc(f32, chunk_frames * 2);
+        errdefer gpa.free(scratch_stereo);
+
+        const ring = try gpa.create(StreamRing);
+        ring.* = StreamRing.init();
+        errdefer gpa.destroy(ring);
+
+        const self = try gpa.create(AudioStreamSource);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .ring = ring,
+            .file = file,
+            .info = info,
+            .looping = looping,
+            .scratch_raw = scratch_raw,
+            .scratch_f32 = scratch_f32,
+            .scratch_stereo = scratch_stereo,
+        };
+        try self.refill();
+        return self;
+    }
+
+    pub fn fromWavBytes(gpa: Allocator, io: core.Io, wav_bytes: []const u8, looping: bool) !*AudioStreamSource {
+        const owned = try gpa.dupe(u8, wav_bytes);
+        errdefer gpa.free(owned);
+        const info = try parseWavHeader(owned);
+
+        const bytes_per_frame = (@as(usize, info.bits_per_sample) / 8) * @as(usize, info.channels);
+        const scratch_raw = try gpa.alloc(u8, chunk_frames * bytes_per_frame);
+        errdefer gpa.free(scratch_raw);
+        const scratch_f32 = try gpa.alloc(f32, chunk_frames * @as(usize, info.channels));
+        errdefer gpa.free(scratch_f32);
+        const scratch_stereo = try gpa.alloc(f32, chunk_frames * 2);
+        errdefer gpa.free(scratch_stereo);
+
+        const ring = try gpa.create(StreamRing);
+        ring.* = StreamRing.init();
+        errdefer gpa.destroy(ring);
+
+        const self = try gpa.create(AudioStreamSource);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .ring = ring,
+            .owned_bytes = owned,
+            .info = info,
+            .looping = looping,
+            .scratch_raw = scratch_raw,
+            .scratch_f32 = scratch_f32,
+            .scratch_stereo = scratch_stereo,
+        };
+        try self.refill();
+        return self;
+    }
+
+    pub fn deinit(self: *AudioStreamSource) void {
+        if (self.file) |f| f.close(self.io);
+        if (self.owned_bytes) |b| self.gpa.free(b);
+        self.gpa.free(self.scratch_raw);
+        self.gpa.free(self.scratch_f32);
+        self.gpa.free(self.scratch_stereo);
+        self.gpa.destroy(self.ring);
+        self.gpa.destroy(self);
+    }
+
+    pub fn seekFrame(self: *AudioStreamSource, frame: usize) void {
+        self.cursor_frame = @min(frame, self.info.frame_count);
+        self.finished.store(false, .release);
+        self.ring.clear();
+    }
+
+    /// Refills the lock-free ring buffer from the IO thread / main game loop.
+    /// Never called on the real-time audio callback thread.
+    pub fn refill(self: *AudioStreamSource) !void {
+        if (self.info.frame_count == 0) {
+            self.finished.store(true, .release);
+            return;
+        }
+        const bytes_per_frame = (@as(usize, self.info.bits_per_sample) / 8) * @as(usize, self.info.channels);
+
+        while (self.ring.availableWrite() >= chunk_frames * 2) {
+            if (self.cursor_frame >= self.info.frame_count) {
+                if (self.looping) {
+                    self.cursor_frame = 0;
+                } else {
+                    self.finished.store(true, .release);
+                    break;
+                }
+            }
+
+            const remaining_frames = self.info.frame_count - self.cursor_frame;
+            const n_frames = @min(chunk_frames, remaining_frames);
+            const byte_off = self.info.data_offset + self.cursor_frame * bytes_per_frame;
+            const byte_len = n_frames * bytes_per_frame;
+
+            const raw_slice: []const u8 = if (self.file) |f| blk: {
+                const got = try f.readPositionalAll(self.io, self.scratch_raw[0..byte_len], @intCast(byte_off));
+                if (got < byte_len) {
+                    self.cursor_frame = self.info.frame_count;
+                    if (!self.looping) self.finished.store(true, .release);
+                    break :blk self.scratch_raw[0..got];
+                }
+                break :blk self.scratch_raw[0..byte_len];
+            } else if (self.owned_bytes) |mem|
+                mem[byte_off .. byte_off + byte_len]
+            else
+                break;
+
+            const decoded_frames = raw_slice.len / bytes_per_frame;
+            if (decoded_frames == 0) break;
+
+            const sample_count = decoded_frames * @as(usize, self.info.channels);
+            decodePcmSamples(self.info.audio_format, self.info.bits_per_sample, raw_slice[0 .. decoded_frames * bytes_per_frame], self.scratch_f32[0..sample_count]);
+
+            // Convert to interleaved stereo
+            const stereo_samples = self.scratch_stereo[0 .. decoded_frames * 2];
+            switch (self.info.channels) {
+                1 => {
+                    for (0..decoded_frames) |i| {
+                        const m = self.scratch_f32[i];
+                        stereo_samples[i * 2] = m;
+                        stereo_samples[i * 2 + 1] = m;
+                    }
+                },
+                else => {
+                    const ch: usize = self.info.channels;
+                    for (0..decoded_frames) |i| {
+                        stereo_samples[i * 2] = self.scratch_f32[i * ch];
+                        stereo_samples[i * 2 + 1] = self.scratch_f32[i * ch + 1];
+                    }
+                },
+            }
+
+            _ = self.ring.pushSlice(stereo_samples);
+            self.cursor_frame += decoded_frames;
+        }
+    }
+};
+
+test "WAV encode/decode round-trip and chunked streaming source work accurately" {
+    var clip = try generateSine(std.testing.allocator, 440.0, 0.05, 48_000, 0.5);
+    defer clip.deinit(std.testing.allocator);
+
+    const wav_bytes = try encodeWavPcm16(std.testing.allocator, clip.samples, clip.sample_rate, clip.channels);
+    defer std.testing.allocator.free(wav_bytes);
+
+    var decoded = try decodeWav(std.testing.allocator, wav_bytes);
+    defer decoded.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(clip.sample_rate, decoded.sample_rate);
+    try std.testing.expectEqual(clip.channels, decoded.channels);
+    try std.testing.expectEqual(clip.frame_count, decoded.frame_count);
+    for (clip.samples, decoded.samples) |expected, actual| {
+        try std.testing.expectApproxEqAbs(expected, actual, 2e-4);
+    }
+
+    // Stream source from WAV bytes
+    var stream = try AudioStreamSource.fromWavBytes(std.testing.allocator, std.testing.io, wav_bytes, false);
+    defer stream.deinit();
+    try std.testing.expect(stream.ring.availableRead() >= clip.frame_count * 2);
+}

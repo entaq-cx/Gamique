@@ -32,12 +32,41 @@ const BodyState = struct {
     user_data: u64 = 0,
 };
 
+const StoredGeometry = union(enum) {
+    circle: struct {
+        center: Vec2,
+        radius: f32,
+    },
+    box: struct {
+        half_width: f32,
+        half_height: f32,
+        center: Vec2,
+        rotation: f32,
+    },
+    capsule: struct {
+        center1: Vec2,
+        center2: Vec2,
+        radius: f32,
+    },
+    segment: struct {
+        point1: Vec2,
+        point2: Vec2,
+    },
+    polygon: struct {
+        verts: [types.max_polygon_vertices]Vec2,
+        count: usize,
+        radius: f32,
+
+        inline fn vertices(self: *const @This()) []const Vec2 {
+            return self.verts[0..self.count];
+        }
+    },
+};
+
 const ShapeState = struct {
     handle: types.ShapeHandle = .invalid,
     body: types.BodyHandle,
-    geometry: types.ShapeGeometry,
-    poly_verts: [types.max_polygon_vertices]Vec2 = undefined,
-    poly_count: usize = 0,
+    geometry: StoredGeometry,
     material: types.Material,
     filter: types.Filter,
     is_sensor: bool,
@@ -183,9 +212,36 @@ pub const BuiltinWorld = struct {
 
     pub fn addShape(self: *BuiltinWorld, body: types.BodyHandle, desc: types.ShapeDesc) !types.ShapeHandle {
         if (!self.bodies.isValid(body)) return error.InvalidHandle;
-        var st: ShapeState = .{
+        const stored_geom: StoredGeometry = switch (desc.geometry) {
+            .circle => |cir| .{ .circle = .{ .center = cir.center, .radius = cir.radius } },
+            .box => |bx| .{ .box = .{
+                .half_width = bx.half_width,
+                .half_height = bx.half_height,
+                .center = bx.center,
+                .rotation = bx.rotation,
+            } },
+            .capsule => |cap| .{ .capsule = .{
+                .center1 = cap.center1,
+                .center2 = cap.center2,
+                .radius = cap.radius,
+            } },
+            .segment => |seg| .{ .segment = .{ .point1 = seg.point1, .point2 = seg.point2 } },
+            .polygon => |pg| blk: {
+                if (pg.vertices.len < 3 or pg.vertices.len > types.max_polygon_vertices) {
+                    return error.InvalidPolygon;
+                }
+                var verts: [types.max_polygon_vertices]Vec2 = undefined;
+                @memcpy(verts[0..pg.vertices.len], pg.vertices);
+                break :blk .{ .polygon = .{
+                    .verts = verts,
+                    .count = pg.vertices.len,
+                    .radius = pg.radius,
+                } };
+            },
+        };
+        const st: ShapeState = .{
             .body = body,
-            .geometry = desc.geometry,
+            .geometry = stored_geom,
             .material = desc.material,
             .filter = desc.filter,
             .is_sensor = desc.is_sensor,
@@ -193,25 +249,8 @@ pub const BuiltinWorld = struct {
             .enable_sensor_events = desc.enable_sensor_events,
             .user_data = desc.user_data,
         };
-        if (desc.geometry == .polygon) {
-            const verts = desc.geometry.polygon.vertices;
-            if (verts.len < 3 or verts.len > types.max_polygon_vertices) return error.InvalidPolygon;
-            for (verts, 0..) |v, i| st.poly_verts[i] = v;
-            st.poly_count = verts.len;
-            st.geometry = .{ .polygon = .{
-                .vertices = st.poly_verts[0..st.poly_count],
-                .radius = desc.geometry.polygon.radius,
-            } };
-        }
         const h = try self.shapes.insert(self.gpa, st);
-        const inserted = self.shapes.get(h).?;
-        inserted.handle = h;
-        if (inserted.geometry == .polygon) {
-            inserted.geometry = .{ .polygon = .{
-                .vertices = inserted.poly_verts[0..inserted.poly_count],
-                .radius = desc.geometry.polygon.radius,
-            } };
-        }
+        self.shapes.get(h).?.handle = h;
         self.recomputeBodyMass(body);
         return h;
     }
@@ -315,7 +354,7 @@ pub const BuiltinWorld = struct {
             const s = &slot.value;
             if ((s.filter.category_bits & mask_bits) == 0) continue;
             const b = self.bodies.getConst(s.body) orelse continue;
-            if (raycastShape(b.*, s.*, origin, translation)) |hit| {
+            if (raycastShape(b.*, s, origin, translation)) |hit| {
                 if (best == null or hit.fraction < best.?.fraction) {
                     best = hit;
                 }
@@ -338,7 +377,7 @@ pub const BuiltinWorld = struct {
             const s = &slot.value;
             if ((s.filter.category_bits & mask_bits) == 0) continue;
             const b = self.bodies.getConst(s.body) orelse continue;
-            if (raycastShape(b.*, s.*, origin, translation)) |hit| {
+            if (raycastShape(b.*, s, origin, translation)) |hit| {
                 try hits.append(gpa, hit);
             }
         }
@@ -364,7 +403,7 @@ pub const BuiltinWorld = struct {
             const s = &slot.value;
             if ((s.filter.category_bits & mask_bits) == 0) continue;
             const b = self.bodies.getConst(s.body) orelse continue;
-            const bounds = shapeAabb(b.*, s.*);
+            const bounds = shapeAabb(b.*, s);
             if (bounds.min.x <= upper.x and bounds.max.x >= lower.x and
                 bounds.min.y <= upper.y and bounds.max.y >= lower.y)
             {
@@ -387,7 +426,7 @@ pub const BuiltinWorld = struct {
             const s = &slot.value;
             if ((s.filter.category_bits & mask_bits) == 0) continue;
             const b = self.bodies.getConst(s.body) orelse continue;
-            if (pointInShape(b.*, s.*, point)) {
+            if (pointInShape(b.*, s, point)) {
                 try hits.append(gpa, .{ .shape = s.handle, .body = s.body, .user_data = s.user_data });
             }
         }
@@ -431,9 +470,9 @@ pub const BuiltinWorld = struct {
         }
         var total_mass: f32 = 0.0;
         var total_inertia: f32 = 0.0;
-        for (self.shapes.slots.items) |slot| {
+        for (self.shapes.slots.items) |*slot| {
             if (!slot.occupied or !slot.value.body.eql(body_h)) continue;
-            const s = slot.value;
+            const s = &slot.value;
             const d = @max(s.material.density, 0.001);
             switch (s.geometry) {
                 .circle => |cir| {
@@ -458,11 +497,12 @@ pub const BuiltinWorld = struct {
                     total_mass += 1.0 * d;
                     total_inertia += 0.5 * d;
                 },
-                .polygon => |pg| {
+                .polygon => |*pg| {
+                    const verts = pg.vertices();
                     var area: f32 = 0.0;
-                    for (0..pg.vertices.len) |i| {
-                        const v0 = pg.vertices[i];
-                        const v1 = pg.vertices[(i + 1) % pg.vertices.len];
+                    for (0..verts.len) |i| {
+                        const v0 = verts[i];
+                        const v1 = verts[(i + 1) % verts.len];
                         area += 0.5 * v0.cross(v1);
                     }
                     const m = @max(@abs(area), 0.01) * d;
@@ -621,7 +661,7 @@ pub const BuiltinWorld = struct {
                 const bb = self.bodies.get(sb.body) orelse continue;
                 if (ba.body_type == .static and bb.body_type == .static) continue;
 
-                const col = collideShapes(ba.*, sa.*, bb.*, sb.*) orelse continue;
+                const col = collideShapes(ba.*, sa, bb.*, sb) orelse continue;
                 const key: PairKey = .{ .a = sa.handle.toU64(), .b = sb.handle.toU64() };
 
                 if (sa.is_sensor or sb.is_sensor) {
@@ -796,7 +836,7 @@ const ProxyShape = union(enum) {
     aabb: struct { min: Vec2, max: Vec2 },
 };
 
-fn toProxy(b: BodyState, s: ShapeState) ProxyShape {
+fn toProxy(b: BodyState, s: *const ShapeState) ProxyShape {
     switch (s.geometry) {
         .circle => |cir| return .{ .circle = .{ .c = worldPoint(b, cir.center), .r = cir.radius } },
         .box => |bx| {
@@ -824,10 +864,11 @@ fn toProxy(b: BodyState, s: ShapeState) ProxyShape {
                 .max = Vec2.init(@max(p1.x, p2.x) + 0.01, @max(p1.y, p2.y) + 0.01),
             } };
         },
-        .polygon => |pg| {
-            var min_v = worldPoint(b, pg.vertices[0]);
+        .polygon => |*pg| {
+            const verts = pg.vertices();
+            var min_v = worldPoint(b, verts[0]);
             var max_v = min_v;
-            for (pg.vertices[1..]) |v| {
+            for (verts[1..]) |v| {
                 const w = worldPoint(b, v);
                 min_v = Vec2.init(@min(min_v.x, w.x), @min(min_v.y, w.y));
                 max_v = Vec2.init(@max(max_v.x, w.x), @max(max_v.y, w.y));
@@ -840,14 +881,14 @@ fn toProxy(b: BodyState, s: ShapeState) ProxyShape {
     }
 }
 
-fn shapeAabb(b: BodyState, s: ShapeState) struct { min: Vec2, max: Vec2 } {
+fn shapeAabb(b: BodyState, s: *const ShapeState) struct { min: Vec2, max: Vec2 } {
     return switch (toProxy(b, s)) {
         .circle => |c| .{ .min = c.c.sub(Vec2.splat(c.r)), .max = c.c.add(Vec2.splat(c.r)) },
         .aabb => |a| .{ .min = a.min, .max = a.max },
     };
 }
 
-fn pointInShape(b: BodyState, s: ShapeState, pt: Vec2) bool {
+fn pointInShape(b: BodyState, s: *const ShapeState, pt: Vec2) bool {
     return switch (toProxy(b, s)) {
         .circle => |c| pt.sub(c.c).lengthSq() <= c.r * c.r,
         .aabb => |a| pt.x >= a.min.x and pt.x <= a.max.x and pt.y >= a.min.y and pt.y <= a.max.y,
@@ -859,7 +900,7 @@ const CollisionInfo = struct {
     depth: f32,
 };
 
-fn collideShapes(ba: BodyState, sa: ShapeState, bb: BodyState, sb: ShapeState) ?CollisionInfo {
+fn collideShapes(ba: BodyState, sa: *const ShapeState, bb: BodyState, sb: *const ShapeState) ?CollisionInfo {
     const pa = toProxy(ba, sa);
     const pb = toProxy(bb, sb);
     switch (pa) {
@@ -922,7 +963,7 @@ fn collideCircleAabb(c: Vec2, r: f32, bmin: Vec2, bmax: Vec2) ?CollisionInfo {
     return .{ .normal = Vec2.init(0.0, -1.0), .depth = r + dt };
 }
 
-fn raycastShape(b: BodyState, s: ShapeState, origin: Vec2, translation: Vec2) ?types.RayCastHit2D {
+fn raycastShape(b: BodyState, s: *const ShapeState, origin: Vec2, translation: Vec2) ?types.RayCastHit2D {
     switch (toProxy(b, s)) {
         .circle => |cir| {
             const f = origin.sub(cir.c);

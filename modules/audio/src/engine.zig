@@ -46,12 +46,19 @@ pub const SpatialPlayOptions = struct {
 
 const RetiredClip = struct {
     clip: clip_mod.AudioClip,
-    stop_seq: u64,
+    clip_id: u64,
+    stop_seq: ?u64,
 };
 
 const ActiveStreamEntry = struct {
     handle: mixer_mod.StreamHandle,
     source: *clip_mod.AudioStreamSource,
+};
+
+const RetiredStream = struct {
+    handle: mixer_mod.StreamHandle,
+    source: *clip_mod.AudioStreamSource,
+    stop_seq: ?u64,
 };
 
 pub const AudioEngine = struct {
@@ -62,6 +69,7 @@ pub const AudioEngine = struct {
     clips: core.HandlePool(mixer_mod.ClipTag, clip_mod.AudioClip) = .{},
     retired_clips: std.ArrayList(RetiredClip) = .empty,
     streams: std.ArrayList(ActiveStreamEntry) = .empty,
+    retired_streams: std.ArrayList(RetiredStream) = .empty,
     bus_params: [dsp.max_buses]dsp.BusParams = @splat(.{}),
 
     pub fn init(gpa: Allocator, io: core.Io, config: AudioConfig) !AudioEngine {
@@ -91,6 +99,11 @@ pub const AudioEngine = struct {
         }
         self.streams.deinit(self.gpa);
 
+        for (self.retired_streams.items) |rs| {
+            rs.source.deinit();
+        }
+        self.retired_streams.deinit(self.gpa);
+
         for (self.retired_clips.items) |*rc| {
             rc.clip.deinit(self.gpa);
         }
@@ -105,26 +118,64 @@ pub const AudioEngine = struct {
         self.mixer.deinit();
     }
 
-    /// Pumps streaming music refills and safely reclaims retired clip memory.
+    /// Pumps streaming music refills and safely reclaims retired clip and stream memory.
     pub fn update(self: *AudioEngine) void {
-        for (self.streams.items) |entry| {
+        var si: usize = 0;
+        while (si < self.streams.items.len) {
+            const entry = self.streams.items[si];
+            if (entry.source.mixer_done.load(.acquire)) {
+                const finished = self.streams.swapRemove(si);
+                self.retired_streams.appendAssumeCapacity(.{
+                    .handle = finished.handle,
+                    .source = finished.source,
+                    .stop_seq = 0,
+                });
+                continue;
+            }
             entry.source.refill() catch |err| {
                 core.log.audio.warn("audio stream refill error: {t}", .{err});
             };
+            si += 1;
         }
 
-        // Reclaim retired clips once mixer processed `stop_clip_voices` and is not inside `mixBlock`.
+        // Retry stopping voices/streams for any retired entries whose stop command was dropped.
+        for (self.retired_clips.items) |*rc| {
+            if (rc.stop_seq == null) {
+                rc.stop_seq = self.mixer.pushCommand(.{ .stop_clip_voices = rc.clip_id });
+            }
+        }
+        for (self.retired_streams.items) |*rs| {
+            if (rs.stop_seq == null) {
+                rs.stop_seq = self.mixer.pushCommand(.{ .stop_stream = rs.handle });
+            }
+        }
+
+        // Reclaim retired clips and streams once the mixer processed their stop commands and is outside `mixBlock`.
         const proc_seq = self.mixer.processed_cmd_seq.load(.acquire);
         const epoch = self.mixer.mix_epoch.load(.acquire);
         if ((epoch & 1) == 0) {
             var i: usize = 0;
             while (i < self.retired_clips.items.len) {
-                if (proc_seq >= self.retired_clips.items[i].stop_seq) {
-                    var rc = self.retired_clips.swapRemove(i);
-                    rc.clip.deinit(self.gpa);
-                } else {
-                    i += 1;
+                if (self.retired_clips.items[i].stop_seq) |stop_seq| {
+                    if (proc_seq >= stop_seq) {
+                        var rc = self.retired_clips.swapRemove(i);
+                        rc.clip.deinit(self.gpa);
+                        continue;
+                    }
                 }
+                i += 1;
+            }
+
+            var j: usize = 0;
+            while (j < self.retired_streams.items.len) {
+                if (self.retired_streams.items[j].stop_seq) |stop_seq| {
+                    if (proc_seq >= stop_seq) {
+                        const rs = self.retired_streams.swapRemove(j);
+                        rs.source.deinit();
+                        continue;
+                    }
+                }
+                j += 1;
             }
         }
     }
@@ -137,6 +188,10 @@ pub const AudioEngine = struct {
     }
 
     pub fn registerClip(self: *AudioEngine, clip: clip_mod.AudioClip) !mixer_mod.ClipHandle {
+        if (clip.channels == 0 or clip.sample_rate == 0) return error.InvalidClip;
+        const required_samples = std.math.mul(usize, clip.frame_count, @as(usize, clip.channels)) catch return error.InvalidClip;
+        if (clip.samples.len < required_samples) return error.InvalidClip;
+        try self.retired_clips.ensureTotalCapacity(self.gpa, self.clips.count() + self.retired_clips.items.len + 1);
         return try self.clips.insert(self.gpa, clip);
     }
 
@@ -156,14 +211,13 @@ pub const AudioEngine = struct {
 
     pub fn destroyClip(self: *AudioEngine, handle: mixer_mod.ClipHandle) void {
         const removed = self.clips.remove(self.gpa, handle) orelse return;
-        const stop_seq = self.mixer.pushCommand(.{ .stop_clip_voices = handle.toU64() });
-        self.retired_clips.append(self.gpa, .{
+        const clip_id = handle.toU64();
+        const stop_seq = self.mixer.pushCommand(.{ .stop_clip_voices = clip_id });
+        self.retired_clips.appendAssumeCapacity(.{
             .clip = removed,
+            .clip_id = clip_id,
             .stop_seq = stop_seq,
-        }) catch {
-            var copy = removed;
-            copy.deinit(self.gpa);
-        };
+        });
     }
 
     pub fn playSfx(self: *AudioEngine, clip_h: mixer_mod.ClipHandle, opts: SfxPlayOptions) !mixer_mod.VoiceHandle {
@@ -293,9 +347,12 @@ pub const AudioEngine = struct {
         gain: f32,
         bus: dsp.BusId,
     ) !mixer_mod.StreamHandle {
+        try self.retired_streams.ensureTotalCapacity(self.gpa, self.streams.items.len + self.retired_streams.items.len + 1);
+        try self.streams.ensureUnusedCapacity(self.gpa, 1);
+
         const sh = self.mixer.allocStreamHandle();
-        try self.streams.append(self.gpa, .{ .handle = sh, .source = src });
-        _ = self.mixer.pushCommand(.{
+        src.attached = true;
+        const attach_seq = self.mixer.pushCommand(.{
             .attach_stream = .{
                 .handle = sh,
                 .desc = .{
@@ -303,11 +360,34 @@ pub const AudioEngine = struct {
                     .ring = src.ring,
                     .sample_rate = src.info.sample_rate,
                     .finished_flag = &src.finished,
+                    .flush_requested = &src.flush_requested,
+                    .flush_acked = &src.flush_acked,
+                    .mixer_done = &src.mixer_done,
                     .bus = bus,
                     .gain = gain,
                 },
             },
-        });
+        }) orelse {
+            src.attached = false;
+            return error.CommandQueueFull;
+        };
+
+        // If the mixer stream slot wrapped past `max_streams`, retire the displaced entry safely.
+        var i: usize = 0;
+        while (i < self.streams.items.len) {
+            if (self.streams.items[i].handle.index == sh.index) {
+                const displaced = self.streams.swapRemove(i);
+                self.retired_streams.appendAssumeCapacity(.{
+                    .handle = displaced.handle,
+                    .source = displaced.source,
+                    .stop_seq = attach_seq,
+                });
+                continue;
+            }
+            i += 1;
+        }
+
+        self.streams.appendAssumeCapacity(.{ .handle = sh, .source = src });
         return sh;
     }
 
@@ -350,7 +430,29 @@ pub const AudioEngine = struct {
     }
 
     pub fn stopStream(self: *AudioEngine, sh: mixer_mod.StreamHandle) void {
-        _ = self.mixer.pushCommand(.{ .stop_stream = sh });
+        const stop_seq = self.mixer.pushCommand(.{ .stop_stream = sh });
+        for (self.streams.items, 0..) |entry, i| {
+            if (entry.handle.eql(sh)) {
+                const removed = self.streams.swapRemove(i);
+                self.retired_streams.appendAssumeCapacity(.{
+                    .handle = removed.handle,
+                    .source = removed.source,
+                    .stop_seq = stop_seq,
+                });
+                return;
+            }
+        }
+    }
+
+    pub fn seekStream(self: *AudioEngine, sh: mixer_mod.StreamHandle, frame: usize) void {
+        for (self.streams.items) |entry| {
+            if (entry.handle.eql(sh)) {
+                if (entry.source.mixer_done.load(.acquire)) return;
+                entry.source.seekFrame(frame);
+                _ = self.mixer.pushCommand(.{ .flush_stream = sh });
+                return;
+            }
+        }
     }
 
     pub fn pauseStream(self: *AudioEngine, sh: mixer_mod.StreamHandle, paused: bool) void {

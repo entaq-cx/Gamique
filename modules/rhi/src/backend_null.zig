@@ -38,6 +38,7 @@ const ShaderRecord = struct {
 const PipelineRecord = struct {
     topology: types.PrimitiveTopology,
     depth_test: bool,
+    enable_depth_clip: bool,
     color_target_count: u8,
     has_depth_target: bool,
 };
@@ -526,6 +527,7 @@ pub const NullDevice = struct {
         return self.pipelines.insert(self.gpa, .{
             .topology = desc.topology,
             .depth_test = desc.depth_test,
+            .enable_depth_clip = desc.enable_depth_clip,
             .color_target_count = @intCast(color_targets.len),
             .has_depth_target = desc.depth_format != null,
         }) catch types.Error.OutOfMemory;

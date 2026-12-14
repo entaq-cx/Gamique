@@ -33,60 +33,159 @@ pub const WavHeaderInfo = struct {
     frame_count: usize,
 };
 
-pub fn parseWavHeader(bytes: []const u8) !WavHeaderInfo {
-    if (bytes.len < 44) return error.InvalidWav;
+fn buildWavHeaderInfo(
+    found_fmt: bool,
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data_offset: u64,
+    chunk_size: u32,
+    total_size: u64,
+) !WavHeaderInfo {
+    if (!found_fmt) return error.InvalidWav;
+    if (channels == 0 or channels > 8 or sample_rate == 0) return error.UnsupportedWavFormat;
+    const valid_fmt = switch (audio_format) {
+        1 => bits_per_sample == 8 or bits_per_sample == 16 or bits_per_sample == 24 or bits_per_sample == 32,
+        3 => bits_per_sample == 32,
+        else => false,
+    };
+    if (!valid_fmt) return error.UnsupportedWavFormat;
+
+    const bytes_per_sample = @as(usize, bits_per_sample) / 8;
+    const frame_bytes = bytes_per_sample * @as(usize, channels);
+    const avail_data = @min(@as(u64, chunk_size), total_size -| data_offset);
+    const frame_count_u64 = avail_data / @as(u64, frame_bytes);
+    const frame_count = std.math.cast(usize, frame_count_u64) orelse return error.InvalidWav;
+    const data_offset_usize = std.math.cast(usize, data_offset) orelse return error.InvalidWav;
+    const data_size = std.math.mul(usize, frame_count, frame_bytes) catch return error.InvalidWav;
+
+    return .{
+        .audio_format = audio_format,
+        .channels = @intCast(channels),
+        .sample_rate = sample_rate,
+        .bits_per_sample = bits_per_sample,
+        .data_offset = data_offset_usize,
+        .data_size = data_size,
+        .frame_count = frame_count,
+    };
+}
+
+pub fn parseWavHeaderWithTotalSize(bytes: []const u8, total_size: u64) !WavHeaderInfo {
+    if (bytes.len < 44 or total_size < 44) return error.InvalidWav;
     if (!std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WAVE")) {
         return error.InvalidWav;
     }
 
-    var offset: usize = 12;
+    var offset: u64 = 12;
     var found_fmt = false;
     var audio_format: u16 = 0;
     var channels: u16 = 0;
     var sample_rate: u32 = 0;
     var bits_per_sample: u16 = 0;
 
-    while (offset + 8 <= bytes.len) {
-        const chunk_id = bytes[offset .. offset + 4];
-        const chunk_size = std.mem.readInt(u32, bytes[offset + 4 ..][0..4], .little);
-        const body_start = offset + 8;
-        const body_end = @min(bytes.len, body_start + @as(usize, chunk_size));
+    while (offset <= bytes.len and bytes.len - @as(usize, @intCast(offset)) >= 8) {
+        const off: usize = @intCast(offset);
+        const chunk_id = bytes[off .. off + 4];
+        const chunk_size = std.mem.readInt(u32, bytes[off + 4 ..][0..4], .little);
+        const body_start: u64 = offset + 8;
+        const body_start_usize: usize = @intCast(body_start);
 
         if (std.mem.eql(u8, chunk_id, "fmt ")) {
-            if (body_end - body_start < 16) return error.InvalidWav;
-            audio_format = std.mem.readInt(u16, bytes[body_start..][0..2], .little);
-            channels = std.mem.readInt(u16, bytes[body_start + 2 ..][0..2], .little);
-            sample_rate = std.mem.readInt(u32, bytes[body_start + 4 ..][0..4], .little);
-            bits_per_sample = std.mem.readInt(u16, bytes[body_start + 14 ..][0..2], .little);
+            if (chunk_size < 16 or bytes.len - body_start_usize < 16) return error.InvalidWav;
+            audio_format = std.mem.readInt(u16, bytes[body_start_usize..][0..2], .little);
+            channels = std.mem.readInt(u16, bytes[body_start_usize + 2 ..][0..2], .little);
+            sample_rate = std.mem.readInt(u32, bytes[body_start_usize + 4 ..][0..4], .little);
+            bits_per_sample = std.mem.readInt(u16, bytes[body_start_usize + 14 ..][0..2], .little);
             found_fmt = true;
         } else if (std.mem.eql(u8, chunk_id, "data")) {
-            if (!found_fmt) return error.InvalidWav;
-            if (channels == 0 or channels > 8 or sample_rate == 0) return error.UnsupportedWavFormat;
-            const valid_fmt = switch (audio_format) {
-                1 => bits_per_sample == 8 or bits_per_sample == 16 or bits_per_sample == 24 or bits_per_sample == 32,
-                3 => bits_per_sample == 32,
-                else => false,
-            };
-            if (!valid_fmt) return error.UnsupportedWavFormat;
-
-            const bytes_per_sample = @as(usize, bits_per_sample) / 8;
-            const frame_bytes = bytes_per_sample * @as(usize, channels);
-            const avail_data = body_end - body_start;
-            const frame_count = avail_data / frame_bytes;
-            return .{
-                .audio_format = audio_format,
-                .channels = @intCast(channels),
-                .sample_rate = sample_rate,
-                .bits_per_sample = bits_per_sample,
-                .data_offset = body_start,
-                .data_size = frame_count * frame_bytes,
-                .frame_count = frame_count,
-            };
+            return try buildWavHeaderInfo(
+                found_fmt,
+                audio_format,
+                channels,
+                sample_rate,
+                bits_per_sample,
+                body_start,
+                chunk_size,
+                total_size,
+            );
         }
 
         // RIFF chunks are word-aligned (even byte padded)
-        const padded_size = @as(usize, chunk_size) + (@as(usize, chunk_size) & 1);
-        offset = body_start + padded_size;
+        const padded_size: u64 = @as(u64, chunk_size) + (@as(u64, chunk_size) & 1);
+        offset = std.math.add(u64, body_start, padded_size) catch return error.InvalidWav;
+    }
+
+    return error.InvalidWav;
+}
+
+pub fn parseWavHeader(bytes: []const u8) !WavHeaderInfo {
+    return parseWavHeaderWithTotalSize(bytes, bytes.len);
+}
+
+pub fn parseWavHeaderFromFile(file: std.Io.File, io: core.Io) !WavHeaderInfo {
+    const st = try file.stat(io);
+    const total_size: u64 = @intCast(st.size);
+    if (total_size < 44) return error.InvalidWav;
+
+    var hdr_buf: [4096]u8 = undefined;
+    const prefix_len: usize = @intCast(@min(total_size, @as(u64, hdr_buf.len)));
+    const n = try file.readPositionalAll(io, hdr_buf[0..prefix_len], 0);
+    if (n < 12) return error.InvalidWav;
+    if (!std.mem.eql(u8, hdr_buf[0..4], "RIFF") or !std.mem.eql(u8, hdr_buf[8..12], "WAVE")) {
+        return error.InvalidWav;
+    }
+
+    var offset: u64 = 12;
+    var found_fmt = false;
+    var audio_format: u16 = 0;
+    var channels: u16 = 0;
+    var sample_rate: u32 = 0;
+    var bits_per_sample: u16 = 0;
+
+    while (offset <= total_size and total_size - offset >= 8) {
+        var chunk_hdr: [8]u8 = undefined;
+        if (offset + 8 <= n) {
+            @memcpy(&chunk_hdr, hdr_buf[@intCast(offset)..][0..8]);
+        } else {
+            const got = try file.readPositionalAll(io, &chunk_hdr, offset);
+            if (got < 8) return error.InvalidWav;
+        }
+
+        const chunk_id = chunk_hdr[0..4];
+        const chunk_size = std.mem.readInt(u32, chunk_hdr[4..8], .little);
+        const body_start: u64 = offset + 8;
+
+        if (std.mem.eql(u8, chunk_id, "fmt ")) {
+            if (chunk_size < 16 or total_size - body_start < 16) return error.InvalidWav;
+            var fmt_buf: [16]u8 = undefined;
+            if (body_start + 16 <= n) {
+                @memcpy(&fmt_buf, hdr_buf[@intCast(body_start)..][0..16]);
+            } else {
+                const got = try file.readPositionalAll(io, &fmt_buf, body_start);
+                if (got < 16) return error.InvalidWav;
+            }
+            audio_format = std.mem.readInt(u16, fmt_buf[0..2], .little);
+            channels = std.mem.readInt(u16, fmt_buf[2..4], .little);
+            sample_rate = std.mem.readInt(u32, fmt_buf[4..8], .little);
+            bits_per_sample = std.mem.readInt(u16, fmt_buf[14..16], .little);
+            found_fmt = true;
+        } else if (std.mem.eql(u8, chunk_id, "data")) {
+            return try buildWavHeaderInfo(
+                found_fmt,
+                audio_format,
+                channels,
+                sample_rate,
+                bits_per_sample,
+                body_start,
+                chunk_size,
+                total_size,
+            );
+        }
+
+        // RIFF chunks are word-aligned (even byte padded)
+        const padded_size: u64 = @as(u64, chunk_size) + (@as(u64, chunk_size) & 1);
+        offset = std.math.add(u64, body_start, padded_size) catch return error.InvalidWav;
     }
 
     return error.InvalidWav;
@@ -234,7 +333,11 @@ pub const AudioStreamSource = struct {
     info: WavHeaderInfo,
     cursor_frame: usize = 0,
     looping: bool = true,
+    attached: bool = false,
     finished: std.atomic.Value(bool) = .init(false),
+    mixer_done: std.atomic.Value(bool) = .init(false),
+    flush_requested: std.atomic.Value(u64) = .init(0),
+    flush_acked: std.atomic.Value(u64) = .init(0),
     scratch_raw: []u8,
     scratch_f32: []f32,
     scratch_stereo: []f32,
@@ -243,10 +346,7 @@ pub const AudioStreamSource = struct {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
 
-        // Read header prefix (first 4 KiB covers typical WAV headers + metadata chunks).
-        var hdr_buf: [4096]u8 = undefined;
-        const n = try file.readPositionalAll(io, &hdr_buf, 0);
-        const info = try parseWavHeader(hdr_buf[0..n]);
+        const info = try parseWavHeaderFromFile(file, io);
 
         const bytes_per_frame = (@as(usize, info.bits_per_sample) / 8) * @as(usize, info.channels);
         const scratch_raw = try gpa.alloc(u8, chunk_frames * bytes_per_frame);
@@ -261,6 +361,7 @@ pub const AudioStreamSource = struct {
         errdefer gpa.destroy(ring);
 
         const self = try gpa.create(AudioStreamSource);
+        errdefer gpa.destroy(self);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -294,6 +395,7 @@ pub const AudioStreamSource = struct {
         errdefer gpa.destroy(ring);
 
         const self = try gpa.create(AudioStreamSource);
+        errdefer gpa.destroy(self);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -322,12 +424,20 @@ pub const AudioStreamSource = struct {
     pub fn seekFrame(self: *AudioStreamSource, frame: usize) void {
         self.cursor_frame = @min(frame, self.info.frame_count);
         self.finished.store(false, .release);
-        self.ring.clear();
+        if (self.attached) {
+            const next = self.flush_requested.load(.monotonic) +% 1;
+            self.flush_requested.store(next, .release);
+        } else {
+            self.ring.clear();
+        }
     }
 
     /// Refills the lock-free ring buffer from the IO thread / main game loop.
     /// Never called on the real-time audio callback thread.
     pub fn refill(self: *AudioStreamSource) !void {
+        if (self.flush_acked.load(.acquire) != self.flush_requested.load(.monotonic)) {
+            return;
+        }
         if (self.info.frame_count == 0) {
             self.finished.store(true, .release);
             return;
@@ -414,4 +524,80 @@ test "WAV encode/decode round-trip and chunked streaming source work accurately"
     var stream = try AudioStreamSource.fromWavBytes(std.testing.allocator, std.testing.io, wav_bytes, false);
     defer stream.deinit();
     try std.testing.expect(stream.ring.availableRead() >= clip.frame_count * 2);
+}
+
+test "AudioStreamSource.openFile streams full WAV files larger than 4 KiB without truncation" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const path = ".zig-cache/test_stream_large.wav";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    // 0.25s @ 48 kHz mono 16-bit PCM = 12,000 frames = 24,000+ bytes (> 4096).
+    var clip = try generateSine(std.testing.allocator, 440.0, 0.25, 48_000, 0.5);
+    defer clip.deinit(std.testing.allocator);
+    const wav_bytes = try encodeWavPcm16(std.testing.allocator, clip.samples, clip.sample_rate, clip.channels);
+    defer std.testing.allocator.free(wav_bytes);
+    try core.compat.writeFileAll(io, path, wav_bytes);
+
+    var stream = try AudioStreamSource.openFile(std.testing.allocator, io, path, false);
+    defer stream.deinit();
+    try std.testing.expectEqual(clip.frame_count, stream.info.frame_count);
+
+    var drained = try std.testing.allocator.alloc(f32, clip.frame_count * 2);
+    defer std.testing.allocator.free(drained);
+    var got_samples: usize = 0;
+    var tmp: [1024]f32 = undefined;
+
+    while (got_samples < drained.len) {
+        try stream.refill();
+        const n = stream.ring.popSlice(&tmp);
+        if (n == 0) {
+            if (stream.finished.load(.acquire)) break;
+            continue;
+        }
+        const to_copy = @min(n, drained.len - got_samples);
+        @memcpy(drained[got_samples .. got_samples + to_copy], tmp[0..to_copy]);
+        got_samples += to_copy;
+    }
+
+    try std.testing.expectEqual(clip.frame_count * 2, got_samples);
+    try std.testing.expectApproxEqAbs(clip.samples[0], drained[0], 2e-4);
+    try std.testing.expectApproxEqAbs(clip.samples[5000], drained[5000 * 2], 2e-4);
+    try std.testing.expectApproxEqAbs(clip.samples[clip.frame_count - 1], drained[(clip.frame_count - 1) * 2], 2e-4);
+}
+
+test "AudioStreamSource.openFile handles WAV files with metadata chunks exceeding 4 KiB before data" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const path = ".zig-cache/test_stream_junk.wav";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var clip = try generateSine(std.testing.allocator, 660.0, 0.1, 48_000, 0.4);
+    defer clip.deinit(std.testing.allocator);
+    const base_wav = try encodeWavPcm16(std.testing.allocator, clip.samples, clip.sample_rate, clip.channels);
+    defer std.testing.allocator.free(base_wav);
+
+    // Insert a 6,000-byte JUNK chunk right after "WAVE" so fmt+data lie past 4 KiB.
+    const junk_size: u32 = 6000;
+    const total_len: usize = 12 + 8 + junk_size + (base_wav.len - 12);
+    const wav_with_junk = try std.testing.allocator.alloc(u8, total_len);
+    defer std.testing.allocator.free(wav_with_junk);
+
+    @memcpy(wav_with_junk[0..12], base_wav[0..12]);
+    std.mem.writeInt(u32, wav_with_junk[4..8], @intCast(total_len - 8), .little);
+    @memcpy(wav_with_junk[12..16], "JUNK");
+    std.mem.writeInt(u32, wav_with_junk[16..20], junk_size, .little);
+    @memset(wav_with_junk[20 .. 20 + junk_size], 0);
+    @memcpy(wav_with_junk[20 + junk_size ..], base_wav[12..]);
+
+    try core.compat.writeFileAll(io, path, wav_with_junk);
+
+    var stream = try AudioStreamSource.openFile(std.testing.allocator, io, path, false);
+    defer stream.deinit();
+    try std.testing.expect(stream.info.data_offset > 6000);
+    try std.testing.expectEqual(clip.frame_count, stream.info.frame_count);
+
+    var first_stereo: [2]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), stream.ring.popSlice(&first_stereo));
+    try std.testing.expectApproxEqAbs(clip.samples[0], first_stereo[0], 2e-4);
 }

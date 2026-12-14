@@ -12,6 +12,10 @@ pub const ShadowConfig = struct {
     csm_resolution: u32 = 1024,
     csm_lambda: f32 = 0.65,
     csm_max_distance: f32 = 80.0,
+    /// Multiplier on cascade bounding radius to pull the directional shadow near plane sunward.
+    csm_caster_z_mult: f32 = 4.0,
+    /// Minimum sunward pull-back distance in world units for near cascades with small radii.
+    csm_min_caster_distance: f32 = 50.0,
     atlas_resolution: u32 = 2048,
     atlas_grid: u32 = 4, // 4x4 = 16 tiles (512x512 each)
 };
@@ -49,7 +53,8 @@ pub fn computeCsmCascades(
 ) [csm_cascade_count]CascadeData {
     const sun_dir = sun_dir_in.normalize();
     const near = @max(cam.near, 0.05);
-    const far = @min(@max(cam.far, near + 1.0), cfg.csm_max_distance);
+    const far = @max(near + 1.0, @min(cam.far, cfg.csm_max_distance));
+    const lambda = std.math.clamp(cfg.csm_lambda, 0.0, 1.0);
     const ratio = far / near;
     const range = far - near;
 
@@ -58,11 +63,15 @@ pub fn computeCsmCascades(
         const p = @as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(csm_cascade_count));
         const log_s = near * std.math.pow(f32, ratio, p);
         const lin_s = near + range * p;
-        splits[i] = cfg.csm_lambda * log_s + (1.0 - cfg.csm_lambda) * lin_s;
+        splits[i] = lambda * log_s + (1.0 - lambda) * lin_s;
     }
 
     var cascades: [csm_cascade_count]CascadeData = undefined;
-    const f_res: f32 = @floatFromInt(cfg.csm_resolution);
+    const f_res: f32 = @floatFromInt(@max(cfg.csm_resolution, 1));
+    const safe_aspect = if (aspect <= 0.001) 1.0 else aspect;
+    const tan_half_fov = @tan(math.radians(cam.fov_y_degrees) * 0.5);
+    const z_mult = @max(cfg.csm_caster_z_mult, 2.0);
+    const min_caster_dist = @max(cfg.csm_min_caster_distance, 0.0);
     const up_hint = if (@abs(sun_dir.y) > 0.98) math.Vec3.unit_z else math.Vec3.unit_y;
 
     var prev_split = near;
@@ -74,29 +83,31 @@ pub fn computeCsmCascades(
         for (corners) |c| center = center.add(c);
         center = center.scale(1.0 / 8.0);
 
-        var radius: f32 = 0.0;
-        for (corners) |c| {
-            radius = @max(radius, c.sub(center).length());
-        }
-        radius = @ceil(radius * 16.0) / 16.0;
+        const h_far = cur_split * tan_half_fov;
+        const w_far = h_far * safe_aspect;
+        const half_len = (cur_split - prev_split) * 0.5;
+        const raw_radius = @sqrt(w_far * w_far + h_far * h_far + half_len * half_len);
+        const radius = @max(@ceil(raw_radius * (1.0 + 2.0 / f_res) * 16.0) / 16.0, 0.25);
 
-        // Texel-grid snap in light space
-        const eye_tmp = center.add(sun_dir.scale(radius * 2.0));
+        // Pull shadow camera sunward so tall off-frustum casters are not clipped by the near plane.
+        const pullback = @max(radius * z_mult, min_caster_dist);
+        const eye_tmp = center.add(sun_dir.scale(pullback));
         const light_view = math.Mat4.lookAtRH(eye_tmp, center, up_hint);
+
+        // Snap world origin (0,0,0) in light space to texel grid to eliminate shadow swimming.
         const texel_world = (radius * 2.0) / f_res;
-        const center_ls = light_view.mulVec4(center.extend(1.0)).xyz();
-        const snapped_x = @round(center_ls.x / texel_world) * texel_world;
-        const snapped_y = @round(center_ls.y / texel_world) * texel_world;
-        const delta_x = snapped_x - center_ls.x;
-        const delta_y = snapped_y - center_ls.y;
+        const origin_ls = light_view.mulVec4(math.Vec4.init(0.0, 0.0, 0.0, 1.0));
+        const snapped_x = @round(origin_ls.x / texel_world) * texel_world;
+        const snapped_y = @round(origin_ls.y / texel_world) * texel_world;
+        const delta_x = snapped_x - origin_ls.x;
+        const delta_y = snapped_y - origin_ls.y;
 
         // Apply texel snap offset in light view space
         var snapped_view = light_view;
         snapped_view.cols[3][0] += delta_x;
         snapped_view.cols[3][1] += delta_y;
 
-        const z_ext = radius * 3.0;
-        const light_proj = math.Mat4.orthographicRH_ZO(-radius, radius, -radius, radius, 0.1, z_ext * 2.0);
+        const light_proj = math.Mat4.orthographicRH_ZO(-radius, radius, -radius, radius, 0.1, pullback + radius * 1.5);
         cascades[ci] = .{
             .view_proj = light_proj.mul(snapped_view),
             .split_depth = cur_split,
@@ -190,6 +201,7 @@ pub const ShadowSystem = struct {
                 .enable_depth_bias = true,
                 .depth_bias_constant = 1.5,
                 .depth_bias_slope = 2.0,
+                .enable_depth_clip = false,
                 .color_targets = &.{},
                 .color_format = null,
                 .depth_format = depth_fmt,
@@ -350,4 +362,103 @@ test "ShadowSystem computes monotonic PSSM cascades and allocates spot + 6-face 
     try std.testing.expectEqual(@as(u32, 1), point_idx);
     try std.testing.expectEqual(@as(usize, 7), ss.atlas_entries.items.len);
     try std.testing.expectEqual(@as(usize, 7), ss.atlas_tasks.items.len);
+}
+
+test "computeCsmCascades snaps texel grid, prevents near-plane caster clipping, and guards invalid splits" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 1280, .height = 720 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    // 1. Verify ShadowSystem disables depth clipping on the shadow pipeline to protect tall casters.
+    var ss = try ShadowSystem.init(
+        std.testing.allocator,
+        &dev,
+        .{},
+        .{ .stage = .vertex, .spirv = "svs" },
+        .{ .stage = .fragment, .spirv = "sfs" },
+        &.{},
+        &.{},
+    );
+    defer ss.deinit(&dev);
+    try std.testing.expect(!dev.pipelines.getConst(ss.shadow_pipeline).?.enable_depth_clip);
+
+    // 2. Texel-grid snapping: world origin maps to integer texels and camera translation shifts by integer texels.
+    const cfg: ShadowConfig = .{ .csm_resolution = 512 };
+    const aspect: f32 = 16.0 / 9.0;
+    const sun_dir = math.Vec3.init(0.45, 0.85, 0.35);
+    const cam1: Camera3D = .{ .position = math.Vec3.init(0.0, 2.0, 6.0), .target = math.Vec3.zero };
+    const shift = math.Vec3.init(0.137, -0.083, -0.291);
+    const cam2: Camera3D = .{ .position = cam1.position.add(shift), .target = cam1.target.add(shift) };
+
+    const c1 = computeCsmCascades(cam1, aspect, sun_dir, cfg);
+    const c2 = computeCsmCascades(cam2, aspect, sun_dir, cfg);
+    const f_res: f32 = @floatFromInt(cfg.csm_resolution);
+    const world_pt = math.Vec3.init(1.2, 0.5, -0.7);
+
+    var prev_split = @max(cam1.near, 0.05);
+    for (0..csm_cascade_count) |ci| {
+        // World origin projects to exact integer texel coordinates.
+        const o_clip = c1[ci].view_proj.mulVec4(math.Vec4.init(0.0, 0.0, 0.0, 1.0));
+        const o_ndc = o_clip.xyz().scale(1.0 / o_clip.w);
+        const o_tx = (o_ndc.x * 0.5 + 0.5) * f_res;
+        const o_ty = (0.5 - o_ndc.y * 0.5) * f_res;
+        try std.testing.expectApproxEqAbs(@round(o_tx), o_tx, 1e-3);
+        try std.testing.expectApproxEqAbs(@round(o_ty), o_ty, 1e-3);
+
+        // Fixed world point shifts by an integer number of texels when translating the camera.
+        const p1_clip = c1[ci].view_proj.mulVec4(world_pt.extend(1.0));
+        const p2_clip = c2[ci].view_proj.mulVec4(world_pt.extend(1.0));
+        const p1_ndc = p1_clip.xyz().scale(1.0 / p1_clip.w);
+        const p2_ndc = p2_clip.xyz().scale(1.0 / p2_clip.w);
+        const d_tx = ((p2_ndc.x - p1_ndc.x) * 0.5) * f_res;
+        const d_ty = ((p1_ndc.y - p2_ndc.y) * 0.5) * f_res;
+        try std.testing.expectApproxEqAbs(@round(d_tx), d_tx, 1e-3);
+        try std.testing.expectApproxEqAbs(@round(d_ty), d_ty, 1e-3);
+
+        // All 8 frustum corners fit inside the cascade NDC bounds [ -1, 1 ] x [ -1, 1 ] x (0, 1).
+        const corners = cam1.frustumCornersWorld(aspect, prev_split, c1[ci].split_depth);
+        for (corners) |corner| {
+            const clip = c1[ci].view_proj.mulVec4(corner.extend(1.0));
+            const ndc = clip.xyz().scale(1.0 / clip.w);
+            try std.testing.expect(@abs(ndc.x) <= 1.001);
+            try std.testing.expect(@abs(ndc.y) <= 1.001);
+            try std.testing.expect(ndc.z > 0.0 and ndc.z < 1.0);
+        }
+        prev_split = c1[ci].split_depth;
+    }
+
+    // 3. Tall sunward caster 35 m sunward of cascade 0 stays strictly inside [0, 1] NDC Z.
+    const tall_caster = math.Vec3.zero.add(sun_dir.normalize().scale(35.0));
+    const tall_clip = c1[0].view_proj.mulVec4(tall_caster.extend(1.0));
+    const tall_ndc = tall_clip.xyz().scale(1.0 / tall_clip.w);
+    try std.testing.expect(tall_ndc.z > 0.0 and tall_ndc.z < 1.0);
+
+    // 4. Invalid/small csm_max_distance and inverted cam.far still yield strictly increasing finite splits.
+    const bad_configs = [_]ShadowConfig{
+        .{ .csm_max_distance = 0.01 },
+        .{ .csm_max_distance = -5.0 },
+    };
+    for (bad_configs) |bad_cfg| {
+        const res = computeCsmCascades(cam1, aspect, sun_dir, bad_cfg);
+        for (0..csm_cascade_count) |ci| {
+            try std.testing.expect(std.math.isFinite(res[ci].split_depth));
+            if (ci == 0) {
+                try std.testing.expect(res[ci].split_depth > @max(cam1.near, 0.05));
+            } else {
+                try std.testing.expect(res[ci].split_depth > res[ci - 1].split_depth);
+            }
+            for (res[ci].view_proj.cols) |col| {
+                for (col) |v| try std.testing.expect(std.math.isFinite(v));
+            }
+        }
+    }
+
+    const short_cam: Camera3D = .{ .position = math.Vec3.init(0, 2, 6), .target = math.Vec3.zero, .near = 0.2, .far = 0.05 };
+    const short_res = computeCsmCascades(short_cam, aspect, sun_dir, .{ .csm_max_distance = 0.01 });
+    for (1..csm_cascade_count) |ci| {
+        try std.testing.expect(std.math.isFinite(short_res[ci].split_depth));
+        try std.testing.expect(short_res[ci].split_depth > short_res[ci - 1].split_depth);
+    }
 }

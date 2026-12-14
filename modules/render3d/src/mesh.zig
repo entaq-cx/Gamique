@@ -124,7 +124,7 @@ pub const PbrMeshData = struct {
 pub fn computeTangents(verts: []PbrVertex, indices: []const u32) void {
     if (verts.len == 0) return;
     for (verts) |*v| {
-        v.tangent = .{ 0, 0, 0, 1 };
+        v.tangent = .{ 0, 0, 0, 0 };
     }
 
     // Accumulate weighted face tangents & bitangents cleanly in-place using a fixed/stack or simple pass.
@@ -623,4 +623,46 @@ test "PbrVertex tangent computation and GeometryPool batch upload" {
     try dev.submit(&cmd);
     try std.testing.expect(pool.vertex_buffer.isValid());
     try std.testing.expect(pool.index_buffer.isValid());
+}
+
+test "computeTangents computes accurate handedness for standard, mirrored, and degenerate UVs" {
+    // 1. Standard UV orientation -> +1 handedness
+    var std_verts = [_]PbrVertex{
+        .{ .pos = .{ 0, 0, 0 }, .normal = .{ 0, 0, 1 }, .uv = .{ 0, 0 } },
+        .{ .pos = .{ 1, 0, 0 }, .normal = .{ 0, 0, 1 }, .uv = .{ 1, 0 } },
+        .{ .pos = .{ 0, 1, 0 }, .normal = .{ 0, 0, 1 }, .uv = .{ 0, 1 } },
+    };
+    const tri = [_]u32{ 0, 1, 2 };
+    computeTangents(&std_verts, &tri);
+    for (std_verts) |v| {
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), v.tangent[3], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), v.tangent[0], 1e-5);
+    }
+
+    // 2. Single mirrored-UV triangle -> -1 handedness (previously masked by +1 init bias)
+    var mir_verts = [_]PbrVertex{
+        .{ .pos = .{ 0, 0, 0 }, .normal = .{ 0, 0, 1 }, .uv = .{ 1, 0 } },
+        .{ .pos = .{ 1, 0, 0 }, .normal = .{ 0, 0, 1 }, .uv = .{ 0, 0 } },
+        .{ .pos = .{ 0, 1, 0 }, .normal = .{ 0, 0, 1 }, .uv = .{ 1, 1 } },
+    };
+    computeTangents(&mir_verts, &tri);
+    for (mir_verts) |v| {
+        try std.testing.expectApproxEqAbs(@as(f32, -1.0), v.tangent[3], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, -1.0), v.tangent[0], 1e-5);
+    }
+
+    // 3. Degenerate UVs -> orthogonal fallback tangent with +1 handedness
+    var deg_verts = [_]PbrVertex{
+        .{ .pos = .{ 0, 0, 0 }, .normal = .{ 0, 1, 0 }, .uv = .{ 0, 0 } },
+        .{ .pos = .{ 1, 0, 0 }, .normal = .{ 0, 1, 0 }, .uv = .{ 0, 0 } },
+        .{ .pos = .{ 0, 0, 1 }, .normal = .{ 0, 1, 0 }, .uv = .{ 0, 0 } },
+    };
+    computeTangents(&deg_verts, &tri);
+    for (deg_verts) |v| {
+        const n = math.Vec3.fromArray(v.normal);
+        const t = math.Vec3.init(v.tangent[0], v.tangent[1], v.tangent[2]);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), t.length(), 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), n.dot(t), 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), v.tangent[3], 1e-5);
+    }
 }

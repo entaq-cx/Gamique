@@ -1161,7 +1161,7 @@ pub const Sdl3Device = struct {
                 .depth_bias_clamp = desc.depth_bias_clamp,
                 .depth_bias_slope_factor = desc.depth_bias_slope,
                 .enable_depth_bias = desc.enable_depth_bias,
-                .enable_depth_clip = true,
+                .enable_depth_clip = desc.enable_depth_clip,
             },
             .multisample_state = .{
                 .sample_count = toSdlSampleCount(desc.sample_count),

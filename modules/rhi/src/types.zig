@@ -408,6 +408,7 @@ pub const GraphicsPipelineDesc = struct {
     depth_bias_clamp: f32 = 0.0,
     depth_bias_slope: f32 = 0.0,
     enable_depth_bias: bool = false,
+    enable_depth_clip: bool = true,
     stencil_test: bool = false,
     stencil_compare_mask: u8 = 0xFF,
     stencil_write_mask: u8 = 0xFF,

@@ -43,6 +43,9 @@ pub const StreamAttachDesc = struct {
     ring: *clip_mod.StreamRing,
     sample_rate: u32,
     finished_flag: *const std.atomic.Value(bool),
+    flush_requested: ?*const std.atomic.Value(u64) = null,
+    flush_acked: ?*std.atomic.Value(u64) = null,
+    mixer_done: ?*std.atomic.Value(bool) = null,
     bus: dsp.BusId = .music,
     gain: f32 = 1.0,
     pitch: f32 = 1.0,
@@ -80,6 +83,7 @@ pub const AudioCommand = struct {
             desc: StreamAttachDesc,
         },
         stop_stream: StreamHandle,
+        flush_stream: StreamHandle,
         pause_stream: struct {
             handle: StreamHandle,
             paused: bool,
@@ -125,6 +129,9 @@ const StreamSlot = struct {
     stream_id: u64 = 0,
     ring: ?*clip_mod.StreamRing = null,
     finished_flag: ?*const std.atomic.Value(bool) = null,
+    flush_requested: ?*const std.atomic.Value(u64) = null,
+    flush_acked: ?*std.atomic.Value(u64) = null,
+    mixer_done: ?*std.atomic.Value(bool) = null,
     sample_rate: u32 = default_sample_rate,
     bus: dsp.BusId = .music,
     gain: f32 = 1.0,
@@ -243,12 +250,14 @@ pub const Mixer = struct {
         return .{ .index = @intCast(idx), .generation = gen };
     }
 
-    pub fn pushCommand(self: *Mixer, payload: AudioCommand.Payload) u64 {
+    pub fn pushCommand(self: *Mixer, payload: AudioCommand.Payload) ?u64 {
         const seq = self.next_cmd_seq;
-        self.next_cmd_seq +%= 1;
         if (!self.commands.push(.{ .seq = seq, .payload = payload })) {
             _ = self.command_drops_atomic.fetchAdd(1, .monotonic);
+            return null;
         }
+        self.next_cmd_seq +%= 1;
+        if (self.next_cmd_seq == 0) self.next_cmd_seq = 1;
         return seq;
     }
 
@@ -365,6 +374,16 @@ pub const Mixer = struct {
         self.peak_r_bits.store(@bitCast(peak_r), .release);
     }
 
+    fn sanitizePitch(pitch: f32) f32 {
+        if (!std.math.isFinite(pitch)) return 1.0;
+        return std.math.clamp(pitch, 0.05, 8.0);
+    }
+
+    fn sanitizeGain(gain: f32) f32 {
+        if (!std.math.isFinite(gain)) return 0.0;
+        return @max(gain, 0.0);
+    }
+
     fn drainCommands(self: *Mixer) void {
         var last_seq: u64 = self.processed_cmd_seq.load(.monotonic);
         while (self.commands.pop()) |cmd| {
@@ -374,6 +393,10 @@ pub const Mixer = struct {
                     const idx = pv.handle.index;
                     if (idx < max_voices) {
                         const sp = spatial.computeSpatial(self.listener, pv.desc.spatial);
+                        const ch = @max(pv.desc.channels, 1);
+                        const max_frames = pv.desc.samples.len / @as(usize, ch);
+                        const safe_gain = sanitizeGain(pv.desc.gain);
+                        const safe_pitch = sanitizePitch(pv.desc.pitch);
                         self.voices[idx] = .{
                             .active = true,
                             .paused = false,
@@ -381,15 +404,15 @@ pub const Mixer = struct {
                             .generation = pv.handle.generation,
                             .clip_id = pv.desc.clip_id,
                             .samples = pv.desc.samples,
-                            .frame_count = pv.desc.frame_count,
+                            .frame_count = @min(pv.desc.frame_count, max_frames),
                             .sample_rate = @max(pv.desc.sample_rate, 8000),
-                            .channels = @max(pv.desc.channels, 1),
+                            .channels = ch,
                             .bus = pv.desc.bus,
                             .phase = 0.0,
-                            .gain = pv.desc.gain,
-                            .current_gain_l = pv.desc.gain * sp.gain_l,
-                            .current_gain_r = pv.desc.gain * sp.gain_r,
-                            .pitch = pv.desc.pitch,
+                            .gain = safe_gain,
+                            .current_gain_l = safe_gain * sp.gain_l,
+                            .current_gain_r = safe_gain * sp.gain_r,
+                            .pitch = safe_pitch,
                             .spatial_source = pv.desc.spatial,
                         };
                     }
@@ -406,12 +429,12 @@ pub const Mixer = struct {
                 },
                 .set_voice_gain => |vg| {
                     if (vg.handle.index < max_voices and self.voices[vg.handle.index].generation == vg.handle.generation) {
-                        self.voices[vg.handle.index].gain = @max(vg.gain, 0.0);
+                        self.voices[vg.handle.index].gain = sanitizeGain(vg.gain);
                     }
                 },
                 .set_voice_pitch => |vp| {
                     if (vp.handle.index < max_voices and self.voices[vp.handle.index].generation == vp.handle.generation) {
-                        self.voices[vp.handle.index].pitch = std.math.clamp(vp.pitch, 0.05, 8.0);
+                        self.voices[vp.handle.index].pitch = sanitizePitch(vp.pitch);
                     }
                 },
                 .set_voice_spatial => |vs| {
@@ -438,10 +461,13 @@ pub const Mixer = struct {
                             .stream_id = as.desc.stream_id,
                             .ring = as.desc.ring,
                             .finished_flag = as.desc.finished_flag,
+                            .flush_requested = as.desc.flush_requested,
+                            .flush_acked = as.desc.flush_acked,
+                            .mixer_done = as.desc.mixer_done,
                             .sample_rate = @max(as.desc.sample_rate, 8000),
                             .bus = as.desc.bus,
-                            .gain = as.desc.gain,
-                            .pitch = as.desc.pitch,
+                            .gain = sanitizeGain(as.desc.gain),
+                            .pitch = sanitizePitch(as.desc.pitch),
                         };
                     }
                 },
@@ -449,6 +475,19 @@ pub const Mixer = struct {
                     if (h.index < max_streams and self.streams[h.index].generation == h.generation) {
                         self.streams[h.index].active = false;
                         self.streams[h.index].ring = null;
+                        self.streams[h.index].finished_flag = null;
+                        self.streams[h.index].flush_requested = null;
+                        self.streams[h.index].flush_acked = null;
+                        self.streams[h.index].mixer_done = null;
+                    }
+                },
+                .flush_stream => |h| {
+                    if (h.index < max_streams and self.streams[h.index].generation == h.generation) {
+                        const s = &self.streams[h.index];
+                        flushStreamSlot(s);
+                        if (s.ring != null) {
+                            s.active = true;
+                        }
                     }
                 },
                 .pause_stream => |ps| {
@@ -458,7 +497,7 @@ pub const Mixer = struct {
                 },
                 .set_stream_gain => |sg| {
                     if (sg.handle.index < max_streams and self.streams[sg.handle.index].generation == sg.handle.generation) {
-                        self.streams[sg.handle.index].gain = @max(sg.gain, 0.0);
+                        self.streams[sg.handle.index].gain = sanitizeGain(sg.gain);
                     }
                 },
                 .set_listener => |lst| {
@@ -491,6 +530,10 @@ pub const Mixer = struct {
                     for (&self.streams) |*s| {
                         s.active = false;
                         s.ring = null;
+                        s.finished_flag = null;
+                        s.flush_requested = null;
+                        s.flush_acked = null;
+                        s.mixer_done = null;
                     }
                 },
             }
@@ -510,6 +553,7 @@ pub const Mixer = struct {
         const src_rate: f64 = @floatFromInt(v.sample_rate);
         const dst_rate: f64 = @floatFromInt(self.output_sample_rate);
         const phase_inc: f64 = (src_rate / dst_rate) * @as(f64, v.pitch) * @as(f64, sp.pitch_scale);
+        const safe_phase_inc: f64 = if (std.math.isFinite(phase_inc) and phase_inc > 0.0) phase_inc else 1.0;
         const inv_frames: f32 = 1.0 / @as(f32, @floatFromInt(frames));
         const step_l = (target_gain_l - v.current_gain_l) * inv_frames;
         const step_r = (target_gain_r - v.current_gain_r) * inv_frames;
@@ -519,6 +563,7 @@ pub const Mixer = struct {
         const fc = v.frame_count;
         const ch: usize = v.channels;
         const samples = v.samples;
+        if (!std.math.isFinite(v.phase) or v.phase < 0.0) v.phase = 0.0;
 
         for (0..frames) |i| {
             if (v.phase >= @as(f64, @floatFromInt(fc))) {
@@ -555,14 +600,65 @@ pub const Mixer = struct {
             out_r[i] += sr * gr;
             gl += step_l;
             gr += step_r;
-            v.phase += phase_inc;
+            v.phase += safe_phase_inc;
         }
 
         v.current_gain_l = target_gain_l;
         v.current_gain_r = target_gain_r;
     }
 
+    fn finishStreamSlot(s: *StreamSlot) void {
+        const done_flag = s.mixer_done;
+        s.active = false;
+        s.ring = null;
+        s.finished_flag = null;
+        s.flush_requested = null;
+        s.flush_acked = null;
+        s.mixer_done = null;
+        if (done_flag) |md| {
+            md.store(true, .release);
+        }
+    }
+
+    fn flushStreamSlot(s: *StreamSlot) void {
+        if (s.flush_requested) |fr| {
+            if (s.flush_acked) |fa| {
+                const req = fr.load(.acquire);
+                const ack = fa.load(.monotonic);
+                if (req == ack) return;
+                if (s.ring) |ring| {
+                    _ = ring.discardAll();
+                }
+                s.phase = 0.0;
+                s.prev_l = 0.0;
+                s.prev_r = 0.0;
+                s.curr_l = 0.0;
+                s.curr_r = 0.0;
+                s.primed = false;
+                fa.store(req, .release);
+                return;
+            }
+        }
+        if (s.ring) |ring| {
+            _ = ring.discardAll();
+        }
+        s.phase = 0.0;
+        s.prev_l = 0.0;
+        s.prev_r = 0.0;
+        s.curr_l = 0.0;
+        s.curr_r = 0.0;
+        s.primed = false;
+    }
+
     fn mixStream(self: *Mixer, s: *StreamSlot, frames: usize) void {
+        if (s.flush_requested) |fr| {
+            if (s.flush_acked) |fa| {
+                if (fr.load(.acquire) != fa.load(.monotonic)) {
+                    flushStreamSlot(s);
+                    return;
+                }
+            }
+        }
         const ring = s.ring orelse {
             s.active = false;
             return;
@@ -572,6 +668,7 @@ pub const Mixer = struct {
         const out_r = bus.scratch_r[0..frames];
 
         const phase_inc: f64 = (@as(f64, @floatFromInt(s.sample_rate)) / @as(f64, @floatFromInt(self.output_sample_rate))) * @as(f64, s.pitch);
+        const safe_phase_inc: f64 = if (std.math.isFinite(phase_inc) and phase_inc > 0.0) phase_inc else 1.0;
 
         if (!s.primed) {
             var pair: [2]f32 = undefined;
@@ -589,11 +686,11 @@ pub const Mixer = struct {
             } else {
                 if (s.finished_flag) |ff| {
                     if (ff.load(.acquire)) {
-                        s.active = false;
-                    } else {
-                        _ = self.stream_underruns_atomic.fetchAdd(1, .monotonic);
+                        finishStreamSlot(s);
+                        return;
                     }
                 }
+                _ = self.stream_underruns_atomic.fetchAdd(1, .monotonic);
                 return;
             }
         }
@@ -610,12 +707,18 @@ pub const Mixer = struct {
                 } else {
                     if (s.finished_flag) |ff| {
                         if (ff.load(.acquire)) {
-                            s.active = false;
+                            finishStreamSlot(s);
                             return;
                         }
                     }
                     _ = self.stream_underruns_atomic.fetchAdd(1, .monotonic);
-                    break;
+                    s.phase = 0.0;
+                    s.prev_l = 0.0;
+                    s.prev_r = 0.0;
+                    s.curr_l = 0.0;
+                    s.curr_r = 0.0;
+                    s.primed = false;
+                    return;
                 }
             }
 
@@ -624,7 +727,7 @@ pub const Mixer = struct {
             const sr = s.prev_r + (s.curr_r - s.prev_r) * t;
             out_l[i] += sl * s.gain;
             out_r[i] += sr * s.gain;
-            s.phase += phase_inc;
+            s.phase += safe_phase_inc;
         }
     }
 };

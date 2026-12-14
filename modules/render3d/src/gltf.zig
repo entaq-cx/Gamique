@@ -13,6 +13,8 @@ const mesh_mod = @import("mesh.zig");
 const mat_mod = @import("material.zig");
 
 pub const max_joints_per_skin: usize = 128;
+pub const max_png_dimension: u32 = 16_384;
+pub const max_png_rgba_bytes: usize = 256 * 1024 * 1024;
 
 pub const DecodedImage = struct {
     width: u32,
@@ -55,6 +57,8 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
 
     var palette: [256][4]u8 = @splat(.{ 0, 0, 0, 255 });
     var palette_len: usize = 0;
+    var trns_gray: ?u16 = null;
+    var trns_rgb: ?[3]u16 = null;
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(gpa);
 
@@ -63,10 +67,11 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
         const chunk_len = std.mem.readInt(u32, png_bytes[pos..][0..4], .big);
         const chunk_type = png_bytes[pos + 4 ..][0..4];
         const data_start = pos + 8;
-        const data_end = data_start + @as(usize, chunk_len);
-        if (data_end + 4 > png_bytes.len) return error.TruncatedPng;
+        const data_end = std.math.add(usize, data_start, @as(usize, chunk_len)) catch return error.TruncatedPng;
+        const next_pos = std.math.add(usize, data_end, 4) catch return error.TruncatedPng;
+        if (next_pos > png_bytes.len) return error.TruncatedPng;
         const chunk_data = png_bytes[data_start..data_end];
-        pos = data_end + 4;
+        pos = next_pos;
 
         if (std.mem.eql(u8, chunk_type, "IHDR")) {
             if (chunk_len < 13) return error.InvalidPngHeader;
@@ -77,7 +82,7 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
             const compression = chunk_data[10];
             const filter = chunk_data[11];
             interlace = chunk_data[12];
-            if (width == 0 or height == 0 or compression != 0 or filter != 0) return error.UnsupportedPng;
+            if (width == 0 or height == 0 or width > max_png_dimension or height > max_png_dimension or compression != 0 or filter != 0) return error.UnsupportedPng;
             if (bit_depth != 8 or interlace != 0) return error.UnsupportedPng;
             saw_ihdr = true;
         } else if (std.mem.eql(u8, chunk_type, "PLTE")) {
@@ -90,7 +95,15 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
             }
             palette_len = count;
         } else if (std.mem.eql(u8, chunk_type, "tRNS")) {
-            if (color_type == 3) {
+            if (color_type == 0 and chunk_data.len >= 2) {
+                trns_gray = std.mem.readInt(u16, chunk_data[0..2], .big);
+            } else if (color_type == 2 and chunk_data.len >= 6) {
+                trns_rgb = .{
+                    std.mem.readInt(u16, chunk_data[0..2], .big),
+                    std.mem.readInt(u16, chunk_data[2..4], .big),
+                    std.mem.readInt(u16, chunk_data[4..6], .big),
+                };
+            } else if (color_type == 3) {
                 const count = @min(chunk_data.len, palette_len);
                 for (0..count) |i| {
                     palette[i][3] = chunk_data[i];
@@ -115,8 +128,15 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
         else => return error.UnsupportedPng,
     };
 
-    const row_bytes = @as(usize, width) * channels;
-    const raw_len = @as(usize, height) * (row_bytes + 1);
+    const width_usize: usize = @intCast(width);
+    const height_usize: usize = @intCast(height);
+    const row_bytes = std.math.mul(usize, width_usize, channels) catch return error.UnsupportedPng;
+    const stride_bytes = std.math.add(usize, row_bytes, 1) catch return error.UnsupportedPng;
+    const raw_len = std.math.mul(usize, height_usize, stride_bytes) catch return error.UnsupportedPng;
+    const pixel_count = std.math.mul(usize, width_usize, height_usize) catch return error.UnsupportedPng;
+    const out_len = std.math.mul(usize, pixel_count, 4) catch return error.UnsupportedPng;
+    if (out_len > max_png_rgba_bytes) return error.UnsupportedPng;
+
     const raw = try gpa.alloc(u8, raw_len);
     defer gpa.free(raw);
 
@@ -127,7 +147,7 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
     var decomp = std.compress.flate.Decompress.init(&in_reader, .zlib, window_buf);
     decomp.reader.readSliceAll(raw) catch return error.InvalidPngCompression;
 
-    const out_pixels = try gpa.alloc(u8, @as(usize, width) * @as(usize, height) * 4);
+    const out_pixels = try gpa.alloc(u8, out_len);
     errdefer gpa.free(out_pixels);
 
     const prev_row = try gpa.alloc(u8, row_bytes);
@@ -138,8 +158,8 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
     defer gpa.free(cur_row);
 
     const bpp = channels;
-    for (0..height) |y| {
-        const src_row = raw[y * (row_bytes + 1) ..];
+    for (0..height_usize) |y| {
+        const src_row = raw[y * stride_bytes ..];
         const filter_type = src_row[0];
         const filtered = src_row[1 .. 1 + row_bytes];
 
@@ -158,27 +178,35 @@ pub fn decodePng(gpa: Allocator, png_bytes: []const u8) !DecodedImage {
             };
         }
 
-        const dst_base = y * @as(usize, width) * 4;
+        const dst_base = y * width_usize * 4;
         switch (color_type) {
-            0 => for (0..width) |x| {
+            0 => for (0..width_usize) |x| {
                 const g = cur_row[x];
+                const alpha: u8 = if (trns_gray) |tg| (if (tg == @as(u16, g)) 0 else 255) else 255;
                 out_pixels[dst_base + x * 4 + 0] = g;
                 out_pixels[dst_base + x * 4 + 1] = g;
                 out_pixels[dst_base + x * 4 + 2] = g;
-                out_pixels[dst_base + x * 4 + 3] = 255;
+                out_pixels[dst_base + x * 4 + 3] = alpha;
             },
-            2 => for (0..width) |x| {
-                out_pixels[dst_base + x * 4 + 0] = cur_row[x * 3 + 0];
-                out_pixels[dst_base + x * 4 + 1] = cur_row[x * 3 + 1];
-                out_pixels[dst_base + x * 4 + 2] = cur_row[x * 3 + 2];
-                out_pixels[dst_base + x * 4 + 3] = 255;
+            2 => for (0..width_usize) |x| {
+                const r = cur_row[x * 3 + 0];
+                const g = cur_row[x * 3 + 1];
+                const b = cur_row[x * 3 + 2];
+                const alpha: u8 = if (trns_rgb) |tc|
+                    (if (tc[0] == @as(u16, r) and tc[1] == @as(u16, g) and tc[2] == @as(u16, b)) 0 else 255)
+                else
+                    255;
+                out_pixels[dst_base + x * 4 + 0] = r;
+                out_pixels[dst_base + x * 4 + 1] = g;
+                out_pixels[dst_base + x * 4 + 2] = b;
+                out_pixels[dst_base + x * 4 + 3] = alpha;
             },
-            3 => for (0..width) |x| {
+            3 => for (0..width_usize) |x| {
                 const idx = cur_row[x];
                 const col = if (idx < palette_len) palette[idx] else [4]u8{ 255, 0, 255, 255 };
                 @memcpy(out_pixels[dst_base + x * 4 ..][0..4], &col);
             },
-            4 => for (0..width) |x| {
+            4 => for (0..width_usize) |x| {
                 const g = cur_row[x * 2 + 0];
                 const a = cur_row[x * 2 + 1];
                 out_pixels[dst_base + x * 4 + 0] = g;
@@ -433,11 +461,71 @@ pub const GltfScene = struct {
 // Skeletal Pose & Animation Evaluator
 // ---------------------------------------------------------------------------
 
+fn decomposeMatrixTRS(m: math.Mat4) struct { t: math.Vec3, r: math.Quat, s: math.Vec3 } {
+    const t = math.Vec3.init(m.cols[3][0], m.cols[3][1], m.cols[3][2]);
+    const c0 = math.Vec3.init(m.cols[0][0], m.cols[0][1], m.cols[0][2]);
+    const c1 = math.Vec3.init(m.cols[1][0], m.cols[1][1], m.cols[1][2]);
+    const c2 = math.Vec3.init(m.cols[2][0], m.cols[2][1], m.cols[2][2]);
+
+    var sx = c0.length();
+    const sy = c1.length();
+    const sz = c2.length();
+    if (c0.cross(c1).dot(c2) < 0.0) {
+        sx = -sx;
+    }
+
+    const r0 = if (@abs(sx) > 1e-8) c0.scale(1.0 / sx) else math.Vec3.unit_x;
+    const r1 = if (@abs(sy) > 1e-8) c1.scale(1.0 / sy) else math.Vec3.unit_y;
+    const r2 = if (@abs(sz) > 1e-8) c2.scale(1.0 / sz) else math.Vec3.unit_z;
+
+    const m00 = r0.x;
+    const m10 = r0.y;
+    const m20 = r0.z;
+    const m01 = r1.x;
+    const m11 = r1.y;
+    const m21 = r1.z;
+    const m02 = r2.x;
+    const m12 = r2.y;
+    const m22 = r2.z;
+
+    const trace = m00 + m11 + m22;
+    var q: math.Quat = math.Quat.identity;
+    if (trace > 0.0) {
+        const s = 2.0 * @sqrt(trace + 1.0);
+        q = math.Quat.init((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s);
+    } else if (m00 > m11 and m00 > m22) {
+        const s = 2.0 * @sqrt(@max(1.0 + m00 - m11 - m22, 1e-12));
+        q = math.Quat.init(0.25 * s, (m10 + m01) / s, (m02 + m20) / s, (m21 - m12) / s);
+    } else if (m11 > m22) {
+        const s = 2.0 * @sqrt(@max(1.0 + m11 - m00 - m22, 1e-12));
+        q = math.Quat.init((m10 + m01) / s, 0.25 * s, (m21 + m12) / s, (m02 - m20) / s);
+    } else {
+        const s = 2.0 * @sqrt(@max(1.0 + m22 - m00 - m11, 1e-12));
+        q = math.Quat.init((m02 + m20) / s, (m21 + m12) / s, 0.25 * s, (m10 - m01) / s);
+    }
+    return .{
+        .t = t,
+        .r = q.normalize(),
+        .s = math.Vec3.init(sx, sy, sz),
+    };
+}
+
+fn vec3ApproxEql(a: math.Vec3, b: math.Vec3) bool {
+    return @abs(a.x - b.x) <= 1e-6 and @abs(a.y - b.y) <= 1e-6 and @abs(a.z - b.z) <= 1e-6;
+}
+
+fn quatApproxEql(a: math.Quat, b: math.Quat) bool {
+    const same = @abs(a.x - b.x) <= 1e-6 and @abs(a.y - b.y) <= 1e-6 and @abs(a.z - b.z) <= 1e-6 and @abs(a.w - b.w) <= 1e-6;
+    const neg = @abs(a.x + b.x) <= 1e-6 and @abs(a.y + b.y) <= 1e-6 and @abs(a.z + b.z) <= 1e-6 and @abs(a.w + b.w) <= 1e-6;
+    return same or neg;
+}
+
 pub const SkeletonPose = struct {
     gpa: Allocator,
     translations: []math.Vec3,
     rotations: []math.Quat,
     scales: []math.Vec3,
+    trs_overridden: []bool,
     world_matrices: []math.Mat4,
     joint_matrices: []math.Mat4,
 
@@ -449,6 +537,8 @@ pub const SkeletonPose = struct {
         errdefer gpa.free(ro);
         const sc = try gpa.alloc(math.Vec3, n);
         errdefer gpa.free(sc);
+        const ov = try gpa.alloc(bool, n);
+        errdefer gpa.free(ov);
         const wm = try gpa.alloc(math.Mat4, n);
         errdefer gpa.free(wm);
 
@@ -463,6 +553,7 @@ pub const SkeletonPose = struct {
             .translations = tr,
             .rotations = ro,
             .scales = sc,
+            .trs_overridden = ov,
             .world_matrices = wm,
             .joint_matrices = jm,
         };
@@ -474,6 +565,7 @@ pub const SkeletonPose = struct {
         self.gpa.free(self.translations);
         self.gpa.free(self.rotations);
         self.gpa.free(self.scales);
+        self.gpa.free(self.trs_overridden);
         self.gpa.free(self.world_matrices);
         self.gpa.free(self.joint_matrices);
     }
@@ -483,6 +575,7 @@ pub const SkeletonPose = struct {
             self.translations[i] = node.translation;
             self.rotations[i] = node.rotation;
             self.scales[i] = node.scale;
+            self.trs_overridden[i] = false;
         }
     }
 
@@ -500,12 +593,17 @@ pub const SkeletonPose = struct {
                 .translation, .scale => 3,
                 .rotation => 4,
             };
+            const mul_k: usize = if (smp.interpolation == .cubicspline) 3 else 1;
+            const required_vals = std.math.mul(usize, smp.input_times.len, stride * mul_k) catch continue;
+            if (smp.output_values.len < required_vals) continue;
+
             const val = evaluateSampler(smp, t, stride);
             switch (ch.path) {
                 .translation => self.translations[ch.target_node] = math.Vec3.init(val[0], val[1], val[2]),
                 .scale => self.scales[ch.target_node] = math.Vec3.init(val[0], val[1], val[2]),
                 .rotation => self.rotations[ch.target_node] = math.Quat.init(val[0], val[1], val[2], val[3]).normalize(),
             }
+            self.trs_overridden[ch.target_node] = true;
         }
     }
 
@@ -516,6 +614,7 @@ pub const SkeletonPose = struct {
             self.translations[i] = self.translations[i].lerp(other.translations[i], w);
             self.rotations[i] = self.rotations[i].slerp(other.rotations[i], w);
             self.scales[i] = self.scales[i].lerp(other.scales[i], w);
+            if (other.trs_overridden[i]) self.trs_overridden[i] = true;
         }
     }
 
@@ -528,7 +627,11 @@ pub const SkeletonPose = struct {
     fn updateNodeRecursive(self: *SkeletonPose, scene: *const GltfScene, node_idx: usize, parent_world: math.Mat4) void {
         if (node_idx >= scene.nodes.len) return;
         const node = scene.nodes[node_idx];
-        const local = if (node.has_matrix)
+        const use_raw_matrix = node.has_matrix and !self.trs_overridden[node_idx] and
+            vec3ApproxEql(self.translations[node_idx], node.translation) and
+            quatApproxEql(self.rotations[node_idx], node.rotation) and
+            vec3ApproxEql(self.scales[node_idx], node.scale);
+        const local = if (use_raw_matrix)
             node.matrix
         else
             math.Mat4.fromTRS(self.translations[node_idx], self.rotations[node_idx], self.scales[node_idx]);
@@ -562,10 +665,12 @@ pub const SkeletonPose = struct {
 fn evaluateSampler(smp: AnimationSampler, t: f32, stride: usize) [4]f32 {
     var out = [4]f32{ 0, 0, 0, if (stride == 4) 1 else 0 };
     const times = smp.input_times;
-    if (times.len == 0) return out;
+    if (times.len == 0 or stride == 0 or stride > 4) return out;
 
     const mul_k: usize = if (smp.interpolation == .cubicspline) 3 else 1;
     const val_offset: usize = if (smp.interpolation == .cubicspline) stride else 0;
+    const required_vals = std.math.mul(usize, times.len, stride * mul_k) catch return out;
+    if (smp.output_values.len < required_vals) return out;
 
     if (t <= times[0] or times.len == 1) {
         for (0..stride) |c| out[c] = smp.output_values[val_offset + c];
@@ -862,7 +967,8 @@ fn readAccessorFloats(
     const comp_sz = try componentSize(acc.componentType);
     const elem_sz = num_comp * comp_sz;
 
-    const out = try gpa.alloc(f32, acc.count * num_comp);
+    const total_floats = std.math.mul(usize, acc.count, num_comp) catch return error.AccessorOutOfBounds;
+    const out = try gpa.alloc(f32, total_floats);
     errdefer gpa.free(out);
     @memset(out, 0.0);
 
@@ -871,12 +977,17 @@ fn readAccessorFloats(
         const bv = root.bufferViews[bv_idx];
         if (bv.buffer >= buffers.len) return error.InvalidBufferIndex;
         const buf = buffers[bv.buffer];
+        const bv_end = std.math.add(usize, bv.byteOffset, bv.byteLength) catch return error.AccessorOutOfBounds;
+        if (bv_end > buf.len) return error.AccessorOutOfBounds;
+
         const stride = bv.byteStride orelse elem_sz;
-        const base_off = bv.byteOffset + acc.byteOffset;
+        const base_off = std.math.add(usize, bv.byteOffset, acc.byteOffset) catch return error.AccessorOutOfBounds;
 
         for (0..acc.count) |i| {
-            const elem_off = base_off + i * stride;
-            if (elem_off + elem_sz > buf.len) return error.AccessorOutOfBounds;
+            const step = std.math.mul(usize, i, stride) catch return error.AccessorOutOfBounds;
+            const elem_off = std.math.add(usize, base_off, step) catch return error.AccessorOutOfBounds;
+            const elem_end = std.math.add(usize, elem_off, elem_sz) catch return error.AccessorOutOfBounds;
+            if (elem_end > bv_end) return error.AccessorOutOfBounds;
             for (0..num_comp) |c| {
                 out[i * num_comp + c] = readComponentF32(buf[elem_off + c * comp_sz ..], acc.componentType, acc.normalized);
             }
@@ -887,21 +998,38 @@ fn readAccessorFloats(
         if (sp.indices.bufferView >= root.bufferViews.len or sp.values.bufferView >= root.bufferViews.len) {
             return error.InvalidBufferViewIndex;
         }
+        if (sp.indices.componentType != 5121 and sp.indices.componentType != 5123 and sp.indices.componentType != 5125) {
+            return error.InvalidComponentType;
+        }
         const idx_bv = root.bufferViews[sp.indices.bufferView];
         const val_bv = root.bufferViews[sp.values.bufferView];
+        if (idx_bv.buffer >= buffers.len or val_bv.buffer >= buffers.len) return error.InvalidBufferIndex;
+
         const idx_buf = buffers[idx_bv.buffer];
         const val_buf = buffers[val_bv.buffer];
+        const idx_bv_end = std.math.add(usize, idx_bv.byteOffset, idx_bv.byteLength) catch return error.AccessorOutOfBounds;
+        const val_bv_end = std.math.add(usize, val_bv.byteOffset, val_bv.byteLength) catch return error.AccessorOutOfBounds;
+        if (idx_bv_end > idx_buf.len or val_bv_end > val_buf.len) return error.AccessorOutOfBounds;
+
         const idx_comp_sz = try componentSize(sp.indices.componentType);
-        const idx_base = idx_bv.byteOffset + sp.indices.byteOffset;
-        const val_base = val_bv.byteOffset + sp.values.byteOffset;
+        const idx_base = std.math.add(usize, idx_bv.byteOffset, sp.indices.byteOffset) catch return error.AccessorOutOfBounds;
+        const val_base = std.math.add(usize, val_bv.byteOffset, sp.values.byteOffset) catch return error.AccessorOutOfBounds;
 
         for (0..sp.count) |si| {
-            const target_idx = readComponentU32(idx_buf[idx_base + si * idx_comp_sz ..], sp.indices.componentType);
-            if (target_idx < acc.count) {
-                const v_off = val_base + si * elem_sz;
-                for (0..num_comp) |c| {
-                    out[@as(usize, target_idx) * num_comp + c] = readComponentF32(val_buf[v_off + c * comp_sz ..], acc.componentType, acc.normalized);
-                }
+            const idx_step = std.math.mul(usize, si, idx_comp_sz) catch return error.AccessorOutOfBounds;
+            const idx_off = std.math.add(usize, idx_base, idx_step) catch return error.AccessorOutOfBounds;
+            const idx_end = std.math.add(usize, idx_off, idx_comp_sz) catch return error.AccessorOutOfBounds;
+            if (idx_end > idx_bv_end) return error.AccessorOutOfBounds;
+
+            const v_step = std.math.mul(usize, si, elem_sz) catch return error.AccessorOutOfBounds;
+            const v_off = std.math.add(usize, val_base, v_step) catch return error.AccessorOutOfBounds;
+            const v_end = std.math.add(usize, v_off, elem_sz) catch return error.AccessorOutOfBounds;
+            if (v_end > val_bv_end) return error.AccessorOutOfBounds;
+
+            const target_idx = readComponentU32(idx_buf[idx_off..], sp.indices.componentType);
+            if (target_idx >= acc.count) return error.AccessorOutOfBounds;
+            for (0..num_comp) |c| {
+                out[@as(usize, target_idx) * num_comp + c] = readComponentF32(val_buf[v_off + c * comp_sz ..], acc.componentType, acc.normalized);
             }
         }
     }
@@ -920,22 +1048,69 @@ fn readAccessorU32(
     const comp_sz = try componentSize(acc.componentType);
     const elem_sz = num_comp * comp_sz;
 
-    const out = try gpa.alloc(u32, acc.count * num_comp);
+    const total_u32s = std.math.mul(usize, acc.count, num_comp) catch return error.AccessorOutOfBounds;
+    const out = try gpa.alloc(u32, total_u32s);
     errdefer gpa.free(out);
     @memset(out, 0);
 
     if (acc.bufferView) |bv_idx| {
         if (bv_idx >= root.bufferViews.len) return error.InvalidBufferViewIndex;
         const bv = root.bufferViews[bv_idx];
+        if (bv.buffer >= buffers.len) return error.InvalidBufferIndex;
         const buf = buffers[bv.buffer];
+        const bv_end = std.math.add(usize, bv.byteOffset, bv.byteLength) catch return error.AccessorOutOfBounds;
+        if (bv_end > buf.len) return error.AccessorOutOfBounds;
+
         const stride = bv.byteStride orelse elem_sz;
-        const base_off = bv.byteOffset + acc.byteOffset;
+        const base_off = std.math.add(usize, bv.byteOffset, acc.byteOffset) catch return error.AccessorOutOfBounds;
 
         for (0..acc.count) |i| {
-            const elem_off = base_off + i * stride;
-            if (elem_off + elem_sz > buf.len) return error.AccessorOutOfBounds;
+            const step = std.math.mul(usize, i, stride) catch return error.AccessorOutOfBounds;
+            const elem_off = std.math.add(usize, base_off, step) catch return error.AccessorOutOfBounds;
+            const elem_end = std.math.add(usize, elem_off, elem_sz) catch return error.AccessorOutOfBounds;
+            if (elem_end > bv_end) return error.AccessorOutOfBounds;
             for (0..num_comp) |c| {
                 out[i * num_comp + c] = readComponentU32(buf[elem_off + c * comp_sz ..], acc.componentType);
+            }
+        }
+    }
+
+    if (acc.sparse) |sp| {
+        if (sp.indices.bufferView >= root.bufferViews.len or sp.values.bufferView >= root.bufferViews.len) {
+            return error.InvalidBufferViewIndex;
+        }
+        if (sp.indices.componentType != 5121 and sp.indices.componentType != 5123 and sp.indices.componentType != 5125) {
+            return error.InvalidComponentType;
+        }
+        const idx_bv = root.bufferViews[sp.indices.bufferView];
+        const val_bv = root.bufferViews[sp.values.bufferView];
+        if (idx_bv.buffer >= buffers.len or val_bv.buffer >= buffers.len) return error.InvalidBufferIndex;
+
+        const idx_buf = buffers[idx_bv.buffer];
+        const val_buf = buffers[val_bv.buffer];
+        const idx_bv_end = std.math.add(usize, idx_bv.byteOffset, idx_bv.byteLength) catch return error.AccessorOutOfBounds;
+        const val_bv_end = std.math.add(usize, val_bv.byteOffset, val_bv.byteLength) catch return error.AccessorOutOfBounds;
+        if (idx_bv_end > idx_buf.len or val_bv_end > val_buf.len) return error.AccessorOutOfBounds;
+
+        const idx_comp_sz = try componentSize(sp.indices.componentType);
+        const idx_base = std.math.add(usize, idx_bv.byteOffset, sp.indices.byteOffset) catch return error.AccessorOutOfBounds;
+        const val_base = std.math.add(usize, val_bv.byteOffset, sp.values.byteOffset) catch return error.AccessorOutOfBounds;
+
+        for (0..sp.count) |si| {
+            const idx_step = std.math.mul(usize, si, idx_comp_sz) catch return error.AccessorOutOfBounds;
+            const idx_off = std.math.add(usize, idx_base, idx_step) catch return error.AccessorOutOfBounds;
+            const idx_end = std.math.add(usize, idx_off, idx_comp_sz) catch return error.AccessorOutOfBounds;
+            if (idx_end > idx_bv_end) return error.AccessorOutOfBounds;
+
+            const v_step = std.math.mul(usize, si, elem_sz) catch return error.AccessorOutOfBounds;
+            const v_off = std.math.add(usize, val_base, v_step) catch return error.AccessorOutOfBounds;
+            const v_end = std.math.add(usize, v_off, elem_sz) catch return error.AccessorOutOfBounds;
+            if (v_end > val_bv_end) return error.AccessorOutOfBounds;
+
+            const target_idx = readComponentU32(idx_buf[idx_off..], sp.indices.componentType);
+            if (target_idx >= acc.count) return error.AccessorOutOfBounds;
+            for (0..num_comp) |c| {
+                out[@as(usize, target_idx) * num_comp + c] = readComponentU32(val_buf[v_off + c * comp_sz ..], acc.componentType);
             }
         }
     }
@@ -995,7 +1170,7 @@ pub fn loadGlb(gpa: Allocator, glb_bytes: []const u8, io_opt: ?core.Io, base_dir
         const chunk_len = std.mem.readInt(u32, glb_bytes[offset..][0..4], .little);
         const chunk_type = std.mem.readInt(u32, glb_bytes[offset + 4 ..][0..4], .little);
         const data_start = offset + 8;
-        const data_end = data_start + @as(usize, chunk_len);
+        const data_end = std.math.add(usize, data_start, @as(usize, chunk_len)) catch return error.TruncatedGlb;
         if (data_end > total_len) return error.TruncatedGlb;
 
         if (chunk_type == 0x4E4F534A) { // "JSON"
@@ -1082,7 +1257,11 @@ fn parseGltfInternal(
         const img_bytes: []const u8 = if (jimg.bufferView) |bv_idx| blk: {
             if (bv_idx >= root.bufferViews.len) return error.InvalidBufferViewIndex;
             const bv = root.bufferViews[bv_idx];
-            break :blk buf_slices[bv.buffer][bv.byteOffset .. bv.byteOffset + bv.byteLength];
+            if (bv.buffer >= buf_slices.len) return error.InvalidBufferIndex;
+            const buf = buf_slices[bv.buffer];
+            const bv_end = std.math.add(usize, bv.byteOffset, bv.byteLength) catch return error.AccessorOutOfBounds;
+            if (bv_end > buf.len) return error.AccessorOutOfBounds;
+            break :blk buf[bv.byteOffset..bv_end];
         } else if (jimg.uri) |uri| blk: {
             if (try decodeDataUri(gpa, uri)) |dec| {
                 owned_img_bytes = dec;
@@ -1177,6 +1356,9 @@ fn parseGltfInternal(
 
         var mat4 = math.Mat4.identity;
         var has_matrix = false;
+        var node_t = math.Vec3.init(jn.translation[0], jn.translation[1], jn.translation[2]);
+        var node_r = math.Quat.init(jn.rotation[0], jn.rotation[1], jn.rotation[2], jn.rotation[3]).normalize();
+        var node_s = math.Vec3.init(jn.scale[0], jn.scale[1], jn.scale[2]);
         if (jn.matrix) |m16| {
             has_matrix = true;
             for (0..4) |col| {
@@ -1184,15 +1366,19 @@ fn parseGltfInternal(
                     mat4.cols[col][row] = m16[col * 4 + row];
                 }
             }
+            const dec = decomposeMatrixTRS(mat4);
+            node_t = dec.t;
+            node_r = dec.r;
+            node_s = dec.s;
         }
         scene.nodes[ni] = .{
             .name = name_copy,
             .children = children_copy,
             .mesh = jn.mesh,
             .skin = jn.skin,
-            .translation = math.Vec3.init(jn.translation[0], jn.translation[1], jn.translation[2]),
-            .rotation = math.Quat.init(jn.rotation[0], jn.rotation[1], jn.rotation[2], jn.rotation[3]).normalize(),
-            .scale = math.Vec3.init(jn.scale[0], jn.scale[1], jn.scale[2]),
+            .translation = node_t,
+            .rotation = node_r,
+            .scale = node_s,
             .has_matrix = has_matrix,
             .matrix = mat4,
         };
@@ -1251,7 +1437,13 @@ fn parseGltfInternal(
         errdefer gpa.free(clip_name);
         const samplers = try gpa.alloc(AnimationSampler, ja.samplers.len);
         for (samplers) |*s| s.* = .{ .input_times = &.{}, .output_values = &.{} };
-        errdefer gpa.free(samplers);
+        errdefer {
+            for (samplers) |s| {
+                gpa.free(s.input_times);
+                gpa.free(s.output_values);
+            }
+            gpa.free(samplers);
+        }
 
         var max_time: f32 = 0.0;
         for (ja.samplers, 0..) |js, si| {
@@ -1287,6 +1479,15 @@ fn parseGltfInternal(
                 .scale
             else
                 continue;
+            if (jc.sampler >= samplers.len) return error.InvalidAnimationSampler;
+            const smp = samplers[jc.sampler];
+            const stride: usize = switch (path) {
+                .translation, .scale => 3,
+                .rotation => 4,
+            };
+            const mul_k: usize = if (smp.interpolation == .cubicspline) 3 else 1;
+            const required_vals = std.math.mul(usize, smp.input_times.len, stride * mul_k) catch return error.InvalidAnimationSampler;
+            if (smp.output_values.len < required_vals) return error.InvalidAnimationSampler;
             try ch_list.append(gpa, .{
                 .sampler_index = jc.sampler,
                 .target_node = node_idx,
@@ -1294,11 +1495,12 @@ fn parseGltfInternal(
             });
         }
 
+        const channels = try ch_list.toOwnedSlice(gpa);
         scene.animations[ai] = .{
             .name = clip_name,
             .duration = max_time,
             .samplers = samplers,
-            .channels = try ch_list.toOwnedSlice(gpa),
+            .channels = channels,
         };
     }
 
@@ -1372,8 +1574,10 @@ fn loadPrimitive(
     }
 
     if (attrIndex(jp.attributes, "COLOR_0")) |col_acc| {
+        if (col_acc >= root.accessors.len) return error.InvalidAccessorIndex;
         const acc = root.accessors[col_acc];
         const comp = try typeComponents(acc.type);
+        if (comp < 3) return error.UnsupportedAccessorType;
         const cf = try readAccessorFloats(gpa, root, buffers, col_acc);
         defer gpa.free(cf);
         const c_cnt = @min(vert_count, cf.len / comp);
@@ -1724,4 +1928,271 @@ test "PNG encode/decode round-trip and GLB skinned scene + animation evaluation"
     pose.updateWorldTransforms(&scene);
     const jm1 = pose.computeSkinMatrices(&scene, 0, 0);
     try std.testing.expect(jm1[2].cols[0][0] < 0.99);
+}
+
+fn buildTestPngCustom(
+    gpa: Allocator,
+    width: u32,
+    height: u32,
+    color_type: u8,
+    raw_scanlines: []const u8,
+    trns_payload: ?[]const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, &[_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' });
+
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
+    ihdr[8] = 8;
+    ihdr[9] = color_type;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    try appendPngChunk(&out, gpa, "IHDR".*, &ihdr);
+    if (trns_payload) |trns| {
+        try appendPngChunk(&out, gpa, "tRNS".*, trns);
+    }
+
+    var adler: std.hash.Adler32 = .{};
+    adler.update(raw_scanlines);
+    var zlib_buf: std.ArrayList(u8) = .empty;
+    defer zlib_buf.deinit(gpa);
+    try zlib_buf.appendSlice(gpa, &[_]u8{ 0x78, 0x01, 0x01 });
+    var hdr: [4]u8 = undefined;
+    const len_u16: u16 = @intCast(raw_scanlines.len);
+    std.mem.writeInt(u16, hdr[0..2], len_u16, .little);
+    std.mem.writeInt(u16, hdr[2..4], ~len_u16, .little);
+    try zlib_buf.appendSlice(gpa, &hdr);
+    try zlib_buf.appendSlice(gpa, raw_scanlines);
+    var adler_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler_be, adler.adler, .big);
+    try zlib_buf.appendSlice(gpa, &adler_be);
+
+    try appendPngChunk(&out, gpa, "IDAT".*, zlib_buf.items);
+    try appendPngChunk(&out, gpa, "IEND".*, &.{});
+    return out.toOwnedSlice(gpa);
+}
+
+test "decodePng guards integer overflow and applies tRNS transparency for grayscale and RGB" {
+    // 1. Overflowing IHDR dimensions rejected cleanly.
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        try out.appendSlice(std.testing.allocator, &[_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' });
+        var ihdr: [13]u8 = undefined;
+        std.mem.writeInt(u32, ihdr[0..4], 0xFFFF_FFFF, .big);
+        std.mem.writeInt(u32, ihdr[4..8], 0xFFFF_FFFF, .big);
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        try appendPngChunk(&out, std.testing.allocator, "IHDR".*, &ihdr);
+        try appendPngChunk(&out, std.testing.allocator, "IDAT".*, &.{ 0x78, 0x01 });
+        try appendPngChunk(&out, std.testing.allocator, "IEND".*, &.{});
+        try std.testing.expectError(error.UnsupportedPng, decodePng(std.testing.allocator, out.items));
+    }
+
+    // 2. Overflowing chunk length rejected cleanly.
+    {
+        var bad_chunk = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0xFF, 0xFF, 0xFF, 0xFF, 'I', 'H', 'D', 'R', 0, 0, 0, 0 };
+        try std.testing.expectError(error.TruncatedPng, decodePng(std.testing.allocator, &bad_chunk));
+    }
+
+    // 3. Grayscale (color_type = 0) tRNS transparency.
+    {
+        const raw = [_]u8{ 0, 42, 200 };
+        const trns = [_]u8{ 0, 42 };
+        const png = try buildTestPngCustom(std.testing.allocator, 2, 1, 0, &raw, &trns);
+        defer std.testing.allocator.free(png);
+        var img = try decodePng(std.testing.allocator, png);
+        defer img.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(u8, &.{ 42, 42, 42, 0, 200, 200, 200, 255 }, img.pixels);
+    }
+
+    // 4. RGB (color_type = 2) tRNS transparency.
+    {
+        const raw = [_]u8{ 0, 10, 20, 30, 40, 50, 60 };
+        const trns = [_]u8{ 0, 10, 0, 20, 0, 30 };
+        const png = try buildTestPngCustom(std.testing.allocator, 2, 1, 2, &raw, &trns);
+        defer std.testing.allocator.free(png);
+        var img = try decodePng(std.testing.allocator, png);
+        defer img.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 0, 40, 50, 60, 255 }, img.pixels);
+    }
+}
+
+test "loadGltf validates bounds, sparse accessors, COLOR_0, animation leaks, and animates matrix nodes" {
+    // 1. Out-of-bounds image bufferView rejected.
+    {
+        const b64_buf = "AAAA"; // 3 zero bytes
+        const json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":3}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":128}}],\"images\":[{{\"bufferView\":0}}]}}",
+            .{b64_buf},
+        );
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.AccessorOutOfBounds, loadGltf(std.testing.allocator, json, null, null));
+    }
+
+    // 2. COLOR_0 with VEC2 rejected cleanly.
+    {
+        // 3 vec3 positions (36 bytes) + 3 vec2 colors (24 bytes) = 60 bytes
+        const raw_bytes: [60]u8 = @splat(0);
+        const b64_len = std.base64.standard.Encoder.calcSize(raw_bytes.len);
+        const b64 = try std.testing.allocator.alloc(u8, b64_len);
+        defer std.testing.allocator.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, &raw_bytes);
+
+        const json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":60}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}},{{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"COLOR_0\":1}}}}]}}]}}",
+            .{b64},
+        );
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.UnsupportedAccessorType, loadGltf(std.testing.allocator, json, null, null));
+    }
+
+    // 3. Valid sparse u32 index accessor + truncated sparse float accessor rejected.
+    {
+        var bin: std.ArrayList(u8) = .empty;
+        defer bin.deinit(std.testing.allocator);
+        const pos = [_]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&pos)); // off 0, len 36
+        const base_idx = [_]u32{ 0, 1, 0 };
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&base_idx)); // off 36, len 12
+        const sp_idx = [_]u16{2};
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&sp_idx)); // off 48, len 2
+        const sp_val = [_]u32{2};
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&sp_val)); // off 50, len 4
+
+        const b64 = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(bin.items.len));
+        defer std.testing.allocator.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, bin.items);
+
+        const json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":{d}}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}},{{\"buffer\":0,\"byteOffset\":36,\"byteLength\":12}},{{\"buffer\":0,\"byteOffset\":48,\"byteLength\":2}},{{\"buffer\":0,\"byteOffset\":50,\"byteLength\":4}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":1,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\",\"sparse\":{{\"count\":1,\"indices\":{{\"bufferView\":2,\"componentType\":5123}},\"values\":{{\"bufferView\":3}}}}}}] ,\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1}}]}}]}}",
+            .{ b64, bin.items.len },
+        );
+        defer std.testing.allocator.free(json);
+        var sc = try loadGltf(std.testing.allocator, json, null, null);
+        defer sc.deinit();
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, sc.meshes[0].primitives[0].mesh_data.indices);
+
+        // Now test OOB sparse target index in readAccessorFloats.
+        const bad_sp_json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":{d}}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}},{{\"buffer\":0,\"byteOffset\":48,\"byteLength\":2}},{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":12}}],\"accessors\":[{{\"componentType\":5126,\"count\":1,\"type\":\"VEC3\",\"sparse\":{{\"count\":1,\"indices\":{{\"bufferView\":1,\"componentType\":5123}},\"values\":{{\"bufferView\":2}}}}}}] ,\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}}}}]}}]}}",
+            .{ b64, bin.items.len },
+        );
+        defer std.testing.allocator.free(bad_sp_json);
+        try std.testing.expectError(error.AccessorOutOfBounds, loadGltf(std.testing.allocator, bad_sp_json, null, null));
+    }
+
+    // 4. Multi-sampler animation partial failure does not leak earlier samplers; truncated sampler rejected.
+    {
+        const t_vals = [_]f32{ 0.0, 1.0 };
+        const v_vals = [_]f32{ 0, 0, 0, 1, 1, 1 }; // 2 vec3s (24 bytes)
+        var bin: std.ArrayList(u8) = .empty;
+        defer bin.deinit(std.testing.allocator);
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&t_vals)); // off 0, len 8
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&v_vals)); // off 8, len 24
+
+        const b64 = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(bin.items.len));
+        defer std.testing.allocator.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, bin.items);
+
+        // Sampler 0 succeeds; sampler 1 references invalid accessor 99 -> must free sampler 0 cleanly.
+        const leak_json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":32}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8}},{{\"buffer\":0,\"byteOffset\":8,\"byteLength\":24}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}},{{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}}],\"nodes\":[{{\"name\":\"N\"}}],\"animations\":[{{\"samplers\":[{{\"input\":0,\"output\":1}},{{\"input\":0,\"output\":99}}]}}]}}",
+            .{b64},
+        );
+        defer std.testing.allocator.free(leak_json);
+        try std.testing.expectError(error.InvalidAccessorIndex, loadGltf(std.testing.allocator, leak_json, null, null));
+
+        // Channel expecting rotation (stride 4) on a VEC3 output (6 floats < 8 needed) -> InvalidAnimationSampler.
+        const trunc_json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":32}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8}},{{\"buffer\":0,\"byteOffset\":8,\"byteLength\":24}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}},{{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}}],\"nodes\":[{{\"name\":\"N\"}}],\"animations\":[{{\"samplers\":[{{\"input\":0,\"output\":1}}],\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":0,\"path\":\"rotation\"}}}}]}}]}}",
+            .{b64},
+        );
+        defer std.testing.allocator.free(trunc_json);
+        try std.testing.expectError(error.InvalidAnimationSampler, loadGltf(std.testing.allocator, trunc_json, null, null));
+
+        // Direct evaluateSampler on truncated output_values does not panic.
+        var times = [_]f32{ 0.0, 1.0 };
+        var short_out = [_]f32{1.0};
+        const eval = evaluateSampler(.{ .input_times = &times, .output_values = &short_out, .interpolation = .linear }, 0.5, 4);
+        try std.testing.expectEqual(@as(f32, 1.0), eval[3]);
+    }
+
+    // 5. Animated matrix-initialized node preserves decomposed R/S and reflects animated translation.
+    {
+        const rot_y = math.Quat.fromAxisAngle(math.Vec3.unit_y, std.math.pi * 0.5);
+        const bind_mat = math.Mat4.fromTRS(
+            math.Vec3.init(5.0, 6.0, 7.0),
+            rot_y,
+            math.Vec3.init(2.0, 3.0, 4.0),
+        );
+        var m16: [16]f32 = undefined;
+        for (0..4) |c| {
+            for (0..4) |r| m16[c * 4 + r] = bind_mat.cols[c][r];
+        }
+
+        const t_vals = [_]f32{ 0.0, 1.0 };
+        const tr_vals = [_]f32{ 10.0, 20.0, 30.0, 10.0, 20.0, 30.0 };
+        var bin: std.ArrayList(u8) = .empty;
+        defer bin.deinit(std.testing.allocator);
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&t_vals));
+        try bin.appendSlice(std.testing.allocator, std.mem.sliceAsBytes(&tr_vals));
+        const b64 = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(bin.items.len));
+        defer std.testing.allocator.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, bin.items);
+
+        const json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":32}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8}},{{\"buffer\":0,\"byteOffset\":8,\"byteLength\":24}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}},{{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}}],\"nodes\":[{{\"name\":\"MatNode\",\"matrix\":[{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}]}}],\"animations\":[{{\"samplers\":[{{\"input\":0,\"output\":1}}],\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":0,\"path\":\"translation\"}}}}]}}]}}",
+            .{
+                b64,
+                m16[0], m16[1], m16[2],  m16[3],
+                m16[4], m16[5], m16[6],  m16[7],
+                m16[8], m16[9], m16[10], m16[11],
+                m16[12], m16[13], m16[14], m16[15],
+            },
+        );
+        defer std.testing.allocator.free(json);
+
+        var scene = try loadGltf(std.testing.allocator, json, null, null);
+        defer scene.deinit();
+
+        var pose = try SkeletonPose.init(std.testing.allocator, &scene);
+        defer pose.deinit();
+
+        // Bind pose uses node.matrix directly.
+        pose.updateWorldTransforms(&scene);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.0), pose.world_matrices[0].cols[3][0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 6.0), pose.world_matrices[0].cols[3][1], 1e-5);
+
+        // Sampled clip updates translation while preserving decomposed rotation & scale.
+        pose.sampleClip(&scene, 0, 0.5, false);
+        pose.updateWorldTransforms(&scene);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), pose.world_matrices[0].cols[3][0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), pose.world_matrices[0].cols[3][1], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 30.0), pose.world_matrices[0].cols[3][2], 1e-4);
+        try std.testing.expectApproxEqAbs(bind_mat.cols[0][2], pose.world_matrices[0].cols[0][2], 1e-4);
+        try std.testing.expectApproxEqAbs(bind_mat.cols[1][1], pose.world_matrices[0].cols[1][1], 1e-4);
+
+        // Reset restores bind matrix, and direct mutation of pose.translations overrides it.
+        pose.resetToBindPose(&scene);
+        pose.updateWorldTransforms(&scene);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.0), pose.world_matrices[0].cols[3][0], 1e-5);
+
+        pose.translations[0] = math.Vec3.init(-3.0, 2.0, 1.0);
+        pose.updateWorldTransforms(&scene);
+        try std.testing.expectApproxEqAbs(@as(f32, -3.0), pose.world_matrices[0].cols[3][0], 1e-5);
+    }
 }

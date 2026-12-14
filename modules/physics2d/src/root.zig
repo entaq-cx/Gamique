@@ -206,6 +206,84 @@ pub fn runWorldConformanceTests(comptime W: type) !void {
         world.destroyJoint(wj);
         world.destroyJoint(pj);
     }
+
+    // 3. Polygon shapes must survive HandlePool slot buffer reallocation
+    {
+        var world = try W.init(gpa, io, .{
+            .gravity = Vec2.init(0.0, -9.81),
+            .enable_sleep = false,
+        });
+        defer world.deinit();
+
+        const poly_verts = [_]Vec2{
+            Vec2.init(-0.5, -0.5),
+            Vec2.init(0.5, -0.5),
+            Vec2.init(0.5, 0.5),
+            Vec2.init(-0.5, 0.5),
+        };
+        const poly_body = try world.createBody(.{
+            .body_type = .dynamic,
+            .position = Vec2.init(0.0, 3.0),
+            .user_data = 4242,
+        });
+        const poly_shape = try world.addShape(poly_body, .{
+            .geometry = .{ .polygon = .{ .vertices = &poly_verts } },
+            .material = .{ .density = 2.0 },
+            .user_data = 4242,
+        });
+        const initial_mass = world.getMass(poly_body);
+        try std.testing.expectApproxEqAbs(@as(f32, 2.0), initial_mass, 0.05);
+
+        // Force multiple reallocations of the underlying shapes HandlePool array.
+        const filler_body = try world.createBody(.{
+            .body_type = .static,
+            .position = Vec2.init(500.0, 0.0),
+        });
+        for (0..130) |i| {
+            _ = try world.addShape(filler_body, .{
+                .geometry = .{ .circle = .{
+                    .center = Vec2.init(@as(f32, @floatFromInt(i)) * 5.0, 0.0),
+                    .radius = 0.25,
+                } },
+            });
+        }
+
+        // Trigger recomputeBodyMass on poly_body after shapes buffer reallocation.
+        const tmp_shape = try world.addShape(poly_body, .{
+            .geometry = .{ .circle = .{ .radius = 0.1 } },
+            .material = .{ .density = 0.1 },
+        });
+        world.destroyShape(tmp_shape);
+        const recomputed_mass = world.getMass(poly_body);
+        try std.testing.expect(std.math.isFinite(recomputed_mass));
+        try std.testing.expectApproxEqAbs(initial_mass, recomputed_mass, 0.05);
+
+        world.step(1.0 / 60.0);
+        const pos = world.getPosition(poly_body).?;
+        try std.testing.expect(std.math.isFinite(pos.x) and std.math.isFinite(pos.y));
+
+        const ray_hit = world.castRayClosest(Vec2.init(0.0, 6.0), Vec2.init(0.0, -6.0), std.math.maxInt(u64));
+        try std.testing.expect(ray_hit != null);
+        try std.testing.expect(ray_hit.?.body.eql(poly_body));
+        try std.testing.expect(ray_hit.?.shape.eql(poly_shape));
+        try std.testing.expectEqual(@as(u64, 4242), ray_hit.?.user_data);
+
+        const aabb_hits = try world.overlapAabb(gpa, pos.sub(Vec2.splat(1.0)), pos.add(Vec2.splat(1.0)), std.math.maxInt(u64));
+        defer gpa.free(aabb_hits);
+        var found_aabb = false;
+        for (aabb_hits) |h| {
+            if (h.shape.eql(poly_shape) and h.user_data == 4242) found_aabb = true;
+        }
+        try std.testing.expect(found_aabb);
+
+        const pt_hits = try world.overlapPoint(gpa, pos, std.math.maxInt(u64));
+        defer gpa.free(pt_hits);
+        var found_pt = false;
+        for (pt_hits) |h| {
+            if (h.shape.eql(poly_shape) and h.user_data == 4242) found_pt = true;
+        }
+        try std.testing.expect(found_pt);
+    }
 }
 
 test "Physics2D active World conformance" {

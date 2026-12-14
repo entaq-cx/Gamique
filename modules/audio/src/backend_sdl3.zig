@@ -59,7 +59,13 @@ pub const Sdl3AudioBackend = struct {
         }
     }
 
-    pub fn renderFrames(_: *Sdl3AudioBackend, mixer: *mixer_mod.Mixer, out_stereo: []f32) void {
+    pub fn renderFrames(self: *Sdl3AudioBackend, mixer: *mixer_mod.Mixer, out_stereo: []f32) void {
+        if (!c.SDL_LockAudioStream(self.stream)) {
+            core.log.audio.warn("SDL_LockAudioStream failed in renderFrames: {s}", .{std.mem.span(c.SDL_GetError())});
+            @memset(out_stereo, 0.0);
+            return;
+        }
+        defer _ = c.SDL_UnlockAudioStream(self.stream);
         mixer.mixBlock(out_stereo);
     }
 

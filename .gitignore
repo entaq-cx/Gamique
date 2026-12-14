@@ -18,3 +18,7 @@ third_party/
 *.dylib
 .DS_Store
 Thumbs.db
+
+# Local audit notes
+audit.md
+

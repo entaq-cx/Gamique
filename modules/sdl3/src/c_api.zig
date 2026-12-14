@@ -901,6 +901,8 @@ pub extern "c" fn SDL_FlushAudioStream(stream: *AudioStream) bool;
 pub extern "c" fn SDL_ClearAudioStream(stream: *AudioStream) bool;
 pub extern "c" fn SDL_PauseAudioStreamDevice(stream: *AudioStream) bool;
 pub extern "c" fn SDL_ResumeAudioStreamDevice(stream: *AudioStream) bool;
+pub extern "c" fn SDL_LockAudioStream(stream: *AudioStream) bool;
+pub extern "c" fn SDL_UnlockAudioStream(stream: *AudioStream) bool;
 pub extern "c" fn SDL_SetAudioStreamGain(stream: *AudioStream, gain: f32) bool;
 pub extern "c" fn SDL_GetAudioStreamGain(stream: *AudioStream) f32;
 pub extern "c" fn SDL_SetAudioStreamFrequencyRatio(stream: *AudioStream, ratio: f32) bool;

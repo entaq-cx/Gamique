@@ -116,6 +116,9 @@ const MaterialEntry = struct {
 };
 
 pub const PbrRenderer = struct {
+    pub const shadow_flag_csm: u32 = 1;
+    pub const shadow_flag_atlas: u32 = 2;
+
     gpa: Allocator,
     camera: Camera3D = .{},
     sun: lights_mod.DirectionalLight = .{},
@@ -475,8 +478,10 @@ pub const PbrRenderer = struct {
     pub fn createMaterial(self: *PbrRenderer, desc: mat_mod.PbrMaterial) !mat_mod.MaterialHandle {
         const slot: u32 = @intCast(self.gpu_materials.items.len);
         try self.gpu_materials.append(self.gpa, desc.toGpuParams());
+        errdefer _ = self.gpu_materials.pop();
+        const handle = try self.materials.insert(self.gpa, .{ .mat = desc, .gpu_slot = slot });
         self.materials_dirty = true;
-        return self.materials.insert(self.gpa, .{ .mat = desc, .gpu_slot = slot });
+        return handle;
     }
 
     pub fn destroyMaterial(self: *PbrRenderer, handle: mat_mod.MaterialHandle) void {
@@ -520,6 +525,14 @@ pub const PbrRenderer = struct {
                     }
                 }
             }
+        }
+
+        const initial_pending_len = self.pending_tex_uploads.items.len;
+        errdefer {
+            for (self.pending_tex_uploads.items[initial_pending_len..]) |item| {
+                self.gpa.free(item.pixels);
+            }
+            self.pending_tex_uploads.items.len = initial_pending_len;
         }
 
         const tex_handles = try self.gpa.alloc(rhi.TextureHandle, scene.images.len);
@@ -573,8 +586,14 @@ pub const PbrRenderer = struct {
             }
         }.f;
 
+        const initial_gpu_materials_len = self.gpu_materials.items.len;
         const mat_handles = try self.gpa.alloc(mat_mod.MaterialHandle, scene.materials.len);
-        errdefer self.gpa.free(mat_handles);
+        var created_mats: usize = 0;
+        errdefer {
+            for (mat_handles[0..created_mats]) |mh| self.destroyMaterial(mh);
+            self.gpu_materials.items.len = initial_gpu_materials_len;
+            self.gpa.free(mat_handles);
+        }
         for (scene.materials, 0..) |gm, i| {
             const bc = resolveTexSmp(gm.base_color_tex, scene, tex_handles, smp_handles);
             const mr = resolveTexSmp(gm.metallic_roughness_tex, scene, tex_handles, smp_handles);
@@ -603,6 +622,16 @@ pub const PbrRenderer = struct {
                 .emissive_tex = em.tex,
                 .emissive_sampler = em.smp,
             });
+            created_mats += 1;
+        }
+
+        const initial_verts_len = self.geometry.cpu_vertices.items.len;
+        const initial_indices_len = self.geometry.cpu_indices.items.len;
+        errdefer {
+            self.geometry.cpu_vertices.shrinkRetainingCapacity(initial_verts_len);
+            self.geometry.cpu_indices.shrinkRetainingCapacity(initial_indices_len);
+            self.geometry.dirty_vertex_start = @min(self.geometry.dirty_vertex_start, initial_verts_len);
+            self.geometry.dirty_index_start = @min(self.geometry.dirty_index_start, initial_indices_len);
         }
 
         const up_meshes = try self.gpa.alloc(UploadedGltfMesh, scene.meshes.len);
@@ -892,9 +921,11 @@ pub const PbrRenderer = struct {
 
         // 4. Graphics: CSM 4 Cascades + Spot/Point Shadow Atlas
         const need_init_clear = !self.shadows_initialized;
-        const can_shadow = self.shadows_enabled and self.sun.cast_shadows and self.shadows.shadow_pipeline.isValid() and opaque_count > 0;
-        const run_csm = can_shadow or need_init_clear;
-        const run_atlas = (can_shadow and self.shadows.atlas_tasks.items.len > 0) or need_init_clear;
+        const shadow_flags = self.shadowEnableFlags();
+        const csm_active = (shadow_flags & shadow_flag_csm) != 0;
+        const atlas_active = (shadow_flags & shadow_flag_atlas) != 0;
+        const run_csm = csm_active or need_init_clear;
+        const run_atlas = atlas_active or need_init_clear;
         if (run_csm) {
             const csm_names = [4][]const u8{ "pass.csm_0", "pass.csm_1", "pass.csm_2", "pass.csm_3" };
             for (0..shadows_mod.csm_cascade_count) |ci| {
@@ -915,7 +946,7 @@ pub const PbrRenderer = struct {
                     .execute = struct {
                         fn run(rp: *rhi.RenderPass, raw: ?*anyopaque) !void {
                             const c: *PassCtx = @ptrCast(@alignCast(raw.?));
-                            if (c.pbr.shadows_enabled and c.pbr.sun.cast_shadows) {
+                            if ((c.pbr.shadowEnableFlags() & shadow_flag_csm) != 0) {
                                 c.pbr.renderShadowCascade(rp, c.cascade_idx);
                             }
                         }
@@ -938,7 +969,7 @@ pub const PbrRenderer = struct {
                 .execute = struct {
                     fn run(rp: *rhi.RenderPass, raw: ?*anyopaque) !void {
                         const c: *PassCtx = @ptrCast(@alignCast(raw.?));
-                        if (c.pbr.shadows_enabled and c.pbr.shadows.atlas_tasks.items.len > 0) {
+                        if ((c.pbr.shadowEnableFlags() & shadow_flag_atlas) != 0) {
                             c.pbr.renderShadowAtlas(rp);
                         }
                     }
@@ -1000,6 +1031,19 @@ pub const PbrRenderer = struct {
         try self.geometry.uploadIfDirty(device, cp);
         try self.ibl.uploadIfDirty(cp);
 
+        var uploaded: usize = 0;
+        defer if (uploaded > 0) {
+            const remaining = self.pending_tex_uploads.items.len - uploaded;
+            if (remaining > 0) {
+                std.mem.copyForwards(
+                    PendingTextureUpload,
+                    self.pending_tex_uploads.items[0..remaining],
+                    self.pending_tex_uploads.items[uploaded..],
+                );
+            }
+            self.pending_tex_uploads.items.len = remaining;
+        };
+
         for (self.pending_tex_uploads.items) |item| {
             try cp.uploadTexture(item.handle, .{
                 .width = item.width,
@@ -1007,8 +1051,8 @@ pub const PbrRenderer = struct {
                 .cycle = true,
             }, item.pixels);
             self.gpa.free(item.pixels);
+            uploaded += 1;
         }
-        self.pending_tex_uploads.clearRetainingCapacity();
 
         if (self.materials_dirty and self.gpu_materials.items.len > 0) {
             try cp.uploadBufferWithCycle(
@@ -1095,7 +1139,7 @@ pub const PbrRenderer = struct {
         }
     }
 
-    fn bindMaterialTextures(self: *const PbrRenderer, rp: *rhi.RenderPass, mat_handle: mat_mod.MaterialHandle) void {
+    fn materialTextureBindings(self: *const PbrRenderer, mat_handle: mat_mod.MaterialHandle) [10]rhi.TextureSamplerBinding {
         const mat = if (self.materials.getConst(mat_handle)) |m| m.mat else mat_mod.PbrMaterial{};
 
         const pickTex = struct {
@@ -1109,42 +1153,49 @@ pub const PbrRenderer = struct {
             }
         }.f;
 
-        const bindings = [10]rhi.TextureSamplerBinding{
+        return [10]rhi.TextureSamplerBinding{
             .{ .texture = pickTex(mat.base_color_tex, self.default_white_tex), .sampler = pickSmp(mat.base_color_sampler, self.default_sampler) },
             .{ .texture = pickTex(mat.metallic_roughness_tex, self.default_white_tex), .sampler = pickSmp(mat.metallic_roughness_sampler, self.default_sampler) },
             .{ .texture = pickTex(mat.normal_tex, self.default_normal_tex), .sampler = pickSmp(mat.normal_sampler, self.default_sampler) },
             .{ .texture = pickTex(mat.occlusion_tex, self.default_white_tex), .sampler = pickSmp(mat.occlusion_sampler, self.default_sampler) },
-            .{ .texture = pickTex(mat.emissive_tex, self.default_black_tex), .sampler = pickSmp(mat.emissive_sampler, self.default_sampler) },
+            .{ .texture = pickTex(mat.emissive_tex, self.default_white_tex), .sampler = pickSmp(mat.emissive_sampler, self.default_sampler) },
             .{ .texture = self.ibl.irradiance_cube, .sampler = self.ibl.cube_sampler },
             .{ .texture = self.ibl.prefiltered_cube, .sampler = self.ibl.cube_sampler },
             .{ .texture = self.ibl.brdf_lut, .sampler = self.ibl.lut_sampler },
             .{ .texture = self.shadows.csm_texture, .sampler = self.shadows.shadow_sampler },
             .{ .texture = self.shadows.atlas_texture, .sampler = self.shadows.shadow_sampler },
         };
-        rp.bindFragmentSamplers(0, &bindings);
     }
 
-    fn renderMainPass(self: *const PbrRenderer, rp: *rhi.RenderPass, viewport_w: u32, viewport_h: u32) void {
+    fn bindMaterialTextures(self: *const PbrRenderer, rp: *rhi.RenderPass, mat_handle: mat_mod.MaterialHandle) void {
+        rp.bindFragmentSamplers(0, &self.materialTextureBindings(mat_handle));
+    }
+
+    fn hasShadowCasters(self: *const PbrRenderer) bool {
+        for (self.opaque_queue.items) |item| {
+            if (item.cast_shadow) return true;
+        }
+        return false;
+    }
+
+    fn shadowEnableFlags(self: *const PbrRenderer) u32 {
+        if (!self.shadows_enabled or !self.shadows.shadow_pipeline.isValid() or !self.hasShadowCasters()) {
+            return 0;
+        }
+        var flags: u32 = 0;
+        if (self.sun.cast_shadows) flags |= shadow_flag_csm;
+        if (self.shadows.atlas_tasks.items.len > 0) flags |= shadow_flag_atlas;
+        return flags;
+    }
+
+    fn buildSceneUniform(self: *const PbrRenderer, viewport_w: u32, viewport_h: u32) PbrSceneUniform {
         const fw: f32 = @floatFromInt(@max(viewport_w, 1));
         const fh: f32 = @floatFromInt(@max(viewport_h, 1));
-        const aspect = fw / fh;
-        const view = self.camera.viewMatrix();
-        const proj = self.camera.projMatrix(aspect);
-        const vp = proj.mul(view);
-
-        rp.setViewport(.{ .width = fw, .height = fh });
-        rp.setScissor(.{ .width = @intCast(@max(viewport_w, 1)), .height = @intCast(@max(viewport_h, 1)) });
-
         const sun_dir = self.sun.direction.normalize();
-        const cam_u: PbrCameraUniform = .{
-            .view_proj = vp,
-            .view_mat = view,
-            .camera_pos = .{ self.camera.position.x, self.camera.position.y, self.camera.position.z, 1.0 },
-        };
-        const scene_u: PbrSceneUniform = .{
+        return .{
             .camera_pos_ibl = .{ self.camera.position.x, self.camera.position.y, self.camera.position.z, self.ibl_intensity },
             .sun_dir_intensity = .{ sun_dir.x, sun_dir.y, sun_dir.z, self.sun.intensity },
-            .sun_color_enabled = .{ self.sun.color.r, self.sun.color.g, self.sun.color.b, if (self.shadows_enabled and self.sun.cast_shadows) 1.0 else 0.0 },
+            .sun_color_enabled = .{ self.sun.color.r, self.sun.color.g, self.sun.color.b, @floatFromInt(self.shadowEnableFlags()) },
             .csm_splits = .{
                 self.shadows.cascades[0].split_depth,
                 self.shadows.cascades[1].split_depth,
@@ -1171,6 +1222,25 @@ pub const PbrRenderer = struct {
                 self.shadows.cascades[3].view_proj,
             },
         };
+    }
+
+    fn renderMainPass(self: *const PbrRenderer, rp: *rhi.RenderPass, viewport_w: u32, viewport_h: u32) void {
+        const fw: f32 = @floatFromInt(@max(viewport_w, 1));
+        const fh: f32 = @floatFromInt(@max(viewport_h, 1));
+        const aspect = fw / fh;
+        const view = self.camera.viewMatrix();
+        const proj = self.camera.projMatrix(aspect);
+        const vp = proj.mul(view);
+
+        rp.setViewport(.{ .width = fw, .height = fh });
+        rp.setScissor(.{ .width = @intCast(@max(viewport_w, 1)), .height = @intCast(@max(viewport_h, 1)) });
+
+        const cam_u: PbrCameraUniform = .{
+            .view_proj = vp,
+            .view_mat = view,
+            .camera_pos = .{ self.camera.position.x, self.camera.position.y, self.camera.position.z, 1.0 },
+        };
+        const scene_u = self.buildSceneUniform(viewport_w, viewport_h);
 
         // 1. Opaque GPU-Driven Indirect Batches
         if (self.opaque_pipe.isValid() and self.geometry.vertex_buffer.isValid() and self.culler.opaque_batches.items.len > 0) {
@@ -1317,4 +1387,405 @@ test "PbrRenderer executes full Milestone 0.4 RenderGraph (compute cull + cluste
     try std.testing.expectEqual(@as(u32, 2), pbr.last_stats.submitted_opaque);
     try std.testing.expectEqual(@as(u32, 1), pbr.last_stats.submitted_transparent);
     try std.testing.expectEqual(@as(u32, 7), pbr.last_stats.shadow_atlas_tiles);
+}
+
+test "PbrRenderer.performUploads compacts uploaded prefix on partial error without double-free" {
+    const platform = @import("gamique_platform");
+    const test_bundle: PbrShaderBundle = .{
+        .frustum_cull = .{ .spirv = "cull_cs", .num_readonly_storage_buffers = 1, .num_readwrite_storage_buffers = 1, .num_uniform_buffers = 1, .threadcount_x = 64 },
+        .cluster_cull = .{ .spirv = "cluster_cs", .num_readonly_storage_buffers = 1, .num_readwrite_storage_buffers = 2, .num_uniform_buffers = 1, .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .spirv = "svs" },
+        .shadow_frag = .{ .stage = .fragment, .spirv = "sfs" },
+        .mesh_vert = .{ .stage = .vertex, .spirv = "mvs" },
+        .mesh_frag = .{ .stage = .fragment, .spirv = "mfs" },
+        .skybox_vert = .{ .stage = .vertex, .spirv = "skvs" },
+        .skybox_frag = .{ .stage = .fragment, .spirv = "skfs" },
+    };
+
+    // Case 1: partial failure compacts uploaded prefix so retry succeeds cleanly.
+    {
+        var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+        defer win.deinit();
+        var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+        defer dev.deinit();
+
+        var pbr = try PbrRenderer.init(std.testing.allocator, &dev, test_bundle, .{});
+        defer pbr.deinit(&dev);
+
+        try std.testing.expectEqual(@as(usize, 3), pbr.pending_tex_uploads.items.len);
+
+        const bad_pixels = try std.testing.allocator.dupe(u8, &.{ 1, 2, 3, 4 });
+        errdefer std.testing.allocator.free(bad_pixels);
+        try pbr.pending_tex_uploads.append(std.testing.allocator, .{
+            .handle = .invalid,
+            .width = 1,
+            .height = 1,
+            .pixels = bad_pixels,
+        });
+
+        const valid_tex = try dev.createTexture(.{
+            .width = 1,
+            .height = 1,
+            .format = .rgba8_unorm,
+            .usage = .{ .sampler = true },
+            .label = "test.valid_after_bad",
+        });
+        defer dev.destroyTexture(valid_tex);
+
+        const valid_pixels = try std.testing.allocator.dupe(u8, &.{ 10, 20, 30, 255 });
+        errdefer std.testing.allocator.free(valid_pixels);
+        try pbr.pending_tex_uploads.append(std.testing.allocator, .{
+            .handle = valid_tex,
+            .width = 1,
+            .height = 1,
+            .pixels = valid_pixels,
+        });
+
+        {
+            var cmd = try dev.beginCommandBuffer();
+            var cp = try dev.beginCopyPass(&cmd);
+            try std.testing.expectError(error.InvalidHandle, pbr.performUploads(&dev, &cp));
+            cp.end();
+            dev.cancel(&cmd);
+        }
+
+        // The 3 default solid textures were uploaded & freed and compacted out.
+        try std.testing.expectEqual(@as(usize, 2), pbr.pending_tex_uploads.items.len);
+        try std.testing.expectEqual(rhi.TextureHandle.invalid, pbr.pending_tex_uploads.items[0].handle);
+        try std.testing.expect(pbr.pending_tex_uploads.items[1].handle.eql(valid_tex));
+
+        // Remove the bad entry and retry remaining upload.
+        const removed = pbr.pending_tex_uploads.orderedRemove(0);
+        std.testing.allocator.free(removed.pixels);
+
+        {
+            var cmd = try dev.beginCommandBuffer();
+            var cp = try dev.beginCopyPass(&cmd);
+            try pbr.performUploads(&dev, &cp);
+            cp.end();
+            try dev.submit(&cmd);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pbr.pending_tex_uploads.items.len);
+    }
+
+    // Case 2: immediate deinit after partial failure must not double-free or leak.
+    {
+        var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+        defer win.deinit();
+        var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+        defer dev.deinit();
+
+        var pbr = try PbrRenderer.init(std.testing.allocator, &dev, test_bundle, .{});
+        defer pbr.deinit(&dev);
+
+        const bad_pixels = try std.testing.allocator.dupe(u8, &.{ 9, 8, 7, 6 });
+        try pbr.pending_tex_uploads.append(std.testing.allocator, .{
+            .handle = .invalid,
+            .width = 1,
+            .height = 1,
+            .pixels = bad_pixels,
+        });
+
+        var cmd = try dev.beginCommandBuffer();
+        var cp = try dev.beginCopyPass(&cmd);
+        try std.testing.expectError(error.InvalidHandle, pbr.performUploads(&dev, &cp));
+        cp.end();
+        dev.cancel(&cmd);
+
+        try std.testing.expectEqual(@as(usize, 1), pbr.pending_tex_uploads.items.len);
+    }
+}
+
+test "PbrRenderer binds default_white_tex for emissive fallback and respects explicit emissive_tex" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var pbr = try PbrRenderer.init(std.testing.allocator, &dev, null, .{});
+    defer pbr.deinit(&dev);
+
+    const emissive_mat = try pbr.createMaterial(.{
+        .emissive_factor = math.Vec3.init(1.2, 3.8, 5.2),
+    });
+    const fallback_bindings = pbr.materialTextureBindings(emissive_mat);
+    try std.testing.expect(fallback_bindings[4].texture.eql(pbr.default_white_tex));
+
+    const explicit_tex = try dev.createTexture(.{
+        .width = 2,
+        .height = 2,
+        .format = .rgba8_srgb,
+        .usage = .{ .sampler = true },
+        .label = "test.emissive",
+    });
+    defer dev.destroyTexture(explicit_tex);
+
+    const textured_mat = try pbr.createMaterial(.{
+        .emissive_factor = math.Vec3.init(1.0, 1.0, 1.0),
+        .emissive_tex = explicit_tex,
+    });
+    const explicit_bindings = pbr.materialTextureBindings(textured_mat);
+    try std.testing.expect(explicit_bindings[4].texture.eql(explicit_tex));
+
+    const def_mat = pbr.materials.getConst(pbr.default_material).?.mat;
+    try std.testing.expectEqual(@as(f32, 0.0), def_mat.emissive_factor.x);
+    try std.testing.expectEqual(@as(f32, 0.0), def_mat.emissive_factor.y);
+    try std.testing.expectEqual(@as(f32, 0.0), def_mat.emissive_factor.z);
+}
+
+test "PbrRenderer gates CSM vs shadow atlas independently and clears stale shadow state when no casters exist" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const bundle: PbrShaderBundle = .{
+        .frustum_cull = .{ .spirv = "cull_cs", .num_readonly_storage_buffers = 1, .num_readwrite_storage_buffers = 1, .num_uniform_buffers = 1, .threadcount_x = 64 },
+        .cluster_cull = .{ .spirv = "cluster_cs", .num_readonly_storage_buffers = 1, .num_readwrite_storage_buffers = 2, .num_uniform_buffers = 1, .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .spirv = "svs" },
+        .shadow_frag = .{ .stage = .fragment, .spirv = "sfs" },
+        .mesh_vert = .{ .stage = .vertex, .spirv = "mvs" },
+        .mesh_frag = .{ .stage = .fragment, .spirv = "mfs" },
+        .skybox_vert = .{ .stage = .vertex, .spirv = "skvs" },
+        .skybox_frag = .{ .stage = .fragment, .spirv = "skfs" },
+    };
+
+    var pbr = try PbrRenderer.init(std.testing.allocator, &dev, bundle, .{});
+    defer pbr.deinit(&dev);
+
+    var cube = try mesh_mod.generatePbrCube(std.testing.allocator, 1.0);
+    defer cube.deinit(std.testing.allocator);
+    const cube_slice = try pbr.appendMesh(&cube);
+
+    const glass_mat = try pbr.createMaterial(.{
+        .base_color_factor = math.Color.rgba(0.4, 0.7, 1.0, 0.5),
+        .alpha_mode = .blend,
+    });
+
+    var pool = graph_mod.TransientTexturePool.init(std.testing.allocator);
+    defer pool.deinit(&dev);
+    var arena = core.FrameArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const runGraphFrame = struct {
+        fn run(
+            r: *PbrRenderer,
+            d: *rhi.Device,
+            w: *platform.MockWindow,
+            p: *graph_mod.TransientTexturePool,
+            a: *core.FrameArena,
+            frame_idx: u64,
+        ) !u32 {
+            a.reset();
+            var rg = graph_mod.RenderGraph.init(a.allocator());
+            const hdr_rt = try rg.createTransientTexture("hdr_rt", .{
+                .width = 320,
+                .height = 240,
+                .format = .rgba16_float,
+                .usage = .{ .color_target = true, .sampler = true },
+            });
+            const depth_rt = try rg.createTransientTexture("depth_rt", .{
+                .width = 320,
+                .height = 240,
+                .format = d.depthStencilFormat(),
+                .usage = .{ .depth_stencil_target = true },
+            });
+            try r.addPasses(&rg, d, 320, 240, .{ .transient = hdr_rt }, null, .{ .transient = depth_rt }, .rgba16_float, d.depthStencilFormat(), .x1, math.Color.black);
+            d.resetFrameCounters();
+            var cmd = try d.beginCommandBuffer();
+            _ = try d.acquireSwapchain(&cmd, w);
+            _ = try rg.executeWithPool(d, &cmd, p, frame_idx, null, null);
+            try d.submit(&cmd);
+            return d.frameCounters().render_passes;
+        }
+    }.run;
+
+    // Frame 1: CSM + atlas active with opaque caster.
+    pbr.beginFrame();
+    pbr.drawMeshSlice(cube_slice, .{});
+    pbr.addPointLight(.{ .position = math.Vec3.init(0, 3, 0), .range = 10.0, .cast_shadows = true });
+    pbr.addSpotLight(.{ .position = math.Vec3.init(2, 4, 1), .direction = math.Vec3.init(-1, -1, 0), .cast_shadows = true });
+    try std.testing.expectEqual(@as(u32, 6), try runGraphFrame(&pbr, &dev, &win, &pool, &arena, 1));
+    try std.testing.expectEqual(@as(u32, 3), pbr.shadowEnableFlags());
+    try std.testing.expectEqual(@as(f32, 3.0), pbr.buildSceneUniform(320, 240).sun_color_enabled[3]);
+
+    // Frame 2: sun.cast_shadows = false must still run and sample spot/point atlas shadows.
+    pbr.sun.cast_shadows = false;
+    pbr.beginFrame();
+    pbr.drawMeshSlice(cube_slice, .{});
+    pbr.addSpotLight(.{ .position = math.Vec3.init(2, 4, 1), .direction = math.Vec3.init(-1, -1, 0), .cast_shadows = true });
+    try std.testing.expectEqual(@as(u32, 2), try runGraphFrame(&pbr, &dev, &win, &pool, &arena, 2)); // 1 atlas + 1 main
+    try std.testing.expectEqual(@as(u32, PbrRenderer.shadow_flag_atlas), pbr.shadowEnableFlags());
+    try std.testing.expectEqual(@as(f32, 2.0), pbr.buildSceneUniform(320, 240).sun_color_enabled[3]);
+
+    // Frame 3: zero opaque objects (transparent only) disables both shadow flags to prevent stale shadows.
+    pbr.sun.cast_shadows = true;
+    pbr.beginFrame();
+    pbr.drawMeshSlice(cube_slice, .{ .material = glass_mat });
+    pbr.addPointLight(.{ .position = math.Vec3.init(0, 3, 0), .range = 10.0, .cast_shadows = true });
+    pbr.addSpotLight(.{ .position = math.Vec3.init(2, 4, 1), .direction = math.Vec3.init(-1, -1, 0), .cast_shadows = true });
+    try std.testing.expectEqual(@as(u32, 1), try runGraphFrame(&pbr, &dev, &win, &pool, &arena, 3));
+    try std.testing.expectEqual(@as(u32, 0), pbr.shadowEnableFlags());
+    try std.testing.expectEqual(@as(f32, 0.0), pbr.buildSceneUniform(320, 240).sun_color_enabled[3]);
+
+    // Frame 4: opaque object with cast_shadow = false disables shadow passes and shader sampling.
+    pbr.beginFrame();
+    pbr.drawMeshSlice(cube_slice, .{ .cast_shadow = false });
+    pbr.drawMeshSlice(cube_slice, .{ .material = glass_mat });
+    pbr.addSpotLight(.{ .position = math.Vec3.init(2, 4, 1), .direction = math.Vec3.init(-1, -1, 0), .cast_shadows = true });
+    try std.testing.expectEqual(@as(u32, 1), try runGraphFrame(&pbr, &dev, &win, &pool, &arena, 4));
+    try std.testing.expectEqual(@as(u32, 0), pbr.shadowEnableFlags());
+    try std.testing.expectEqual(@as(f32, 0.0), pbr.buildSceneUniform(320, 240).sun_color_enabled[3]);
+
+    // Frame 5: shadows_enabled = false disables all shadow sampling even with casters present.
+    pbr.shadows_enabled = false;
+    pbr.beginFrame();
+    pbr.drawMeshSlice(cube_slice, .{});
+    pbr.addSpotLight(.{ .position = math.Vec3.init(2, 4, 1), .direction = math.Vec3.init(-1, -1, 0), .cast_shadows = true });
+    try std.testing.expectEqual(@as(u32, 1), try runGraphFrame(&pbr, &dev, &win, &pool, &arena, 5));
+    try std.testing.expectEqual(@as(u32, 0), pbr.shadowEnableFlags());
+    try std.testing.expectEqual(@as(f32, 0.0), pbr.buildSceneUniform(320, 240).sun_color_enabled[3]);
+}
+
+test "PbrRenderer.uploadGltfScene rolls back pending uploads, materials, and geometry cleanly on error" {
+    const platform = @import("gamique_platform");
+
+    // Case A: GPU texture creation error mid-image loop rolls back pending uploads & textures.
+    {
+        var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+        defer win.deinit();
+        var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+        defer dev.deinit();
+
+        var pbr = try PbrRenderer.init(std.testing.allocator, &dev, null, .{});
+        defer pbr.deinit(&dev);
+
+        const init_pending = pbr.pending_tex_uploads.items.len;
+        const init_textures = dev.textures.count();
+
+        var pix0: [2 * 2 * 4]u8 = @splat(255);
+        var images = [_]gltf_mod.GltfImage{
+            .{ .width = 2, .height = 2, .pixels = &pix0 },
+            .{ .width = 0, .height = 2, .pixels = &.{} }, // triggers ResourceCreationFailed
+        };
+        const bad_scene: gltf_mod.GltfScene = .{
+            .gpa = std.testing.allocator,
+            .images = &images,
+        };
+
+        try std.testing.expectError(error.ResourceCreationFailed, pbr.uploadGltfScene(&dev, &bad_scene));
+        try std.testing.expectEqual(init_pending, pbr.pending_tex_uploads.items.len);
+        try std.testing.expectEqual(init_textures, dev.textures.count());
+
+        var cmd = try dev.beginCommandBuffer();
+        var cp = try dev.beginCopyPass(&cmd);
+        try pbr.performUploads(&dev, &cp);
+        cp.end();
+        try dev.submit(&cmd);
+        try std.testing.expectEqual(@as(usize, 0), pbr.pending_tex_uploads.items.len);
+    }
+
+    // Case B: Exhaustive OOM injection across images, samplers, materials, and meshes.
+    {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = std.math.maxInt(usize),
+        });
+        const fail_gpa = failing.allocator();
+
+        var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+        defer win.deinit();
+        var dev = try rhi.Device.init(fail_gpa, &win, .{});
+        defer dev.deinit();
+
+        var pbr = try PbrRenderer.init(fail_gpa, &dev, null, .{});
+        defer pbr.deinit(&dev);
+
+        var pix0: [2 * 2 * 4]u8 = @splat(200);
+        var pix1: [2 * 2 * 4]u8 = @splat(100);
+        var images = [_]gltf_mod.GltfImage{
+            .{ .width = 2, .height = 2, .pixels = &pix0 },
+            .{ .width = 2, .height = 2, .pixels = &pix1 },
+        };
+        var samplers = [_]gltf_mod.GltfSampler{ .{}, .{} };
+        var textures = [_]gltf_mod.GltfTexture{
+            .{ .image_index = 0, .sampler_index = 0 },
+            .{ .image_index = 1, .sampler_index = 1 },
+        };
+        var materials = [_]gltf_mod.GltfMaterial{
+            .{ .base_color_tex = 0, .emissive_tex = 1 },
+            .{ .normal_tex = 1, .metallic_roughness_tex = 0 },
+        };
+        var verts0 = [_]mesh_mod.PbrVertex{
+            .{ .pos = .{ 0, 0, 0 }, .normal = .{ 0, 1, 0 } },
+            .{ .pos = .{ 1, 0, 0 }, .normal = .{ 0, 1, 0 } },
+            .{ .pos = .{ 0, 1, 0 }, .normal = .{ 0, 1, 0 } },
+        };
+        var idx0 = [_]u32{ 0, 1, 2 };
+        var verts1 = [_]mesh_mod.PbrVertex{
+            .{ .pos = .{ 0, 0, 1 }, .normal = .{ 0, 1, 0 } },
+            .{ .pos = .{ 1, 0, 1 }, .normal = .{ 0, 1, 0 } },
+            .{ .pos = .{ 0, 1, 1 }, .normal = .{ 0, 1, 0 } },
+        };
+        var idx1 = [_]u32{ 0, 1, 2 };
+        var prims0 = [_]gltf_mod.GltfPrimitive{.{
+            .mesh_data = .{ .vertices = &verts0, .indices = &idx0, .bounds = .{} },
+            .material_index = 0,
+        }};
+        var prims1 = [_]gltf_mod.GltfPrimitive{.{
+            .mesh_data = .{ .vertices = &verts1, .indices = &idx1, .bounds = .{} },
+            .material_index = 1,
+        }};
+        var meshes = [_]gltf_mod.GltfMesh{
+            .{ .primitives = &prims0 },
+            .{ .primitives = &prims1 },
+        };
+        const scene: gltf_mod.GltfScene = .{
+            .gpa = std.testing.allocator,
+            .images = &images,
+            .samplers = &samplers,
+            .textures = &textures,
+            .materials = &materials,
+            .meshes = &meshes,
+        };
+
+        const init_pending = pbr.pending_tex_uploads.items.len;
+        const init_mats = pbr.materials.count();
+        const init_gpu_mats = pbr.gpu_materials.items.len;
+        const init_verts = pbr.geometry.cpu_vertices.items.len;
+        const init_indices = pbr.geometry.cpu_indices.items.len;
+        const init_textures = dev.textures.count();
+        const init_samplers = dev.samplers.count();
+
+        var step: usize = 0;
+        var saw_oom = false;
+        while (true) : (step += 1) {
+            failing.fail_index = failing.alloc_index + step;
+            if (pbr.uploadGltfScene(&dev, &scene)) |up_const| {
+                failing.fail_index = std.math.maxInt(usize);
+                var up = up_const;
+                var cmd = try dev.beginCommandBuffer();
+                var cp = try dev.beginCopyPass(&cmd);
+                try pbr.performUploads(&dev, &cp);
+                cp.end();
+                try dev.submit(&cmd);
+                try std.testing.expectEqual(@as(usize, 0), pbr.pending_tex_uploads.items.len);
+                up.deinit(&dev, &pbr);
+                break;
+            } else |err| {
+                failing.fail_index = std.math.maxInt(usize);
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+                try std.testing.expectEqual(init_pending, pbr.pending_tex_uploads.items.len);
+                try std.testing.expectEqual(init_mats, pbr.materials.count());
+                try std.testing.expectEqual(init_gpu_mats, pbr.gpu_materials.items.len);
+                try std.testing.expectEqual(init_verts, pbr.geometry.cpu_vertices.items.len);
+                try std.testing.expectEqual(init_indices, pbr.geometry.cpu_indices.items.len);
+                try std.testing.expectEqual(init_textures, dev.textures.count());
+                try std.testing.expectEqual(init_samplers, dev.samplers.count());
+            }
+        }
+        try std.testing.expect(saw_oom);
+    }
 }

@@ -49,7 +49,7 @@ StructuredBuffer<GpuShadowAtlasEntry> shadow_atlas_entries : register(t14, space
 cbuffer PbrSceneUniform : register(b0, space3) {
     float4 camera_pos_ibl;       // xyz = camera world pos, w = ibl_intensity
     float4 sun_dir_intensity;    // xyz = normalized dir toward sun, w = sun_intensity
-    float4 sun_color_enabled;    // rgb = linear sun color, w = shadows_enabled (0 or 1)
+    float4 sun_color_enabled;    // rgb = linear sun color, w = shadow flags bitmask as float (bit 0 = CSM, bit 1 = atlas)
     float4 csm_splits;           // x,y,z,w = far view depth of cascades 0..3
     float4 cluster_params;       // x = screen_w, y = screen_h, z = near_z, w = far_z
     uint4  cluster_dims;         // x = tiles_x, y = tiles_y, z = slices_z, w = prefilter_max_mip
@@ -155,7 +155,8 @@ float sampleCsmCascade(uint cascade_idx, float3 world_pos, float3 N, float ndotl
 }
 
 float sampleDirectionalShadow(float3 world_pos, float3 N, float view_depth, float ndotl) {
-    if (sun_color_enabled.w < 0.5) return 1.0;
+    uint shadow_flags = (uint)max(sun_color_enabled.w + 0.5, 0.0);
+    if ((shadow_flags & 1u) == 0u) return 1.0;
 
     uint cascade = 3u;
     if (view_depth < csm_splits.x) cascade = 0u;
@@ -268,6 +269,8 @@ float4 main(PSInput input) : SV_Target0 {
     uint2 grid_entry = cluster_grid[cluster_id];
     uint list_offset = grid_entry.x;
     uint list_count = grid_entry.y;
+    uint shadow_flags = (uint)max(sun_color_enabled.w + 0.5, 0.0);
+    bool atlas_shadows_enabled = (shadow_flags & 2u) != 0u;
 
     for (uint ci = 0u; ci < list_count; ++ci) {
         uint li = cluster_indices[list_offset + ci];
@@ -292,7 +295,7 @@ float4 main(PSInput input) : SV_Target0 {
         if (attenuation <= 1e-5) continue;
 
         float light_shadow = 1.0;
-        if (sun_color_enabled.w > 0.5 && l.type_outer_shadow.z != 0xFFFFFFFFu) {
+        if (atlas_shadows_enabled && l.type_outer_shadow.z != 0xFFFFFFFFu) {
             float ndotl = max(dot(N, L), 0.0);
             if (l.type_outer_shadow.w == 6u) {
                 uint face = selectCubeFace(-to_light);

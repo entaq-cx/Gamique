@@ -27,9 +27,21 @@ pub fn SpscRingBuffer(comptime T: type, comptime capacity_pow2: usize) type {
             return .{};
         }
 
+        /// Resets both head and tail to zero. Only safe when no producer or consumer
+        /// thread is concurrently accessing the ring buffer (quiescent/single-threaded).
         pub inline fn clear(self: *Self) void {
             self.head.store(0, .release);
             self.tail.store(0, .release);
+        }
+
+        /// Consumer-only lock-free flush advancing `tail` to the current `head`.
+        /// Safe to call from the consumer thread concurrently with an active producer.
+        pub inline fn discardAll(self: *Self) usize {
+            const t = self.tail.load(.monotonic);
+            const h = self.head.load(.acquire);
+            const dropped = h -% t;
+            self.tail.store(h, .release);
+            return dropped;
         }
 
         pub inline fn availableRead(self: *const Self) usize {
@@ -146,4 +158,41 @@ test "SpscRingBuffer concurrent producer/consumer thread stress test" {
         }
     }
     producer.join();
+}
+
+test "SpscRingBuffer consumer discardAll never wraps under concurrent producer" {
+    var rb = SpscRingBuffer(u64, 256).init();
+    var done = std.atomic.Value(bool).init(false);
+
+    const producer = try core.compat.Thread.spawn(.{}, struct {
+        fn run(q: *SpscRingBuffer(u64, 256), stop_flag: *const std.atomic.Value(bool)) void {
+            var batch: [16]u64 = undefined;
+            var val: u64 = 0;
+            while (!stop_flag.load(.acquire)) {
+                for (&batch) |*b| {
+                    b.* = val;
+                    val +%= 1;
+                }
+                _ = q.pushSlice(&batch);
+                const avail_w = q.availableWrite();
+                std.debug.assert(avail_w <= @TypeOf(q.*).capacity);
+            }
+        }
+    }.run, .{ &rb, &done });
+
+    var scratch: [8]u64 = undefined;
+    var iter: usize = 0;
+    while (iter < 10_000) : (iter += 1) {
+        const avail_r = rb.availableRead();
+        try std.testing.expect(avail_r <= 256);
+        _ = rb.popSlice(&scratch);
+        if ((iter % 7) == 0) {
+            const dropped = rb.discardAll();
+            try std.testing.expect(dropped <= 256);
+        }
+    }
+    done.store(true, .release);
+    producer.join();
+    try std.testing.expect(rb.availableRead() <= 256);
+    try std.testing.expect(rb.availableWrite() <= 256);
 }

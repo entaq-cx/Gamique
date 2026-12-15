@@ -22,6 +22,8 @@ pub const PbrShaderBundle = struct {
     cluster_cull: rhi.ComputePipelineDesc,
     shadow_vert: rhi.ShaderDesc,
     shadow_frag: rhi.ShaderDesc,
+    shadow_mask_vert: ?rhi.ShaderDesc = null,
+    shadow_mask_frag: ?rhi.ShaderDesc = null,
     mesh_vert: rhi.ShaderDesc,
     mesh_frag: rhi.ShaderDesc,
     skybox_vert: rhi.ShaderDesc,
@@ -136,6 +138,7 @@ pub const PbrRenderer = struct {
 
     materials: core.HandlePool(mat_mod.MaterialHandle.tag_type, MaterialEntry) = .{},
     gpu_materials: std.ArrayList(mat_mod.GpuMaterialParams) = .empty,
+    free_material_slots: std.ArrayList(u32) = .empty,
     materials_buf: rhi.BufferHandle = .invalid,
     materials_capacity: usize = 0,
     materials_dirty: bool = true,
@@ -154,6 +157,8 @@ pub const PbrRenderer = struct {
     opaque_queue: std.ArrayList(cull_mod.SubmittedObject) = .empty,
     transparent_queue: std.ArrayList(cull_mod.SubmittedObject) = .empty,
     total_objects_buf_count: usize = 0,
+    csm_init_mask: u4 = 0,
+    atlas_initialized: bool = false,
     shadows_initialized: bool = false,
     last_stats: PbrStats = .{},
 
@@ -162,6 +167,7 @@ pub const PbrRenderer = struct {
     skybox_vs: rhi.ShaderHandle = .invalid,
     skybox_fs: rhi.ShaderHandle = .invalid,
     opaque_pipe: rhi.PipelineHandle = .invalid,
+    opaque_double_sided_pipe: rhi.PipelineHandle = .invalid,
     blend_pipe: rhi.PipelineHandle = .invalid,
     skybox_pipe: rhi.PipelineHandle = .invalid,
     target_color_format: rhi.TextureFormat = .rgba16_float,
@@ -191,6 +197,15 @@ pub const PbrRenderer = struct {
         .{ .location = 7, .buffer_slot = 1, .format = .uint, .offset = 0 },
     };
 
+    pub const shadow_mask_vertex_attributes = [_]rhi.VertexAttribute{
+        .{ .location = 0, .buffer_slot = 0, .format = .float3, .offset = @offsetOf(mesh_mod.PbrVertex, "pos") },
+        .{ .location = 3, .buffer_slot = 0, .format = .float2, .offset = @offsetOf(mesh_mod.PbrVertex, "uv") },
+        .{ .location = 4, .buffer_slot = 0, .format = .float4, .offset = @offsetOf(mesh_mod.PbrVertex, "color") },
+        .{ .location = 5, .buffer_slot = 0, .format = .ushort4, .offset = @offsetOf(mesh_mod.PbrVertex, "joints") },
+        .{ .location = 6, .buffer_slot = 0, .format = .float4, .offset = @offsetOf(mesh_mod.PbrVertex, "weights") },
+        .{ .location = 7, .buffer_slot = 1, .format = .uint, .offset = 0 },
+    };
+
     pub fn init(
         gpa: Allocator,
         device: *rhi.Device,
@@ -204,30 +219,21 @@ pub const PbrRenderer = struct {
         var ibl = try ibl_mod.IblEnvironment.initProcedural(gpa, device, sun_default.direction);
         errdefer ibl.deinit(device);
 
-        var light_grid = try lights_mod.ClusteredLightGrid.init(
-            gpa,
-            device,
-            if (shaders) |s| s.cluster_cull else null,
-        );
+        var light_grid = try lights_mod.ClusteredLightGrid.init(gpa, device, null);
         errdefer light_grid.deinit(device);
 
         var shadow_sys = try shadows_mod.ShadowSystem.init(
             gpa,
             device,
             shadow_cfg,
-            if (shaders) |s| s.shadow_vert else null,
-            if (shaders) |s| s.shadow_frag else null,
+            null,
+            null,
             &vertex_buffers,
             &shadow_vertex_attributes,
         );
         errdefer shadow_sys.deinit(device);
 
-        var culler = try cull_mod.GpuCuller.init(
-            gpa,
-            device,
-            if (shaders) |s| s.frustum_cull else null,
-            512,
-        );
+        var culler = try cull_mod.GpuCuller.init(gpa, device, null, 512);
         errdefer culler.deinit(device);
 
         var self: PbrRenderer = .{
@@ -270,6 +276,7 @@ pub const PbrRenderer = struct {
         self.pending_tex_uploads.deinit(self.gpa);
 
         if (self.opaque_pipe.isValid()) device.destroyGraphicsPipeline(self.opaque_pipe);
+        if (self.opaque_double_sided_pipe.isValid()) device.destroyGraphicsPipeline(self.opaque_double_sided_pipe);
         if (self.blend_pipe.isValid()) device.destroyGraphicsPipeline(self.blend_pipe);
         if (self.skybox_pipe.isValid()) device.destroyGraphicsPipeline(self.skybox_pipe);
         if (self.mesh_vs.isValid()) device.destroyShader(self.mesh_vs);
@@ -286,6 +293,7 @@ pub const PbrRenderer = struct {
 
         self.materials.deinit(self.gpa);
         self.gpu_materials.deinit(self.gpa);
+        self.free_material_slots.deinit(self.gpa);
         self.joint_matrices_cpu.deinit(self.gpa);
         self.opaque_queue.deinit(self.gpa);
         self.transparent_queue.deinit(self.gpa);
@@ -334,27 +342,55 @@ pub const PbrRenderer = struct {
         const new_sfs = try device.createShader(bundle.skybox_frag);
         errdefer device.destroyShader(new_sfs);
 
-        const new_opaque = try buildMeshPipeline(device, new_mvs, new_mfs, self.target_color_format, self.target_depth_format, self.target_sample_count, false);
+        const new_opaque = try buildMeshPipeline(device, new_mvs, new_mfs, self.target_color_format, self.target_depth_format, self.target_sample_count, false, false);
         errdefer device.destroyGraphicsPipeline(new_opaque);
-        const new_blend = try buildMeshPipeline(device, new_mvs, new_mfs, self.target_color_format, self.target_depth_format, self.target_sample_count, true);
+        const new_opaque_ds = try buildMeshPipeline(device, new_mvs, new_mfs, self.target_color_format, self.target_depth_format, self.target_sample_count, false, true);
+        errdefer device.destroyGraphicsPipeline(new_opaque_ds);
+        const new_blend = try buildMeshPipeline(device, new_mvs, new_mfs, self.target_color_format, self.target_depth_format, self.target_sample_count, true, true);
         errdefer device.destroyGraphicsPipeline(new_blend);
         const new_sky = try buildSkyboxPipeline(device, new_svs, new_sfs, self.target_color_format, self.target_depth_format, self.target_sample_count);
+        errdefer device.destroyGraphicsPipeline(new_sky);
 
+        const new_cull_pipe = try device.createComputePipeline(bundle.frustum_cull);
+        errdefer device.destroyComputePipeline(new_cull_pipe);
+        const new_cluster_pipe = try device.createComputePipeline(bundle.cluster_cull);
+        errdefer device.destroyComputePipeline(new_cluster_pipe);
+
+        try self.shadows.setShaders(
+            device,
+            bundle.shadow_vert,
+            bundle.shadow_frag,
+            bundle.shadow_mask_vert,
+            bundle.shadow_mask_frag,
+            &vertex_buffers,
+            &shadow_vertex_attributes,
+            &shadow_mask_vertex_attributes,
+        );
+
+        if (self.opaque_pipe.isValid() or self.culler.cull_pipeline.isValid() or self.lights.cull_pipeline.isValid()) {
+            device.waitIdle();
+        }
         if (self.opaque_pipe.isValid()) device.destroyGraphicsPipeline(self.opaque_pipe);
+        if (self.opaque_double_sided_pipe.isValid()) device.destroyGraphicsPipeline(self.opaque_double_sided_pipe);
         if (self.blend_pipe.isValid()) device.destroyGraphicsPipeline(self.blend_pipe);
         if (self.skybox_pipe.isValid()) device.destroyGraphicsPipeline(self.skybox_pipe);
         if (self.mesh_vs.isValid()) device.destroyShader(self.mesh_vs);
         if (self.mesh_fs.isValid()) device.destroyShader(self.mesh_fs);
         if (self.skybox_vs.isValid()) device.destroyShader(self.skybox_vs);
         if (self.skybox_fs.isValid()) device.destroyShader(self.skybox_fs);
+        if (self.culler.cull_pipeline.isValid()) device.destroyComputePipeline(self.culler.cull_pipeline);
+        if (self.lights.cull_pipeline.isValid()) device.destroyComputePipeline(self.lights.cull_pipeline);
 
         self.mesh_vs = new_mvs;
         self.mesh_fs = new_mfs;
         self.skybox_vs = new_svs;
         self.skybox_fs = new_sfs;
         self.opaque_pipe = new_opaque;
+        self.opaque_double_sided_pipe = new_opaque_ds;
         self.blend_pipe = new_blend;
         self.skybox_pipe = new_sky;
+        self.culler.cull_pipeline = new_cull_pipe;
+        self.lights.cull_pipeline = new_cluster_pipe;
     }
 
     pub fn configureTarget(
@@ -372,9 +408,11 @@ pub const PbrRenderer = struct {
         }
         device.waitIdle();
         if (self.mesh_vs.isValid() and self.mesh_fs.isValid()) {
-            const new_opaque = try buildMeshPipeline(device, self.mesh_vs, self.mesh_fs, color_format, depth_format, sample_count, false);
+            const new_opaque = try buildMeshPipeline(device, self.mesh_vs, self.mesh_fs, color_format, depth_format, sample_count, false, false);
             errdefer device.destroyGraphicsPipeline(new_opaque);
-            const new_blend = try buildMeshPipeline(device, self.mesh_vs, self.mesh_fs, color_format, depth_format, sample_count, true);
+            const new_opaque_ds = try buildMeshPipeline(device, self.mesh_vs, self.mesh_fs, color_format, depth_format, sample_count, false, true);
+            errdefer device.destroyGraphicsPipeline(new_opaque_ds);
+            const new_blend = try buildMeshPipeline(device, self.mesh_vs, self.mesh_fs, color_format, depth_format, sample_count, true, true);
             errdefer device.destroyGraphicsPipeline(new_blend);
 
             var new_sky: rhi.PipelineHandle = .invalid;
@@ -383,10 +421,12 @@ pub const PbrRenderer = struct {
             }
 
             if (self.opaque_pipe.isValid()) device.destroyGraphicsPipeline(self.opaque_pipe);
+            if (self.opaque_double_sided_pipe.isValid()) device.destroyGraphicsPipeline(self.opaque_double_sided_pipe);
             if (self.blend_pipe.isValid()) device.destroyGraphicsPipeline(self.blend_pipe);
             if (self.skybox_pipe.isValid()) device.destroyGraphicsPipeline(self.skybox_pipe);
 
             self.opaque_pipe = new_opaque;
+            self.opaque_double_sided_pipe = new_opaque_ds;
             self.blend_pipe = new_blend;
             self.skybox_pipe = new_sky;
         }
@@ -403,6 +443,7 @@ pub const PbrRenderer = struct {
         depth_format: rhi.TextureFormat,
         sample_count: rhi.SampleCount,
         transparent: bool,
+        double_sided: bool,
     ) !rhi.PipelineHandle {
         return device.createGraphicsPipeline(.{
             .vertex_shader = vs,
@@ -410,7 +451,7 @@ pub const PbrRenderer = struct {
             .vertex_buffers = &vertex_buffers,
             .vertex_attributes = &vertex_attributes,
             .topology = .triangle_list,
-            .cull_mode = if (transparent) .none else .back,
+            .cull_mode = if (transparent or double_sided) .none else .back,
             .front_face = .ccw,
             .sample_count = sample_count,
             .depth_test = true,
@@ -419,7 +460,7 @@ pub const PbrRenderer = struct {
             .color_format = color_format,
             .depth_format = depth_format,
             .blend_mode = if (transparent) .alpha_blend else .opaque_solid,
-            .label = if (transparent) "pbr.mesh_transparent" else "pbr.mesh_opaque",
+            .label = if (transparent) "pbr.mesh_transparent" else if (double_sided) "pbr.mesh_opaque_double_sided" else "pbr.mesh_opaque",
         });
     }
 
@@ -476,16 +517,34 @@ pub const PbrRenderer = struct {
     }
 
     pub fn createMaterial(self: *PbrRenderer, desc: mat_mod.PbrMaterial) !mat_mod.MaterialHandle {
-        const slot: u32 = @intCast(self.gpu_materials.items.len);
-        try self.gpu_materials.append(self.gpa, desc.toGpuParams());
-        errdefer _ = self.gpu_materials.pop();
+        var reused_slot: ?u32 = null;
+        const slot: u32 = if (self.free_material_slots.items.len > 0) blk: {
+            const s = self.free_material_slots.pop().?;
+            reused_slot = s;
+            self.gpu_materials.items[s] = desc.toGpuParams();
+            break :blk s;
+        } else blk: {
+            try self.free_material_slots.ensureTotalCapacity(self.gpa, self.gpu_materials.items.len + 1);
+            const s: u32 = @intCast(self.gpu_materials.items.len);
+            try self.gpu_materials.append(self.gpa, desc.toGpuParams());
+            break :blk s;
+        };
+        errdefer {
+            if (reused_slot) |s| {
+                self.free_material_slots.appendAssumeCapacity(s);
+            } else {
+                _ = self.gpu_materials.pop();
+            }
+        }
         const handle = try self.materials.insert(self.gpa, .{ .mat = desc, .gpu_slot = slot });
         self.materials_dirty = true;
         return handle;
     }
 
     pub fn destroyMaterial(self: *PbrRenderer, handle: mat_mod.MaterialHandle) void {
-        _ = self.materials.remove(self.gpa, handle);
+        if (self.materials.remove(self.gpa, handle)) |removed| {
+            self.free_material_slots.appendAssumeCapacity(removed.gpu_slot);
+        }
     }
 
     pub fn appendMesh(self: *PbrRenderer, data: *const mesh_mod.PbrMeshData) !mesh_mod.MeshSlice {
@@ -592,6 +651,14 @@ pub const PbrRenderer = struct {
         errdefer {
             for (mat_handles[0..created_mats]) |mh| self.destroyMaterial(mh);
             self.gpu_materials.items.len = initial_gpu_materials_len;
+            var fi: usize = 0;
+            while (fi < self.free_material_slots.items.len) {
+                if (self.free_material_slots.items[fi] >= initial_gpu_materials_len) {
+                    _ = self.free_material_slots.swapRemove(fi);
+                } else {
+                    fi += 1;
+                }
+            }
             self.gpa.free(mat_handles);
         }
         for (scene.materials, 0..) |gm, i| {
@@ -606,6 +673,7 @@ pub const PbrRenderer = struct {
                 .metallic_factor = gm.metallic_factor,
                 .roughness_factor = gm.roughness_factor,
                 .occlusion_strength = gm.occlusion_strength,
+                .normal_scale = gm.normal_scale,
                 .emissive_factor = gm.emissive_factor,
                 .alpha_mode = gm.alpha_mode,
                 .alpha_cutoff = gm.alpha_cutoff,
@@ -734,6 +802,8 @@ pub const PbrRenderer = struct {
             .frustum_cull = desc.frustum_cull,
             .cast_shadow = desc.cast_shadow and !is_transparent,
             .transparent = is_transparent,
+            .double_sided = mat_entry.mat.double_sided,
+            .alpha_masked = (mat_entry.mat.alpha_mode == .mask),
             .distance_sq = dist_sq,
         };
 
@@ -796,15 +866,20 @@ pub const PbrRenderer = struct {
 
         self.shadows.cascades = shadows_mod.computeCsmCascades(self.camera, aspect, self.sun.direction, self.shadows.config);
 
-        // Sort opaque objects by material handle so consecutive objects merge into one indirect draw batch
+        // Sort opaque objects by (double_sided, material handle, first_index) so batches share pipeline & material.
         std.mem.sort(cull_mod.SubmittedObject, self.opaque_queue.items, {}, struct {
             fn lessThan(_: void, a: cull_mod.SubmittedObject, b: cull_mod.SubmittedObject) bool {
+                if (a.double_sided != b.double_sided) return !a.double_sided;
                 if (a.material.index != b.material.index) return a.material.index < b.material.index;
                 return a.slice.first_index < b.slice.first_index;
             }
         }.lessThan);
 
-        // Sort transparent objects back-to-front
+        // Recompute transparent distances against current camera before sorting back-to-front.
+        for (self.transparent_queue.items) |*item| {
+            const world_center = item.model.mulVec4(item.slice.bounds.center().extend(1.0)).xyz();
+            item.distance_sq = world_center.sub(self.camera.position).lengthSq();
+        }
         std.mem.sort(cull_mod.SubmittedObject, self.transparent_queue.items, {}, struct {
             fn lessThan(_: void, a: cull_mod.SubmittedObject, b: cull_mod.SubmittedObject) bool {
                 return a.distance_sq > b.distance_sq;
@@ -920,12 +995,13 @@ pub const PbrRenderer = struct {
         }
 
         // 4. Graphics: CSM 4 Cascades + Spot/Point Shadow Atlas
-        const need_init_clear = !self.shadows_initialized;
+        const need_csm_init = (self.csm_init_mask != 0b1111);
+        const need_atlas_init = !self.atlas_initialized;
         const shadow_flags = self.shadowEnableFlags();
         const csm_active = (shadow_flags & shadow_flag_csm) != 0;
         const atlas_active = (shadow_flags & shadow_flag_atlas) != 0;
-        const run_csm = csm_active or need_init_clear;
-        const run_atlas = atlas_active or need_init_clear;
+        const run_csm = csm_active or need_csm_init;
+        const run_atlas = atlas_active or need_atlas_init;
         if (run_csm) {
             const csm_names = [4][]const u8{ "pass.csm_0", "pass.csm_1", "pass.csm_2", "pass.csm_3" };
             for (0..shadows_mod.csm_cascade_count) |ci| {
@@ -949,6 +1025,8 @@ pub const PbrRenderer = struct {
                             if ((c.pbr.shadowEnableFlags() & shadow_flag_csm) != 0) {
                                 c.pbr.renderShadowCascade(rp, c.cascade_idx);
                             }
+                            c.pbr.csm_init_mask |= @as(u4, 1) << @intCast(c.cascade_idx);
+                            c.pbr.shadows_initialized = (c.pbr.csm_init_mask == 0b1111 and c.pbr.atlas_initialized);
                         }
                     }.run,
                 });
@@ -972,11 +1050,12 @@ pub const PbrRenderer = struct {
                         if ((c.pbr.shadowEnableFlags() & shadow_flag_atlas) != 0) {
                             c.pbr.renderShadowAtlas(rp);
                         }
+                        c.pbr.atlas_initialized = true;
+                        c.pbr.shadows_initialized = (c.pbr.csm_init_mask == 0b1111 and c.pbr.atlas_initialized);
                     }
                 }.run,
             });
         }
-        self.shadows_initialized = true;
 
         // 5. Graphics: Main PBR + Skybox + Transparent Pass
         var reads_buf: [4]graph_mod.ResourceId = undefined;
@@ -1092,29 +1171,82 @@ pub const PbrRenderer = struct {
         rp.bindVertexStorageBuffers(0, &.{ self.culler.objects_buf, self.joint_matrices_buf });
     }
 
+    fn selectShadowPipeline(self: *const PbrRenderer, item: cull_mod.SubmittedObject) rhi.PipelineHandle {
+        if (item.alpha_masked) {
+            const mask_pipe = if (item.double_sided and self.shadows.shadow_mask_double_sided_pipeline.isValid())
+                self.shadows.shadow_mask_double_sided_pipeline
+            else
+                self.shadows.shadow_mask_pipeline;
+            if (mask_pipe.isValid()) return mask_pipe;
+        }
+        if (item.double_sided and self.shadows.shadow_double_sided_pipeline.isValid()) {
+            return self.shadows.shadow_double_sided_pipeline;
+        }
+        return self.shadows.shadow_pipeline;
+    }
+
+    fn isMaskShadowPipeline(self: *const PbrRenderer, pipe: rhi.PipelineHandle) bool {
+        return (self.shadows.shadow_mask_pipeline.isValid() and pipe.eql(self.shadows.shadow_mask_pipeline)) or
+            (self.shadows.shadow_mask_double_sided_pipeline.isValid() and pipe.eql(self.shadows.shadow_mask_double_sided_pipeline));
+    }
+
+    fn drawShadowItems(
+        self: *const PbrRenderer,
+        rp: *rhi.RenderPass,
+        bound_pipe: *rhi.PipelineHandle,
+        bound_mask_buf: *bool,
+        last_mask_mat: *?mat_mod.MaterialHandle,
+    ) void {
+        for (self.opaque_queue.items, 0..) |item, idx| {
+            if (!item.cast_shadow) continue;
+            const pipe = self.selectShadowPipeline(item);
+            if (!pipe.isValid()) continue;
+            if (!pipe.eql(bound_pipe.*)) {
+                rp.bindPipeline(pipe);
+                bound_pipe.* = pipe;
+                if (self.isMaskShadowPipeline(pipe) and !bound_mask_buf.*) {
+                    rp.bindFragmentStorageBuffers(0, &.{self.materials_buf});
+                    bound_mask_buf.* = true;
+                }
+            }
+            if (self.isMaskShadowPipeline(pipe)) {
+                if (last_mask_mat.* == null or !last_mask_mat.*.?.eql(item.material)) {
+                    const mat = if (self.materials.getConst(item.material)) |m| m.mat else mat_mod.PbrMaterial{};
+                    const tex = if (mat.base_color_tex.isValid()) mat.base_color_tex else self.default_white_tex;
+                    const smp = if (mat.base_color_sampler.isValid()) mat.base_color_sampler else self.default_sampler;
+                    rp.bindFragmentSamplers(0, &.{.{ .texture = tex, .sampler = smp }});
+                    last_mask_mat.* = item.material;
+                }
+            }
+            rp.drawIndexed(item.slice.index_count, 1, item.slice.first_index, item.slice.vertex_offset, @intCast(idx));
+        }
+    }
+
     fn renderShadowCascade(self: *const PbrRenderer, rp: *rhi.RenderPass, cascade_idx: u8) void {
         if (!self.shadows.shadow_pipeline.isValid() or !self.geometry.vertex_buffer.isValid()) return;
         if (self.opaque_queue.items.len == 0) return;
 
         const res: f32 = @floatFromInt(self.shadows.config.csm_resolution);
-        rp.bindPipeline(self.shadows.shadow_pipeline);
         rp.setViewport(.{ .width = res, .height = res });
         rp.setScissor(.{ .width = @intCast(self.shadows.config.csm_resolution), .height = @intCast(self.shadows.config.csm_resolution) });
         self.bindGeometryAndObjectBuffers(rp);
         rp.pushVertexUniform(0, std.mem.asBytes(&self.shadows.cascades[cascade_idx].view_proj));
 
-        for (self.opaque_queue.items, 0..) |item, idx| {
-            if (!item.cast_shadow) continue;
-            rp.drawIndexed(item.slice.index_count, 1, item.slice.first_index, item.slice.vertex_offset, @intCast(idx));
-        }
+        var bound_pipe: rhi.PipelineHandle = .invalid;
+        var bound_mask_buf = false;
+        var last_mask_mat: ?mat_mod.MaterialHandle = null;
+        self.drawShadowItems(rp, &bound_pipe, &bound_mask_buf, &last_mask_mat);
     }
 
     fn renderShadowAtlas(self: *const PbrRenderer, rp: *rhi.RenderPass) void {
         if (!self.shadows.shadow_pipeline.isValid() or !self.geometry.vertex_buffer.isValid()) return;
         if (self.opaque_queue.items.len == 0) return;
 
-        rp.bindPipeline(self.shadows.shadow_pipeline);
         self.bindGeometryAndObjectBuffers(rp);
+
+        var bound_pipe: rhi.PipelineHandle = .invalid;
+        var bound_mask_buf = false;
+        var last_mask_mat: ?mat_mod.MaterialHandle = null;
 
         for (self.shadows.atlas_tasks.items) |task| {
             const ts: f32 = @floatFromInt(task.tile_size);
@@ -1131,11 +1263,7 @@ pub const PbrRenderer = struct {
                 .height = @intCast(task.tile_size),
             });
             rp.pushVertexUniform(0, std.mem.asBytes(&task.view_proj));
-
-            for (self.opaque_queue.items, 0..) |item, idx| {
-                if (!item.cast_shadow) continue;
-                rp.drawIndexed(item.slice.index_count, 1, item.slice.first_index, item.slice.vertex_offset, @intCast(idx));
-            }
+            self.drawShadowItems(rp, &bound_pipe, &bound_mask_buf, &last_mask_mat);
         }
     }
 
@@ -1244,19 +1372,27 @@ pub const PbrRenderer = struct {
 
         // 1. Opaque GPU-Driven Indirect Batches
         if (self.opaque_pipe.isValid() and self.geometry.vertex_buffer.isValid() and self.culler.opaque_batches.items.len > 0) {
-            rp.bindPipeline(self.opaque_pipe);
-            self.bindGeometryAndObjectBuffers(rp);
-            rp.bindFragmentStorageBuffers(0, &.{
-                self.materials_buf,
-                self.lights.lights_buf,
-                self.lights.cluster_grid_buf,
-                self.lights.cluster_indices_buf,
-                self.shadows.atlas_entries_buf,
-            });
-            rp.pushVertexUniform(0, std.mem.asBytes(&cam_u));
-            rp.pushFragmentUniform(0, std.mem.asBytes(&scene_u));
-
+            var bound_opaque_pipe: rhi.PipelineHandle = .invalid;
             for (self.culler.opaque_batches.items) |batch| {
+                const is_ds = if (self.materials.getConst(batch.material)) |m| m.mat.double_sided else false;
+                const target_pipe = if (is_ds and self.opaque_double_sided_pipe.isValid())
+                    self.opaque_double_sided_pipe
+                else
+                    self.opaque_pipe;
+                if (!target_pipe.eql(bound_opaque_pipe)) {
+                    rp.bindPipeline(target_pipe);
+                    self.bindGeometryAndObjectBuffers(rp);
+                    rp.bindFragmentStorageBuffers(0, &.{
+                        self.materials_buf,
+                        self.lights.lights_buf,
+                        self.lights.cluster_grid_buf,
+                        self.lights.cluster_indices_buf,
+                        self.shadows.atlas_entries_buf,
+                    });
+                    rp.pushVertexUniform(0, std.mem.asBytes(&cam_u));
+                    rp.pushFragmentUniform(0, std.mem.asBytes(&scene_u));
+                    bound_opaque_pipe = target_pipe;
+                }
                 self.bindMaterialTextures(rp, batch.material);
                 const byte_offset: u32 = batch.first_command * @sizeOf(rhi.IndexedIndirectDrawCommand);
                 rp.drawIndexedIndirect(self.culler.indirect_cmds_buf, byte_offset, batch.command_count);
@@ -1788,4 +1924,278 @@ test "PbrRenderer.uploadGltfScene rolls back pending uploads, materials, and geo
         }
         try std.testing.expect(saw_oom);
     }
+}
+
+test "PbrRenderer builds double-sided opaque & alpha-masked shadow pipelines and executes masked shadows" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const bundle: PbrShaderBundle = .{
+        .frustum_cull = .{ .spirv = "cull_cs", .num_readonly_storage_buffers = 1, .num_readwrite_storage_buffers = 1, .num_uniform_buffers = 1, .threadcount_x = 64 },
+        .cluster_cull = .{ .spirv = "cluster_cs", .num_readonly_storage_buffers = 1, .num_readwrite_storage_buffers = 2, .num_uniform_buffers = 1, .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .spirv = "svs" },
+        .shadow_frag = .{ .stage = .fragment, .spirv = "sfs" },
+        .shadow_mask_vert = .{ .stage = .vertex, .spirv = "smvs" },
+        .shadow_mask_frag = .{ .stage = .fragment, .spirv = "smfs" },
+        .mesh_vert = .{ .stage = .vertex, .spirv = "mvs" },
+        .mesh_frag = .{ .stage = .fragment, .spirv = "mfs" },
+        .skybox_vert = .{ .stage = .vertex, .spirv = "skvs" },
+        .skybox_frag = .{ .stage = .fragment, .spirv = "skfs" },
+    };
+
+    var pbr = try PbrRenderer.init(std.testing.allocator, &dev, bundle, .{});
+    defer pbr.deinit(&dev);
+
+    try std.testing.expectEqual(rhi.CullMode.back, dev.pipelines.getConst(pbr.opaque_pipe).?.cull_mode);
+    try std.testing.expectEqual(rhi.CullMode.none, dev.pipelines.getConst(pbr.opaque_double_sided_pipe).?.cull_mode);
+    try std.testing.expectEqual(rhi.CullMode.back, dev.pipelines.getConst(pbr.shadows.shadow_pipeline).?.cull_mode);
+    try std.testing.expectEqual(rhi.CullMode.none, dev.pipelines.getConst(pbr.shadows.shadow_double_sided_pipeline).?.cull_mode);
+    try std.testing.expectEqual(rhi.CullMode.back, dev.pipelines.getConst(pbr.shadows.shadow_mask_pipeline).?.cull_mode);
+    try std.testing.expectEqual(rhi.CullMode.none, dev.pipelines.getConst(pbr.shadows.shadow_mask_double_sided_pipeline).?.cull_mode);
+
+    var cube = try mesh_mod.generatePbrCube(std.testing.allocator, 1.0);
+    defer cube.deinit(std.testing.allocator);
+    const slice = try pbr.appendMesh(&cube);
+
+    const ds_mat = try pbr.createMaterial(.{ .double_sided = true });
+    const mask_ds_mat = try pbr.createMaterial(.{ .alpha_mode = .mask, .alpha_cutoff = 0.5, .double_sided = true });
+
+    var pool = graph_mod.TransientTexturePool.init(std.testing.allocator);
+    defer pool.deinit(&dev);
+    var arena = core.FrameArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    pbr.beginFrame();
+    pbr.drawMeshSlice(slice, .{ .material = pbr.default_material });
+    pbr.drawMeshSlice(slice, .{ .transform = math.Transform3D.fromPosition(math.Vec3.init(2, 0, 0)), .material = ds_mat });
+    pbr.drawMeshSlice(slice, .{ .transform = math.Transform3D.fromPosition(math.Vec3.init(-2, 0, 0)), .material = mask_ds_mat });
+    pbr.addSpotLight(.{ .position = math.Vec3.init(0, 4, 2), .direction = math.Vec3.init(0, -1, 0), .cast_shadows = true });
+
+    var rg = graph_mod.RenderGraph.init(arena.allocator());
+    const hdr_rt = try rg.createTransientTexture("hdr_rt", .{
+        .width = 320,
+        .height = 240,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true, .sampler = true },
+    });
+    const depth_rt = try rg.createTransientTexture("depth_rt", .{
+        .width = 320,
+        .height = 240,
+        .format = dev.depthStencilFormat(),
+        .usage = .{ .depth_stencil_target = true },
+    });
+    try pbr.addPasses(&rg, &dev, 320, 240, .{ .transient = hdr_rt }, null, .{ .transient = depth_rt }, .rgba16_float, dev.depthStencilFormat(), .x1, math.Color.black);
+
+    dev.resetFrameCounters();
+    var cmd = try dev.beginCommandBuffer();
+    _ = try dev.acquireSwapchain(&cmd, &win);
+    _ = try rg.executeWithPool(&dev, &cmd, &pool, 1, null, null);
+    try dev.submit(&cmd);
+
+    try std.testing.expectEqual(@as(u32, 3), pbr.last_stats.indirect_batches);
+    try std.testing.expectEqual(@as(u32, 0), dev.invalid_bind_attempts);
+    try std.testing.expect(dev.frameCounters().draw_calls >= 15);
+}
+
+test "PbrRenderer.setShaders replaces compute and shadow pipelines and rolls back on failure" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const bundle_a: PbrShaderBundle = .{
+        .frustum_cull = .{ .spirv = "cull_a", .threadcount_x = 64 },
+        .cluster_cull = .{ .spirv = "cluster_a", .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .spirv = "svs_a" },
+        .shadow_frag = .{ .stage = .fragment, .spirv = "sfs_a" },
+        .shadow_mask_vert = .{ .stage = .vertex, .spirv = "smvs_a" },
+        .shadow_mask_frag = .{ .stage = .fragment, .spirv = "smfs_a" },
+        .mesh_vert = .{ .stage = .vertex, .spirv = "mvs_a" },
+        .mesh_frag = .{ .stage = .fragment, .spirv = "mfs_a" },
+        .skybox_vert = .{ .stage = .vertex, .spirv = "skvs_a" },
+        .skybox_frag = .{ .stage = .fragment, .spirv = "skfs_a" },
+    };
+
+    var pbr = try PbrRenderer.init(std.testing.allocator, &dev, bundle_a, .{});
+    defer pbr.deinit(&dev);
+
+    const old_cull = pbr.culler.cull_pipeline;
+    const old_cluster = pbr.lights.cull_pipeline;
+    const old_shadow = pbr.shadows.shadow_pipeline;
+    const old_shadow_ds = pbr.shadows.shadow_double_sided_pipeline;
+    const old_shadow_mask = pbr.shadows.shadow_mask_pipeline;
+    const old_opaque = pbr.opaque_pipe;
+    const old_opaque_ds = pbr.opaque_double_sided_pipe;
+    const pipes_before = dev.pipelines.count();
+    const compute_before = dev.compute_pipelines.count();
+
+    const bundle_b: PbrShaderBundle = .{
+        .frustum_cull = .{ .spirv = "cull_b", .threadcount_x = 64 },
+        .cluster_cull = .{ .spirv = "cluster_b", .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .spirv = "svs_b" },
+        .shadow_frag = .{ .stage = .fragment, .spirv = "sfs_b" },
+        .shadow_mask_vert = .{ .stage = .vertex, .spirv = "smvs_b" },
+        .shadow_mask_frag = .{ .stage = .fragment, .spirv = "smfs_b" },
+        .mesh_vert = .{ .stage = .vertex, .spirv = "mvs_b" },
+        .mesh_frag = .{ .stage = .fragment, .spirv = "mfs_b" },
+        .skybox_vert = .{ .stage = .vertex, .spirv = "skvs_b" },
+        .skybox_frag = .{ .stage = .fragment, .spirv = "skfs_b" },
+    };
+    try pbr.setShaders(&dev, bundle_b);
+
+    try std.testing.expect(!pbr.culler.cull_pipeline.eql(old_cull));
+    try std.testing.expect(!pbr.lights.cull_pipeline.eql(old_cluster));
+    try std.testing.expect(!pbr.shadows.shadow_pipeline.eql(old_shadow));
+    try std.testing.expect(!pbr.shadows.shadow_double_sided_pipeline.eql(old_shadow_ds));
+    try std.testing.expect(!pbr.shadows.shadow_mask_pipeline.eql(old_shadow_mask));
+    try std.testing.expect(!pbr.opaque_pipe.eql(old_opaque));
+    try std.testing.expect(!pbr.opaque_double_sided_pipe.eql(old_opaque_ds));
+
+    try std.testing.expect(!dev.compute_pipelines.isValid(old_cull));
+    try std.testing.expect(!dev.compute_pipelines.isValid(old_cluster));
+    try std.testing.expect(!dev.pipelines.isValid(old_shadow));
+    try std.testing.expect(!dev.pipelines.isValid(old_opaque));
+    try std.testing.expectEqual(pipes_before, dev.pipelines.count());
+    try std.testing.expectEqual(compute_before, dev.compute_pipelines.count());
+
+    // Failure during shadow pipeline creation rolls back without destroying existing pipelines.
+    const saved_cull = pbr.culler.cull_pipeline;
+    const saved_shadow = pbr.shadows.shadow_pipeline;
+    dev.fail_pipeline_create_countdown = 5; // 1..4 = opaque, opaque_ds, blend, sky; 5 = shadow
+    try std.testing.expectError(error.ResourceCreationFailed, pbr.setShaders(&dev, bundle_a));
+    try std.testing.expect(pbr.culler.cull_pipeline.eql(saved_cull));
+    try std.testing.expect(pbr.shadows.shadow_pipeline.eql(saved_shadow));
+    try std.testing.expect(dev.compute_pipelines.isValid(saved_cull));
+    try std.testing.expect(dev.pipelines.isValid(saved_shadow));
+    try std.testing.expectEqual(pipes_before, dev.pipelines.count());
+    try std.testing.expectEqual(compute_before, dev.compute_pipelines.count());
+}
+
+test "PbrRenderer.createMaterial and destroyMaterial recycle gpu_materials slots without unbounded growth" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var pbr = try PbrRenderer.init(std.testing.allocator, &dev, null, .{});
+    defer pbr.deinit(&dev);
+
+    const initial_len = pbr.gpu_materials.items.len;
+    for (0..100) |i| {
+        const mh = try pbr.createMaterial(.{
+            .base_color_factor = math.Color.rgb(@as(f32, @floatFromInt(i)) / 100.0, 0.5, 0.2),
+        });
+        try std.testing.expectEqual(initial_len + 1, pbr.gpu_materials.items.len);
+        pbr.destroyMaterial(mh);
+    }
+    try std.testing.expectEqual(initial_len + 1, pbr.gpu_materials.items.len);
+    try std.testing.expectEqual(@as(usize, 1), pbr.free_material_slots.items.len);
+}
+
+test "PbrRenderer sorts transparent objects against camera state at addPasses time" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var pbr = try PbrRenderer.init(std.testing.allocator, &dev, null, .{});
+    defer pbr.deinit(&dev);
+
+    var cube = try mesh_mod.generatePbrCube(std.testing.allocator, 1.0);
+    defer cube.deinit(std.testing.allocator);
+    const slice = try pbr.appendMesh(&cube);
+
+    const mat_near = try pbr.createMaterial(.{ .alpha_mode = .blend });
+    const mat_far = try pbr.createMaterial(.{ .alpha_mode = .blend });
+
+    // Submit with camera at Z = +10 (object at Z = 0 is closer than object at Z = -5)
+    pbr.camera.position = math.Vec3.init(0, 0, 10);
+    pbr.beginFrame();
+    pbr.drawMeshSlice(slice, .{ .transform = math.Transform3D.fromPosition(math.Vec3.init(0, 0, 0)), .material = mat_near });
+    pbr.drawMeshSlice(slice, .{ .transform = math.Transform3D.fromPosition(math.Vec3.init(0, 0, -5)), .material = mat_far });
+
+    // Move camera AFTER drawMeshSlice to Z = -10 (now Z = -5 is closer and Z = 0 is farther!)
+    pbr.camera.position = math.Vec3.init(0, 0, -10);
+
+    var arena = core.FrameArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var rg = graph_mod.RenderGraph.init(arena.allocator());
+    const hdr_rt = try rg.createTransientTexture("hdr_rt", .{
+        .width = 320,
+        .height = 240,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true },
+    });
+    const depth_rt = try rg.createTransientTexture("depth_rt", .{
+        .width = 320,
+        .height = 240,
+        .format = dev.depthStencilFormat(),
+        .usage = .{ .depth_stencil_target = true },
+    });
+    try pbr.addPasses(&rg, &dev, 320, 240, .{ .transient = hdr_rt }, null, .{ .transient = depth_rt }, .rgba16_float, dev.depthStencilFormat(), .x1, math.Color.black);
+
+    // Back-to-front order from Z = -10 must place Z = 0 (mat_near) first, then Z = -5 (mat_far).
+    try std.testing.expectEqual(@as(usize, 2), pbr.transparent_queue.items.len);
+    try std.testing.expect(pbr.transparent_queue.items[0].material.eql(mat_near));
+    try std.testing.expect(pbr.transparent_queue.items[1].material.eql(mat_far));
+}
+
+test "PbrRenderer sets shadows_initialized only when shadow passes actually execute" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const bundle: PbrShaderBundle = .{
+        .frustum_cull = .{ .spirv = "cull_cs", .threadcount_x = 64 },
+        .cluster_cull = .{ .spirv = "cluster_cs", .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .spirv = "svs" },
+        .shadow_frag = .{ .stage = .fragment, .spirv = "sfs" },
+        .mesh_vert = .{ .stage = .vertex, .spirv = "mvs" },
+        .mesh_frag = .{ .stage = .fragment, .spirv = "mfs" },
+        .skybox_vert = .{ .stage = .vertex, .spirv = "skvs" },
+        .skybox_frag = .{ .stage = .fragment, .spirv = "skfs" },
+    };
+
+    var pbr = try PbrRenderer.init(std.testing.allocator, &dev, bundle, .{});
+    defer pbr.deinit(&dev);
+
+    var pool = graph_mod.TransientTexturePool.init(std.testing.allocator);
+    defer pool.deinit(&dev);
+    var arena = core.FrameArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Build graph without executing -> shadows_initialized must stay false.
+    pbr.beginFrame();
+    var rg = graph_mod.RenderGraph.init(arena.allocator());
+    const hdr_rt = try rg.createTransientTexture("hdr_rt", .{
+        .width = 320,
+        .height = 240,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true },
+    });
+    const depth_rt = try rg.createTransientTexture("depth_rt", .{
+        .width = 320,
+        .height = 240,
+        .format = dev.depthStencilFormat(),
+        .usage = .{ .depth_stencil_target = true },
+    });
+    try pbr.addPasses(&rg, &dev, 320, 240, .{ .transient = hdr_rt }, null, .{ .transient = depth_rt }, .rgba16_float, dev.depthStencilFormat(), .x1, math.Color.black);
+    try std.testing.expect(!pbr.shadows_initialized);
+
+    // Executing the graph initializes all 4 CSM layers and atlas.
+    var cmd = try dev.beginCommandBuffer();
+    _ = try dev.acquireSwapchain(&cmd, &win);
+    _ = try rg.executeWithPool(&dev, &cmd, &pool, 1, null, null);
+    try dev.submit(&cmd);
+    try std.testing.expect(pbr.shadows_initialized);
+    try std.testing.expectEqual(@as(u4, 0b1111), pbr.csm_init_mask);
+    try std.testing.expect(pbr.atlas_initialized);
 }

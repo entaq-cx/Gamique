@@ -1,10 +1,12 @@
-# Fetches official Windows x64 SDL3 (3.4.22), SDL3_shadercross, Box2D v3.2.0, and Jolt Physics v5.7.0 into third_party/
+# Fetches official Windows x64 SDL3 (3.4.22), SDL3_shadercross, DXC (dxcompiler.dll/dxil.dll), Box2D v3.2.0, and Jolt Physics v5.7.0 into third_party/
 # Requires GitHub CLI (`gh`) on PATH (or curl/Invoke-WebRequest for source archives).
 param(
     [string]$SdlVersion = "3.4.22",
+    [string]$DxcTag = "",
     [string]$Box2dVersion = "3.2.0",
     [string]$JoltVersion = "5.7.0",
     [switch]$SkipSdl,
+    [switch]$SkipDxc,
     [switch]$SkipPhysics
 )
 
@@ -52,6 +54,52 @@ if (-not $SkipSdl) {
         Get-ChildItem $ScDir -Filter "*.tar.gz" | ForEach-Object {
             tar -xzf $_.FullName -C $ScDir
             Remove-Item $_.FullName -Force
+        }
+    }
+
+    if (-not $SkipDxc) {
+        $DxcDir = Join-Path $ThirdParty "dxc"
+        New-Item -ItemType Directory -Force $DxcDir | Out-Null
+        $DxcDownloads = Join-Path $Downloads "dxc"
+        New-Item -ItemType Directory -Force $DxcDownloads | Out-Null
+
+        Write-Host "[Gamique] Downloading DirectX Shader Compiler (DXC)..."
+        if ($DxcTag) {
+            gh release download $DxcTag `
+                --repo microsoft/DirectXShaderCompiler `
+                --pattern "dxc_*.zip" `
+                --dir $DxcDownloads `
+                --clobber
+        } else {
+            gh release download `
+                --repo microsoft/DirectXShaderCompiler `
+                --pattern "dxc_*.zip" `
+                --dir $DxcDownloads `
+                --clobber
+        }
+
+        $DxcZip = Get-ChildItem $DxcDownloads -Filter "dxc_*.zip" | Select-Object -First 1
+        if (-not $DxcZip) {
+            throw "Failed to locate downloaded dxc_*.zip archive in $DxcDownloads"
+        }
+
+        Write-Host "[Gamique] Extracting $($DxcZip.Name) into $DxcDir..."
+        Expand-Archive -Force $DxcZip.FullName -DestinationPath $DxcDir
+
+        $DxcBinX64 = Join-Path $DxcDir "bin\x64"
+        $ScRoot = Join-Path $ThirdParty "SDL3_shadercross"
+        if ((Test-Path $DxcBinX64) -and (Test-Path $ScRoot)) {
+            Get-ChildItem $ScRoot -Directory | ForEach-Object {
+                $ScBin = Join-Path $_.FullName "bin"
+                if (Test-Path $ScBin) {
+                    foreach ($dll in @("dxcompiler.dll", "dxil.dll")) {
+                        $srcDll = Join-Path $DxcBinX64 $dll
+                        if (Test-Path $srcDll) {
+                            Copy-Item -Force $srcDll (Join-Path $ScBin $dll)
+                        }
+                    }
+                }
+            }
         }
     }
 }

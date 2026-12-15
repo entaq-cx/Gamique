@@ -18,7 +18,9 @@ pub const Quat = extern struct {
     }
 
     pub fn fromAxisAngle(axis: Vec3, radians: f32) Quat {
-        const n = axis.normalize();
+        const len = axis.length();
+        if (len <= 1e-6) return Quat.identity;
+        const n = axis.scale(1.0 / len);
         const half = radians * 0.5;
         const s = @sin(half);
         const c = @cos(half);
@@ -100,4 +102,14 @@ test "Quat 90-degree Y rotation maps +X to -Z (right-handed)" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), v.x, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), v.y, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), v.z, 1e-5);
+}
+
+test "Quat.fromAxisAngle returns identity for zero-length axis" {
+    for ([_]f32{ 0.0, std.math.pi * 0.5, std.math.pi }) |angle| {
+        const q = Quat.fromAxisAngle(Vec3.zero, angle);
+        try std.testing.expectEqual(@as(f32, 0.0), q.x);
+        try std.testing.expectEqual(@as(f32, 0.0), q.y);
+        try std.testing.expectEqual(@as(f32, 0.0), q.z);
+        try std.testing.expectEqual(@as(f32, 1.0), q.w);
+    }
 }

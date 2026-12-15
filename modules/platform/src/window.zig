@@ -245,6 +245,8 @@ pub const SdlWindow = struct {
         return false;
     }
 
+    /// Polls all pending OS/SDL events for a single-window application.
+    /// Drains the global SDL event queue; for multi-window apps, use `pollEventsMulti`.
     pub fn pollEvents(self: *SdlWindow, input: *InputState) PollResult {
         input.beginFrame();
         var result: PollResult = .{
@@ -259,6 +261,70 @@ pub const SdlWindow = struct {
             }
         }
         return result;
+    }
+
+    fn eventWindowId(ev: *const sdl3.c.Event) ?sdl3.c.WindowID {
+        const kind: sdl3.c.EventType = @fromBackingInt(@intCast(ev.type));
+        return switch (kind) {
+            .quit => null,
+            .window_close_requested,
+            .window_resized,
+            .window_pixel_size_changed,
+            .window_display_changed,
+            .window_display_scale_changed,
+            .window_minimized,
+            .window_restored,
+            .window_maximized,
+            .window_shown,
+            .window_focus_lost,
+            => if (ev.window.windowID != 0) ev.window.windowID else null,
+            .key_down, .key_up => if (ev.key.windowID != 0) ev.key.windowID else null,
+            .mouse_motion => if (ev.motion.windowID != 0) ev.motion.windowID else null,
+            .mouse_button_down, .mouse_button_up => if (ev.button.windowID != 0) ev.button.windowID else null,
+            .mouse_wheel => if (ev.wheel.windowID != 0) ev.wheel.windowID else null,
+            else => null,
+        };
+    }
+
+    pub fn dispatchEventMulti(
+        ev: *const sdl3.c.Event,
+        windows: []*SdlWindow,
+        inputs: []*InputState,
+        results: []PollResult,
+        comptime sync_metrics: bool,
+    ) void {
+        std.debug.assert(windows.len == inputs.len and windows.len == results.len);
+        const target_id = eventWindowId(ev);
+        for (windows, inputs, results) |w, inp, *res| {
+            if (target_id) |tid| {
+                if (w.window_id != 0 and w.window_id != tid) continue;
+            }
+            if (w.handleEvent(ev, inp, res) and sync_metrics) {
+                w.syncMetrics();
+            }
+        }
+    }
+
+    /// Drains the global SDL event queue once and dispatches each event by `windowID`
+    /// across all registered windows, broadcasting global `.quit` events to every window.
+    pub fn pollEventsMulti(
+        windows: []*SdlWindow,
+        inputs: []*InputState,
+        results: []PollResult,
+    ) void {
+        std.debug.assert(windows.len == inputs.len and windows.len == results.len);
+        for (windows, inputs, results) |w, inp, *res| {
+            inp.beginFrame();
+            res.* = .{
+                .quit_requested = w.quit_requested,
+                .minimized = w.minimized,
+            };
+        }
+
+        var ev: sdl3.c.Event = undefined;
+        while (sdl3.c.SDL_PollEvent(&ev)) {
+            dispatchEventMulti(&ev, windows, inputs, results, true);
+        }
     }
 };
 
@@ -310,6 +376,17 @@ pub const MockWindow = struct {
             .resized = false,
             .minimized = self.minimized,
         };
+    }
+
+    pub fn pollEventsMulti(
+        windows: []*MockWindow,
+        inputs: []*InputState,
+        results: []PollResult,
+    ) void {
+        std.debug.assert(windows.len == inputs.len and windows.len == results.len);
+        for (windows, inputs, results) |w, inp, *res| {
+            res.* = w.pollEvents(inp);
+        }
     }
 };
 
@@ -489,4 +566,86 @@ test "SdlWindow event handling scales HiDPI mouse coords, clears keys on focus l
     // Subsequent poll cycle initialized from win.quit_requested remains true
     const next_res: PollResult = .{ .quit_requested = win.quit_requested, .minimized = win.minimized };
     try std.testing.expect(next_res.quit_requested);
+}
+
+test "SdlWindow.dispatchEventMulti and MockWindow.pollEventsMulti route events per window without dropping" {
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    var win_a: SdlWindow = .{
+        .handle = @ptrCast(&dummy_a),
+        .window_id = 101,
+        .logical_width = 800,
+        .logical_height = 600,
+        .pixel_width = 800,
+        .pixel_height = 600,
+    };
+    var win_b: SdlWindow = .{
+        .handle = @ptrCast(&dummy_b),
+        .window_id = 202,
+        .logical_width = 1024,
+        .logical_height = 768,
+        .pixel_width = 1024,
+        .pixel_height = 768,
+    };
+    var inp_a: InputState = .{};
+    var inp_b: InputState = .{};
+    inp_a.beginFrame();
+    inp_b.beginFrame();
+    var windows = [_]*SdlWindow{ &win_a, &win_b };
+    var inputs = [_]*InputState{ &inp_a, &inp_b };
+    var results = [_]PollResult{ .{}, .{} };
+
+    // Key down targeted at window B does not affect window A.
+    var key_b: sdl3.c.Event = std.mem.zeroes(sdl3.c.Event);
+    key_b.key = .{
+        .type = @backingInt(sdl3.c.EventType.key_down),
+        .reserved = 0,
+        .timestamp = 0,
+        .windowID = 202,
+        .which = 1,
+        .scancode = @backingInt(input_mod.Key.space),
+        .key = 0,
+        .mod = 0,
+        .raw = 0,
+        .down = true,
+        .repeat = false,
+    };
+    SdlWindow.dispatchEventMulti(&key_b, &windows, &inputs, &results, false);
+    try std.testing.expect(!inp_a.isKeyDown(.space));
+    try std.testing.expect(inp_b.isKeyDown(.space));
+
+    // Close request on window A sets quit only for window A.
+    var close_a: sdl3.c.Event = std.mem.zeroes(sdl3.c.Event);
+    close_a.window = .{
+        .type = @backingInt(sdl3.c.EventType.window_close_requested),
+        .reserved = 0,
+        .timestamp = 0,
+        .windowID = 101,
+        .data1 = 0,
+        .data2 = 0,
+    };
+    SdlWindow.dispatchEventMulti(&close_a, &windows, &inputs, &results, false);
+    try std.testing.expect(results[0].quit_requested);
+    try std.testing.expect(!results[1].quit_requested);
+
+    // Global quit broadcasts to both windows.
+    var quit_ev: sdl3.c.Event = std.mem.zeroes(sdl3.c.Event);
+    quit_ev.type = @backingInt(sdl3.c.EventType.quit);
+    SdlWindow.dispatchEventMulti(&quit_ev, &windows, &inputs, &results, false);
+    try std.testing.expect(results[1].quit_requested);
+
+    // MockWindow.pollEventsMulti works identically
+    var m1 = try MockWindow.init(.{ .width = 640, .height = 480 });
+    defer m1.deinit();
+    var m2 = try MockWindow.init(.{ .width = 800, .height = 600 });
+    defer m2.deinit();
+    m2.quit_requested = true;
+    var mi1: InputState = .{};
+    var mi2: InputState = .{};
+    var m_wins = [_]*MockWindow{ &m1, &m2 };
+    var m_inps = [_]*InputState{ &mi1, &mi2 };
+    var m_res: [2]PollResult = undefined;
+    MockWindow.pollEventsMulti(&m_wins, &m_inps, &m_res);
+    try std.testing.expect(!m_res[0].quit_requested);
+    try std.testing.expect(m_res[1].quit_requested);
 }

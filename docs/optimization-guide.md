@@ -47,8 +47,8 @@ Pointer chasing kills modern CPUs far more than arithmetic.
 ## 4. Minimize GPU State Changes & Draw Calls
 
 - **2D Mega-Batching & Tilemap Culling (`gamique_render2d`)**: Group sprites into a `TextureAtlas` and preallocate with `reserveSprites()` for 100k+ sprite scenes. `Render2D` interns batch states and runs an O(N) 8-bit LSD radix sort (skipping uniform byte lanes and already-sorted runs) before merging compatible sprites into minimal instanced draws. For large worlds, `Tilemap.submitVisible()` culls `16x16` chunks in O(1).
-- **3D Sorting & Culling (`gamique_render3d`)**: Submit meshes with `Aabb` bounds so `Render3D` culls off-screen meshes against `Camera3D.frustum()` on the CPU (and via compute shaders in Milestone 0.4+) before sorting draw keys by `(pipeline, material, mesh)`.
-- **Explicit Escape Hatch**: If a specialized effect needs custom vertex layouts, MRT targets, or direct `RenderPass` draws, bypass `Render2D`/`Render3D` for that pass and register a custom pass directly on `gamique_graph.RenderGraph` using `gamique_rhi` (compute pass wrappers arrive in Milestone `0.4`).
+- **3D Sorting & Culling (`gamique_render3d`)**: Submit meshes with `Aabb` bounds so `Render3D` / `PbrRenderer` cull off-screen meshes against `Camera3D.frustum()` on the CPU and via compute shaders (`frustum_cull.comp`, `cluster_cull.comp`) before sorting draw keys by `(pipeline, material, mesh)` or dispatching GPU indirect draws.
+- **Explicit Escape Hatch**: If a specialized effect needs custom vertex layouts, MRT targets, compute dispatches, or direct `RenderPass` draws, bypass `Render2D`/`Render3D` for that pass and register custom render or compute passes directly on `gamique_graph.RenderGraph` (`addRenderPass` / `addComputePass`) using `gamique_rhi`.
 
 ---
 

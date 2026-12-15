@@ -89,6 +89,7 @@ pub const BuiltinWorld = struct {
     gpa: Allocator,
     gravity: Vec2,
     sub_steps: u32,
+    restitution_threshold: f32,
     bodies: core.HandlePool(types.BodyTag, BodyState) = .{},
     shapes: core.HandlePool(types.ShapeTag, ShapeState) = .{},
     joints: core.HandlePool(types.JointTag, JointState) = .{},
@@ -103,6 +104,7 @@ pub const BuiltinWorld = struct {
             .gpa = gpa,
             .gravity = config.gravity,
             .sub_steps = @max(config.sub_steps, 1),
+            .restitution_threshold = @max(config.restitution_threshold, 0.0),
         };
     }
 
@@ -473,6 +475,7 @@ pub const BuiltinWorld = struct {
         for (self.shapes.slots.items) |*slot| {
             if (!slot.occupied or !slot.value.body.eql(body_h)) continue;
             const s = &slot.value;
+            if (s.is_sensor) continue;
             const d = @max(s.material.density, 0.001);
             switch (s.geometry) {
                 .circle => |cir| {
@@ -679,6 +682,7 @@ pub const BuiltinWorld = struct {
                     }
                     continue;
                 }
+                if (self.areBodiesCollisionDisabledByJoint(sa.body, sb.body)) continue;
 
                 if (track_events and (sa.enable_contact_events or sb.enable_contact_events)) {
                     new_contacts.put(self.gpa, key, .{
@@ -703,7 +707,7 @@ pub const BuiltinWorld = struct {
                 const vel_along_normal = rv.dot(col.normal);
                 if (vel_along_normal > 0.0) continue;
 
-                const e = if (@abs(vel_along_normal) > 1.0) @max(sa.material.restitution, sb.material.restitution) else 0.0;
+                const e = if (@abs(vel_along_normal) > self.restitution_threshold) @max(sa.material.restitution, sb.material.restitution) else 0.0;
                 const jn = -(1.0 + e) * vel_along_normal / inv_mass_sum;
                 const impulse = col.normal.scale(jn);
                 ba.linear_velocity = ba.linear_velocity.sub(impulse.scale(ba.inv_mass));
@@ -800,7 +804,28 @@ pub const BuiltinWorld = struct {
             self.active_sensors.put(self.gpa, e.key_ptr.*, e.value_ptr.*) catch {};
         }
     }
+
+    fn areBodiesCollisionDisabledByJoint(self: *const BuiltinWorld, a: types.BodyHandle, b: types.BodyHandle) bool {
+        for (self.joints.slots.items) |slot| {
+            if (!slot.occupied) continue;
+            const ja = jointBodyA(slot.value.desc);
+            const jb = jointBodyB(slot.value.desc);
+            if ((ja.eql(a) and jb.eql(b)) or (ja.eql(b) and jb.eql(a))) {
+                if (!jointCollideConnected(slot.value.desc)) return true;
+            }
+        }
+        return false;
+    }
 };
+
+fn jointCollideConnected(desc: types.JointDesc) bool {
+    return switch (desc) {
+        .distance => |d| d.collide_connected,
+        .revolute => |r| r.collide_connected,
+        .weld => |w| w.collide_connected,
+        .prismatic => |p| p.collide_connected,
+    };
+}
 
 fn jointBodyA(desc: types.JointDesc) types.BodyHandle {
     return switch (desc) {

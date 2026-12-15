@@ -23,6 +23,15 @@ pub const CopyHook = struct {
     run: *const fn (copy_pass: *rhi.CopyPass, ctx: ?*anyopaque) anyerror!void,
 };
 
+pub const ShaderReloadHook = struct {
+    ctx: ?*anyopaque = null,
+    on_reload: *const fn (app: *App, reloaded: *rhi.ReloadedShader, ctx: ?*anyopaque) anyerror!void,
+
+    pub fn eql(a: ShaderReloadHook, b: ShaderReloadHook) bool {
+        return a.ctx == b.ctx and a.on_reload == b.on_reload;
+    }
+};
+
 pub const AppConfig = struct {
     title: [:0]const u8 = "Gamique Application",
     width: u32 = 1280,
@@ -80,6 +89,16 @@ const HotReloadStage = enum(usize) {
     kawase_up_frag = 11,
     tonemap_frag = 12,
     fxaa_frag = 13,
+    frustum_cull_comp = 14,
+    cluster_cull_comp = 15,
+    pbr_shadow_vert = 16,
+    pbr_shadow_frag = 17,
+    pbr_shadow_mask_vert = 18,
+    pbr_shadow_mask_frag = 19,
+    pbr_mesh_vert = 20,
+    pbr_mesh_frag = 21,
+    skybox_vert = 22,
+    skybox_frag = 23,
 
     fn fromName(name: []const u8) ?HotReloadStage {
         if (std.mem.eql(u8, name, "sprite2d.vert")) return .sprite2d_vert;
@@ -96,6 +115,16 @@ const HotReloadStage = enum(usize) {
         if (std.mem.eql(u8, name, "kawase_up.frag")) return .kawase_up_frag;
         if (std.mem.eql(u8, name, "tonemap.frag")) return .tonemap_frag;
         if (std.mem.eql(u8, name, "fxaa.frag")) return .fxaa_frag;
+        if (std.mem.eql(u8, name, "frustum_cull.comp")) return .frustum_cull_comp;
+        if (std.mem.eql(u8, name, "cluster_cull.comp")) return .cluster_cull_comp;
+        if (std.mem.eql(u8, name, "pbr_shadow.vert")) return .pbr_shadow_vert;
+        if (std.mem.eql(u8, name, "pbr_shadow.frag")) return .pbr_shadow_frag;
+        if (std.mem.eql(u8, name, "pbr_shadow_mask.vert")) return .pbr_shadow_mask_vert;
+        if (std.mem.eql(u8, name, "pbr_shadow_mask.frag")) return .pbr_shadow_mask_frag;
+        if (std.mem.eql(u8, name, "pbr_mesh.vert")) return .pbr_mesh_vert;
+        if (std.mem.eql(u8, name, "pbr_mesh.frag")) return .pbr_mesh_frag;
+        if (std.mem.eql(u8, name, "skybox.vert")) return .skybox_vert;
+        if (std.mem.eql(u8, name, "skybox.frag")) return .skybox_frag;
         return null;
     }
 };
@@ -156,6 +185,9 @@ pub const App = struct {
     bundle_debug: ?debug_draw_mod.ShaderBundle,
     bundle_3d: ?render3d.ShaderBundle,
     bundle_pp: ?postprocess_mod.ShaderBundle,
+    pbr_target: ?*render3d.PbrRenderer = null,
+    bundle_pbr: ?render3d.PbrShaderBundle = null,
+    shader_reload_hooks: std.ArrayList(ShaderReloadHook) = .empty,
     copy_hook: ?CopyHook = null,
     enable_shader_hot_reload: bool,
     last_aliasing: graph_mod.AliasingStats = .{},
@@ -259,6 +291,7 @@ pub const App = struct {
         self.device.waitIdle();
         self.schedule.deinit(self.tracker.allocator());
         self.world.deinit();
+        self.shader_reload_hooks.deinit(self.tracker.allocator());
         self.shader_reloader.deinit();
         self.hot_reload_arena.deinit();
         self.r3d.deinit(&self.device);
@@ -296,6 +329,72 @@ pub const App = struct {
 
     pub inline fn stats(self: *const App) core.FrameStats {
         return self.last_stats;
+    }
+
+    pub fn bindPbrHotReload(self: *App, pbr: *render3d.PbrRenderer, initial_bundle: render3d.PbrShaderBundle) void {
+        self.pbr_target = pbr;
+        self.bundle_pbr = initial_bundle;
+    }
+
+    pub fn addShaderReloadHook(self: *App, hook: ShaderReloadHook) !void {
+        for (self.shader_reload_hooks.items) |h| {
+            if (h.eql(hook)) return;
+        }
+        try self.shader_reload_hooks.append(self.tracker.allocator(), hook);
+    }
+
+    pub fn removeShaderReloadHook(self: *App, hook: ShaderReloadHook) void {
+        for (self.shader_reload_hooks.items, 0..) |h, i| {
+            if (h.eql(hook)) {
+                _ = self.shader_reload_hooks.orderedRemove(i);
+                return;
+            }
+        }
+    }
+
+    pub fn watchShader(
+        self: *App,
+        stem: []const u8,
+        stage: rhi.HotReloadShaderStage,
+        compiled_dir: []const u8,
+        src_dir: ?[]const u8,
+    ) !void {
+        for (self.shader_reloader.watched.items) |w| {
+            if (std.mem.eql(u8, w.name, stem)) return;
+        }
+        const arena = self.hot_reload_arena.allocator();
+        const owned_name = try arena.dupe(u8, stem);
+        const hlsl_path: ?[]const u8 = if (src_dir) |sd|
+            try std.fmt.allocPrint(arena, "{s}/{s}.hlsl", .{ sd, stem })
+        else
+            null;
+        try self.shader_reloader.watch(self.io, .{
+            .name = owned_name,
+            .stage = stage,
+            .hlsl_path = hlsl_path,
+            .spirv_path = try std.fmt.allocPrint(arena, "{s}/{s}.spv", .{ compiled_dir, stem }),
+            .dxil_path = try std.fmt.allocPrint(arena, "{s}/{s}.dxil", .{ compiled_dir, stem }),
+            .msl_path = try std.fmt.allocPrint(arena, "{s}/{s}.msl", .{ compiled_dir, stem }),
+            .json_path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ compiled_dir, stem }),
+        });
+    }
+
+    pub fn watchPbrShaders(self: *App, compiled_dir: []const u8, src_dir: ?[]const u8) !void {
+        const specs = [_]struct { stem: []const u8, stage: rhi.HotReloadShaderStage }{
+            .{ .stem = "frustum_cull.comp", .stage = .compute },
+            .{ .stem = "cluster_cull.comp", .stage = .compute },
+            .{ .stem = "pbr_shadow.vert", .stage = .vertex },
+            .{ .stem = "pbr_shadow.frag", .stage = .fragment },
+            .{ .stem = "pbr_shadow_mask.vert", .stage = .vertex },
+            .{ .stem = "pbr_shadow_mask.frag", .stage = .fragment },
+            .{ .stem = "pbr_mesh.vert", .stage = .vertex },
+            .{ .stem = "pbr_mesh.frag", .stage = .fragment },
+            .{ .stem = "skybox.vert", .stage = .vertex },
+            .{ .stem = "skybox.frag", .stage = .fragment },
+        };
+        for (specs) |s| {
+            try self.watchShader(s.stem, s.stage, compiled_dir, src_dir);
+        }
     }
 
     pub inline fn memoryStats(self: *const App) core.AllocStats {
@@ -602,12 +701,20 @@ pub const App = struct {
         var next_debug = self.bundle_debug;
         var next_3d = self.bundle_3d;
         var next_pp = self.bundle_pp;
+        var next_pbr = self.bundle_pbr;
 
         var dirty_2d = false;
         var dirty_msdf = false;
         var dirty_debug = false;
         var dirty_3d = false;
         var dirty_pp = false;
+        var dirty_pbr = false;
+
+        var custom_reloaded: std.ArrayList(rhi.ReloadedShader) = .empty;
+        defer {
+            for (custom_reloaded.items) |*item| item.deinit(gpa);
+            custom_reloaded.deinit(gpa);
+        }
 
         for (0..self.shader_reloader.watched.items.len) |i| {
             const res = self.shader_reloader.checkEntry(self.io, i, force) catch |err| {
@@ -616,95 +723,158 @@ pub const App = struct {
             };
             if (res) |reloaded_val| {
                 var reloaded = reloaded_val;
-                defer reloaded.deinit(gpa);
+                var keep_reloaded = false;
+                defer if (!keep_reloaded) reloaded.deinit(gpa);
 
-                const stage = HotReloadStage.fromName(reloaded.name) orelse continue;
                 var adopted = false;
+                if (HotReloadStage.fromName(reloaded.name)) |stage| {
+                    switch (stage) {
+                        .sprite2d_vert => if (next_2d) |*b| {
+                            b.vertex = reloaded.desc;
+                            dirty_2d = true;
+                            adopted = true;
+                        },
+                        .sprite2d_frag => if (next_2d) |*b| {
+                            b.fragment = reloaded.desc;
+                            dirty_2d = true;
+                            adopted = true;
+                        },
+                        .msdf_text_vert => if (next_msdf) |*b| {
+                            b.vertex = reloaded.desc;
+                            dirty_msdf = true;
+                            adopted = true;
+                        },
+                        .msdf_text_frag => if (next_msdf) |*b| {
+                            b.fragment = reloaded.desc;
+                            dirty_msdf = true;
+                            adopted = true;
+                        },
+                        .debug_line_vert => if (next_debug) |*b| {
+                            b.vertex = reloaded.desc;
+                            dirty_debug = true;
+                            adopted = true;
+                        },
+                        .debug_line_frag => if (next_debug) |*b| {
+                            b.fragment = reloaded.desc;
+                            dirty_debug = true;
+                            adopted = true;
+                        },
+                        .mesh3d_basic_vert => if (next_3d) |*b| {
+                            b.vertex = reloaded.desc;
+                            dirty_3d = true;
+                            adopted = true;
+                        },
+                        .mesh3d_basic_frag => if (next_3d) |*b| {
+                            b.fragment = reloaded.desc;
+                            dirty_3d = true;
+                            adopted = true;
+                        },
+                        .fullscreen_vert => if (next_pp) |*bpp| {
+                            bpp.fullscreen_vert = reloaded.desc;
+                            dirty_pp = true;
+                            adopted = true;
+                        },
+                        .bloom_prefilter_frag => if (next_pp) |*bpp| {
+                            bpp.bloom_prefilter_frag = reloaded.desc;
+                            dirty_pp = true;
+                            adopted = true;
+                        },
+                        .kawase_down_frag => if (next_pp) |*bpp| {
+                            bpp.kawase_down_frag = reloaded.desc;
+                            dirty_pp = true;
+                            adopted = true;
+                        },
+                        .kawase_up_frag => if (next_pp) |*bpp| {
+                            bpp.kawase_up_frag = reloaded.desc;
+                            dirty_pp = true;
+                            adopted = true;
+                        },
+                        .tonemap_frag => if (next_pp) |*bpp| {
+                            bpp.tonemap_frag = reloaded.desc;
+                            dirty_pp = true;
+                            adopted = true;
+                        },
+                        .fxaa_frag => if (next_pp) |*bpp| {
+                            bpp.fxaa_frag = reloaded.desc;
+                            dirty_pp = true;
+                            adopted = true;
+                        },
+                        .frustum_cull_comp => if (next_pbr) |*bpbr| {
+                            if (reloaded.compute_desc) |cd| {
+                                bpbr.frustum_cull = cd;
+                                dirty_pbr = true;
+                                adopted = true;
+                            }
+                        },
+                        .cluster_cull_comp => if (next_pbr) |*bpbr| {
+                            if (reloaded.compute_desc) |cd| {
+                                bpbr.cluster_cull = cd;
+                                dirty_pbr = true;
+                                adopted = true;
+                            }
+                        },
+                        .pbr_shadow_vert => if (next_pbr) |*bpbr| {
+                            bpbr.shadow_vert = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                        .pbr_shadow_frag => if (next_pbr) |*bpbr| {
+                            bpbr.shadow_frag = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                        .pbr_shadow_mask_vert => if (next_pbr) |*bpbr| {
+                            bpbr.shadow_mask_vert = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                        .pbr_shadow_mask_frag => if (next_pbr) |*bpbr| {
+                            bpbr.shadow_mask_frag = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                        .pbr_mesh_vert => if (next_pbr) |*bpbr| {
+                            bpbr.mesh_vert = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                        .pbr_mesh_frag => if (next_pbr) |*bpbr| {
+                            bpbr.mesh_frag = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                        .skybox_vert => if (next_pbr) |*bpbr| {
+                            bpbr.skybox_vert = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                        .skybox_frag => if (next_pbr) |*bpbr| {
+                            bpbr.skybox_frag = reloaded.desc;
+                            dirty_pbr = true;
+                            adopted = true;
+                        },
+                    }
 
-                switch (stage) {
-                    .sprite2d_vert => if (next_2d) |*b| {
-                        b.vertex = reloaded.desc;
-                        dirty_2d = true;
-                        adopted = true;
-                    },
-                    .sprite2d_frag => if (next_2d) |*b| {
-                        b.fragment = reloaded.desc;
-                        dirty_2d = true;
-                        adopted = true;
-                    },
-                    .msdf_text_vert => if (next_msdf) |*b| {
-                        b.vertex = reloaded.desc;
-                        dirty_msdf = true;
-                        adopted = true;
-                    },
-                    .msdf_text_frag => if (next_msdf) |*b| {
-                        b.fragment = reloaded.desc;
-                        dirty_msdf = true;
-                        adopted = true;
-                    },
-                    .debug_line_vert => if (next_debug) |*b| {
-                        b.vertex = reloaded.desc;
-                        dirty_debug = true;
-                        adopted = true;
-                    },
-                    .debug_line_frag => if (next_debug) |*b| {
-                        b.fragment = reloaded.desc;
-                        dirty_debug = true;
-                        adopted = true;
-                    },
-                    .mesh3d_basic_vert => if (next_3d) |*b| {
-                        b.vertex = reloaded.desc;
-                        dirty_3d = true;
-                        adopted = true;
-                    },
-                    .mesh3d_basic_frag => if (next_3d) |*b| {
-                        b.fragment = reloaded.desc;
-                        dirty_3d = true;
-                        adopted = true;
-                    },
-                    .fullscreen_vert => if (next_pp) |*bpp| {
-                        bpp.fullscreen_vert = reloaded.desc;
-                        dirty_pp = true;
-                        adopted = true;
-                    },
-                    .bloom_prefilter_frag => if (next_pp) |*bpp| {
-                        bpp.bloom_prefilter_frag = reloaded.desc;
-                        dirty_pp = true;
-                        adopted = true;
-                    },
-                    .kawase_down_frag => if (next_pp) |*bpp| {
-                        bpp.kawase_down_frag = reloaded.desc;
-                        dirty_pp = true;
-                        adopted = true;
-                    },
-                    .kawase_up_frag => if (next_pp) |*bpp| {
-                        bpp.kawase_up_frag = reloaded.desc;
-                        dirty_pp = true;
-                        adopted = true;
-                    },
-                    .tonemap_frag => if (next_pp) |*bpp| {
-                        bpp.tonemap_frag = reloaded.desc;
-                        dirty_pp = true;
-                        adopted = true;
-                    },
-                    .fxaa_frag => if (next_pp) |*bpp| {
-                        bpp.fxaa_frag = reloaded.desc;
-                        dirty_pp = true;
-                        adopted = true;
-                    },
+                    if (adopted) {
+                        const idx = @backingInt(stage);
+                        if (pending_bytecodes[idx]) |*prev| {
+                            prev.deinit(gpa);
+                        }
+                        pending_bytecodes[idx] = OwnedStageBytecode.takeFrom(&reloaded);
+                    }
                 }
 
-                if (adopted) {
-                    const idx = @backingInt(stage);
-                    if (pending_bytecodes[idx]) |*prev| {
-                        prev.deinit(gpa);
+                if (!adopted and self.shader_reload_hooks.items.len > 0) {
+                    if (custom_reloaded.append(gpa, reloaded)) |_| {
+                        keep_reloaded = true;
+                    } else |err| {
+                        core.log.app.err("failed to queue custom reloaded shader '{s}': {t}", .{ reloaded.name, err });
                     }
-                    pending_bytecodes[idx] = OwnedStageBytecode.takeFrom(&reloaded);
                 }
             }
         }
 
-        if (!dirty_2d and !dirty_msdf and !dirty_debug and !dirty_3d and !dirty_pp) return;
+        if (!dirty_2d and !dirty_msdf and !dirty_debug and !dirty_3d and !dirty_pp and !dirty_pbr and custom_reloaded.items.len == 0) return;
 
         self.device.waitIdle();
         var applied_stages: usize = 0;
@@ -768,6 +938,35 @@ pub const App = struct {
                 }
             }
         }
+        if (dirty_pbr) {
+            if (self.pbr_target) |pbr| {
+                if (next_pbr) |b| {
+                    if (pbr.setShaders(&self.device, b)) {
+                        self.bundle_pbr = b;
+                        applied_stages += self.commitPendingStage(gpa, .frustum_cull_comp, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .cluster_cull_comp, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .pbr_shadow_vert, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .pbr_shadow_frag, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .pbr_shadow_mask_vert, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .pbr_shadow_mask_frag, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .pbr_mesh_vert, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .pbr_mesh_frag, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .skybox_vert, &pending_bytecodes);
+                        applied_stages += self.commitPendingStage(gpa, .skybox_frag, &pending_bytecodes);
+                    } else |err| {
+                        core.log.app.err("failed to reload PBR shaders: {t}", .{err});
+                    }
+                }
+            }
+        }
+        for (custom_reloaded.items) |*custom_item| {
+            for (self.shader_reload_hooks.items) |hook| {
+                hook.on_reload(self, custom_item, hook.ctx) catch |err| {
+                    core.log.app.err("custom shader reload hook failed for '{s}': {t}", .{ custom_item.name, err });
+                };
+            }
+            applied_stages += 1;
+        }
         if (applied_stages > 0) {
             core.log.app.info("hot-reloaded {d} shader stage(s)", .{applied_stages});
         }
@@ -781,7 +980,7 @@ fn registerDefaultWatchedShaders(
     compiled_dir: []const u8,
     src_dir: ?[]const u8,
 ) !void {
-    const specs = [_]struct { stem: []const u8, stage: rhi.ShaderStage }{
+    const specs = [_]struct { stem: []const u8, stage: rhi.HotReloadShaderStage }{
         .{ .stem = "sprite2d.vert", .stage = .vertex },
         .{ .stem = "sprite2d.frag", .stage = .fragment },
         .{ .stem = "msdf_text.vert", .stage = .vertex },
@@ -1193,4 +1392,97 @@ test "App 2D camera culling uses current frame camera after mid-frame teleport a
     try std.testing.expectEqual(@as(u32, 1), app.r2d.culled_count);
     try std.testing.expectEqual(@as(u32, 1), app.stats().instances);
     try std.testing.expectApproxEqAbs(@as(f32, -3010.0), app.r2d.sorted_instances.items[0].pos_size[0], 1e-5);
+}
+
+test "App hot-reloads PBR compute/graphics shaders and custom compute hooks cleanly" {
+    const io = std.testing.io;
+    const tmp_dir = ".zig-cache/tmp_app_pbr_hot_reload_test";
+    std.Io.Dir.cwd().createDirPath(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const pbr_stems = [_][]const u8{
+        "frustum_cull.comp",
+        "cluster_cull.comp",
+        "pbr_shadow.vert",
+        "pbr_shadow.frag",
+        "pbr_shadow_mask.vert",
+        "pbr_shadow_mask.frag",
+        "pbr_mesh.vert",
+        "pbr_mesh.frag",
+        "skybox.vert",
+        "skybox.frag",
+        "ibl_irradiance.comp",
+    };
+
+    var path_buf: [256]u8 = undefined;
+    var data_buf: [128]u8 = undefined;
+    const gfx_json =
+        \\{ "samplers": 1, "storage_textures": 0, "storage_buffers": 1, "uniform_buffers": 1 }
+    ;
+    const cs_json =
+        \\{ "samplers": 0, "readonly_storage_textures": 0, "readonly_storage_buffers": 1, "readwrite_storage_textures": 0, "readwrite_storage_buffers": 1, "uniform_buffers": 1, "threadcount_x": 64, "threadcount_y": 1, "threadcount_z": 1 }
+    ;
+
+    for (pbr_stems) |stem| {
+        const spv_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.spv", .{ tmp_dir, stem });
+        const spv_data = try std.fmt.bufPrint(&data_buf, "spv-{s}-v1", .{stem});
+        try core.compat.writeFileAll(io, spv_path, spv_data);
+        const json_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.json", .{ tmp_dir, stem });
+        const is_cs = std.mem.endsWith(u8, stem, ".comp");
+        try core.compat.writeFileAll(io, json_path, if (is_cs) cs_json else gfx_json);
+    }
+
+    var app = try App.init(std.testing.allocator, io, .{
+        .title = "PBR Hot Reload Test",
+        .width = 320,
+        .height = 240,
+        .postprocess = .{ .enabled = false },
+        .enable_shader_hot_reload = false,
+    });
+    defer app.deinit();
+
+    const init_bundle: render3d.PbrShaderBundle = .{
+        .frustum_cull = .{ .spirv = "init_cull", .threadcount_x = 64 },
+        .cluster_cull = .{ .spirv = "init_cluster", .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .spirv = "init_svs" },
+        .shadow_frag = .{ .stage = .fragment, .spirv = "init_sfs" },
+        .shadow_mask_vert = .{ .stage = .vertex, .spirv = "init_smvs" },
+        .shadow_mask_frag = .{ .stage = .fragment, .spirv = "init_smfs" },
+        .mesh_vert = .{ .stage = .vertex, .spirv = "init_mvs" },
+        .mesh_frag = .{ .stage = .fragment, .spirv = "init_mfs" },
+        .skybox_vert = .{ .stage = .vertex, .spirv = "init_skvs" },
+        .skybox_frag = .{ .stage = .fragment, .spirv = "init_skfs" },
+    };
+    var pbr = try render3d.PbrRenderer.init(app.allocator(), &app.device, init_bundle, .{});
+    defer pbr.deinit(&app.device);
+
+    app.bindPbrHotReload(&pbr, init_bundle);
+    try app.watchPbrShaders(tmp_dir, null);
+    try app.watchShader("ibl_irradiance.comp", .compute, tmp_dir, null);
+
+    const HookState = struct {
+        called: usize = 0,
+        last_thread_x: u32 = 0,
+        fn onReload(_: *App, reloaded: *rhi.ReloadedShader, ctx: ?*anyopaque) !void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.called += 1;
+            if (reloaded.compute_desc) |cd| {
+                st.last_thread_x = cd.threadcount_x;
+            }
+        }
+    };
+    var hook_state: HookState = .{};
+    try app.addShaderReloadHook(.{ .ctx = &hook_state, .on_reload = HookState.onReload });
+
+    const old_cull_pipe = pbr.culler.cull_pipeline;
+    const old_shadow_pipe = pbr.shadows.shadow_pipeline;
+    app.reloadShadersNow();
+
+    try std.testing.expect(!pbr.culler.cull_pipeline.eql(old_cull_pipe));
+    try std.testing.expect(!pbr.shadows.shadow_pipeline.eql(old_shadow_pipe));
+    try std.testing.expectEqualStrings("spv-frustum_cull.comp-v1", app.bundle_pbr.?.frustum_cull.spirv.?);
+    try std.testing.expectEqualStrings("spv-pbr_shadow_mask.frag-v1", app.bundle_pbr.?.shadow_mask_frag.?.spirv.?);
+    try std.testing.expectEqualStrings("spv-pbr_mesh.frag-v1", app.bundle_pbr.?.mesh_frag.spirv.?);
+    try std.testing.expectEqual(@as(usize, 1), hook_state.called);
+    try std.testing.expectEqual(@as(u32, 64), hook_state.last_thread_x);
 }

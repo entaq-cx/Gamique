@@ -37,6 +37,7 @@ const ShaderRecord = struct {
 
 const PipelineRecord = struct {
     topology: types.PrimitiveTopology,
+    cull_mode: types.CullMode,
     depth_test: bool,
     enable_depth_clip: bool,
     color_target_count: u8,
@@ -526,6 +527,7 @@ pub const NullDevice = struct {
         }
         return self.pipelines.insert(self.gpa, .{
             .topology = desc.topology,
+            .cull_mode = desc.cull_mode,
             .depth_test = desc.depth_test,
             .enable_depth_clip = desc.enable_depth_clip,
             .color_target_count = @intCast(color_targets.len),

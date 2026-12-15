@@ -227,7 +227,7 @@ pub const StereoDelay = struct {
         const delayed_l = self.buf_l[read_pos];
         const delayed_r = self.buf_r[read_pos];
 
-        // Cross-feedback subtle ping-pong blend for wider stereo tail
+        // Independent dual-mono feedback with denormal flush
         var next_l = l_in + delayed_l * self.feedback;
         var next_r = r_in + delayed_r * self.feedback;
         if (@abs(next_l) < 1e-24) next_l = 0.0;

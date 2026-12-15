@@ -247,8 +247,26 @@ pub const RenderGraph = struct {
                         if (id == res) return true;
                     }
                 }
-                if (pass.writes.len == 0 and pass.color_targets.len == 0 and pass.depth_target == null and res == builtin_resources.swapchain) {
-                    return true;
+                if (pass.color_targets.len == 0 and pass.depth_target == null) {
+                    if (pass.pass_desc) |pd| {
+                        if (pd.depth_attachment) |da| {
+                            if (da.use_default_depth and res == builtin_resources.default_depth) {
+                                return true;
+                            }
+                        }
+                        if (pass.writes.len == 0 and res == builtin_resources.swapchain) {
+                            for (pd.color_attachments) |ca| {
+                                if (ca.target == .swapchain) return true;
+                                if (ca.resolve_target) |rt| {
+                                    if (rt == .swapchain) return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    if (pass.writes.len == 0 and res == builtin_resources.swapchain) {
+                        return true;
+                    }
                 }
                 return false;
             },
@@ -1200,4 +1218,50 @@ test "RenderGraph schedules compute passes before dependent graphics passes and 
     try std.testing.expect(g.resolveTexture(storage_tex_a).?.eql(g.resolveTexture(storage_tex_b).?));
     try std.testing.expectEqual(@as(u32, 2), dev.frameCounters().compute_passes);
     try std.testing.expectEqual(@as(u32, 2), dev.frameCounters().compute_dispatches);
+}
+
+test "RenderGraph tracks legacy pass_desc default_depth and offscreen writes without false swapchain writes" {
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const noop = struct {
+        fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
+    }.run;
+
+    var g = RenderGraph.init(arena_state.allocator());
+    const dummy_tex: rhi.TextureHandle = .{ .index = 1, .generation = 1 };
+    const offscreen_att = [_]rhi.ColorAttachment{.{ .target = .{ .texture = dummy_tex } }};
+    const swap_att = [_]rhi.ColorAttachment{.{ .target = .swapchain }};
+
+    // Pass 0 loads default_depth (and has no explicit reads/writes) -> must run AFTER Pass 2 (clears default_depth).
+    _ = try g.addGraphicsPass(.{
+        .name = "legacy_depth_reader",
+        .pass_desc = .{
+            .color_attachments = &swap_att,
+            .depth_attachment = .{ .use_default_depth = true, .load_op = .load, .store_op = .dont_care },
+        },
+        .execute = noop,
+    });
+    // Pass 1 is an offscreen pass with writes.len == 0 -> must NOT implicitly write swapchain (no WAW edge with Pass 0).
+    _ = try g.addGraphicsPass(.{
+        .name = "legacy_offscreen",
+        .pass_desc = .{ .color_attachments = &offscreen_att },
+        .execute = noop,
+    });
+    // Pass 2 clears default_depth to an offscreen color target -> runs before Pass 0.
+    _ = try g.addGraphicsPass(.{
+        .name = "legacy_depth_writer",
+        .pass_desc = .{
+            .color_attachments = &offscreen_att,
+            .depth_attachment = .{ .use_default_depth = true, .load_op = .clear, .store_op = .store },
+        },
+        .execute = noop,
+    });
+
+    try std.testing.expect(!RenderGraph.passWritesResource(g.passes.items[1], builtin_resources.swapchain));
+    try std.testing.expect(RenderGraph.passWritesResource(g.passes.items[2], builtin_resources.default_depth));
+
+    try g.compile();
+    // Ready set starts as {1, 2} (Pass 0 blocked on Pass 2). Min-heap pops 1, then 2, then 0!
+    try std.testing.expectEqualSlices(u16, &.{ 1, 2, 0 }, g.execution_order.items);
 }

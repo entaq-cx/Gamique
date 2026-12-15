@@ -43,6 +43,7 @@ pub const AssetStats = struct {
     total_loads_committed: u64 = 0,
     total_reloads_committed: u64 = 0,
     total_load_failures: u64 = 0,
+    in_flight_jobs: usize = 0,
 };
 
 const AssetKey = struct {
@@ -71,6 +72,8 @@ const AssetSlot = struct {
     version: u32,
     priority: LoadPriority,
     is_memory_asset: bool,
+    has_discovered_deps: bool = false,
+    manual_deps: std.ArrayList(AssetId) = .empty,
     payload: ?*anyopaque,
     destroyFn: ?*const fn (gpa: Allocator, ptr: *anyopaque) void,
     last_error: ?anyerror = null,
@@ -149,6 +152,16 @@ const SharedQueue = struct {
         defer self.mutex.unlock(self.io);
         try self.pending.append(self.gpa, job);
         self.cond.signal(self.io);
+    }
+
+    fn boostPriority(self: *SharedQueue, id: AssetId, priority: LoadPriority) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.pending.items) |*job| {
+            if (job.id.eql(id) and @intFromEnum(priority) > @intFromEnum(job.priority)) {
+                job.priority = priority;
+            }
+        }
     }
 
     fn popHighestPriorityLocked(self: *SharedQueue) ?QueuedJob {
@@ -314,6 +327,7 @@ pub const AssetServer = struct {
                 if (slot.value.payload) |p| {
                     if (slot.value.destroyFn) |dfn| dfn(self.gpa, p);
                 }
+                slot.value.manual_deps.deinit(self.gpa);
                 self.gpa.free(slot.value.path);
             }
         }
@@ -375,6 +389,7 @@ pub const AssetServer = struct {
                 slot.ref_count += 1;
                 if (@intFromEnum(priority) > @intFromEnum(slot.priority)) {
                     slot.priority = priority;
+                    self.shared.boostPriority(existing_id, priority);
                 }
                 return AssetHandle(T).fromRaw(existing_id);
             }
@@ -424,21 +439,54 @@ pub const AssetServer = struct {
         return AssetHandle(T).fromRaw(id);
     }
 
+    fn deinitTypedInPlace(comptime T: type, gpa: Allocator, value: *T) void {
+        if (@hasDecl(T, "deinit")) {
+            const deinit_fn = @field(T, "deinit");
+            const param_types = @typeInfo(@TypeOf(deinit_fn)).@"fn".param_types;
+            if (param_types.len == 2) {
+                if (param_types[0] == Allocator) {
+                    deinit_fn(gpa, value);
+                } else {
+                    deinit_fn(value, gpa);
+                }
+            } else if (param_types.len == 1) {
+                deinit_fn(value);
+            }
+        }
+    }
+
+    fn deinitMemoryValue(self: *AssetServer, comptime T: type, value: *T) void {
+        const type_id = handle_mod.assetTypeId(T);
+        if (self.loaders.get(type_id)) |vt| {
+            if (vt.deinitInPlaceFn) |din| {
+                din(self.gpa, @ptrCast(value));
+                return;
+            }
+        }
+        deinitTypedInPlace(T, self.gpa, value);
+    }
+
     /// Registers an in-memory asset immediately as `.ready` without touching the filesystem.
+    /// Ownership of `value` is transferred unconditionally to `AssetServer` (including on
+    /// duplicate `virtual_path` or allocation failure).
     pub fn loadFromMemory(self: *AssetServer, comptime T: type, virtual_path: []const u8, value: T) !AssetHandle(T) {
+        var owned_val = value;
+        var transferred = false;
+        errdefer if (!transferred) self.deinitMemoryValue(T, &owned_val);
+
         const type_id = handle_mod.assetTypeId(T);
         const destroy_fn = if (self.loaders.get(type_id)) |vt| vt.destroyFn else struct {
             fn destroy(gpa: Allocator, ptr: *anyopaque) void {
                 const typed: *T = @ptrCast(@alignCast(ptr));
-                if (@hasDecl(T, "deinit")) {
-                    typed.deinit(gpa);
-                }
+                deinitTypedInPlace(T, gpa, typed);
                 gpa.destroy(typed);
             }
         }.destroy;
 
         if (self.path_map.get(.{ .type_id = type_id, .path = virtual_path })) |existing_id| {
             if (self.slots.get(existing_id)) |slot| {
+                self.deinitMemoryValue(T, &owned_val);
+                transferred = true;
                 slot.ref_count += 1;
                 return AssetHandle(T).fromRaw(existing_id);
             }
@@ -448,8 +496,9 @@ pub const AssetServer = struct {
         errdefer self.gpa.free(owned_path);
 
         const boxed = try self.gpa.create(T);
-        boxed.* = value;
-        errdefer self.gpa.destroy(boxed);
+        boxed.* = owned_val;
+        transferred = true;
+        errdefer destroy_fn(self.gpa, @ptrCast(boxed));
 
         const id = try self.slots.insert(self.gpa, .{
             .id = .invalid,
@@ -474,7 +523,30 @@ pub const AssetServer = struct {
     pub fn addDependency(self: *AssetServer, asset_id: AssetId, dep_id: AssetId) !void {
         const asset_slot = self.slots.get(asset_id) orelse return error.InvalidHandle;
         const dep_slot = self.slots.get(dep_id) orelse return error.InvalidHandle;
+
+        var in_manual = false;
+        for (asset_slot.manual_deps.items) |existing| {
+            if (existing.eql(dep_id)) {
+                in_manual = true;
+                break;
+            }
+        }
+        var added_manual = false;
+        if (!in_manual) {
+            try asset_slot.manual_deps.append(self.gpa, dep_id);
+            added_manual = true;
+        }
+        errdefer if (added_manual) {
+            if (self.slots.get(asset_id)) |s| {
+                _ = s.manual_deps.pop();
+            }
+        };
+
+        for (self.dep_graph.dependenciesOf(asset_id)) |existing| {
+            if (existing.eql(dep_id)) return;
+        }
         try self.dep_graph.addDependency(self.gpa, asset_id, dep_id);
+        dep_slot.ref_count += 1;
         if (asset_slot.state == .ready and dep_slot.state != .ready) {
             asset_slot.state = .waiting_deps;
         }
@@ -494,14 +566,21 @@ pub const AssetServer = struct {
             return;
         }
         _ = self.path_map.remove(.{ .type_id = slot.type_id, .path = slot.path });
-        self.dep_graph.removeNode(self.gpa, id);
         self.watcher.unwatch(id);
-        if (self.slots.remove(self.gpa, id)) |removed| {
-            if (removed.payload) |p| {
-                if (removed.destroyFn) |dfn| dfn(self.gpa, p);
-            }
-            self.gpa.free(removed.path);
+        var removed = self.slots.remove(self.gpa, id) orelse return;
+        removed.manual_deps.deinit(self.gpa);
+
+        while (self.dep_graph.dependenciesOf(id).len > 0) {
+            const dep_id = self.dep_graph.dependenciesOf(id)[0];
+            self.dep_graph.removeDependency(id, dep_id);
+            self.release(dep_id);
         }
+        self.dep_graph.removeNode(self.gpa, id);
+
+        if (removed.payload) |p| {
+            if (removed.destroyFn) |dfn| dfn(self.gpa, p);
+        }
+        self.gpa.free(removed.path);
     }
 
     pub fn get(self: *const AssetServer, comptime T: type, handle: AssetHandle(T)) ?*const T {
@@ -574,8 +653,29 @@ pub const AssetServer = struct {
         }
 
         var local_done: std.ArrayList(CompletedJob) = .empty;
+        var committed: usize = 0;
         defer {
-            for (local_done.items) |*d| d.deinit(self.gpa);
+            for (local_done.items[0..committed]) |*d| d.deinit(self.gpa);
+            if (committed < local_done.items.len) {
+                const rem = local_done.items[committed..];
+                self.shared.mutex.lockUncancelable(self.io);
+                const requeue_res = self.shared.completed.insertSlice(self.gpa, 0, rem);
+                self.shared.mutex.unlock(self.io);
+                if (requeue_res) |_| {} else |_| {
+                    for (rem) |*d| {
+                        if (self.slots.get(d.id)) |slot| {
+                            slot.last_error = error.OutOfMemory;
+                            self.total_load_failures += 1;
+                            if (d.is_reload and slot.payload != null) {
+                                slot.state = .ready;
+                            } else {
+                                slot.state = .failed;
+                            }
+                        }
+                        d.deinit(self.gpa);
+                    }
+                }
+            }
             local_done.deinit(self.gpa);
         }
 
@@ -603,6 +703,7 @@ pub const AssetServer = struct {
 
         for (local_done.items) |*done| {
             try self.commitCompletedJob(done);
+            committed += 1;
         }
 
         try self.promoteWaitingAssets();
@@ -637,43 +738,116 @@ pub const AssetServer = struct {
     }
 
     fn commitCompletedJob(self: *AssetServer, done: *CompletedJob) !void {
-        const slot = self.slots.get(done.id) orelse return; // Asset was released while loading.
+        const init_slot = self.slots.get(done.id) orelse return; // Asset was released while loading.
 
         if (done.err) |err| {
-            slot.last_error = err;
+            init_slot.last_error = err;
             self.total_load_failures += 1;
-            if (done.is_reload and slot.payload != null) {
+            if (done.is_reload and init_slot.payload != null) {
                 // Preserve previous valid asset on hot-reload error!
-                slot.state = .ready;
+                init_slot.state = .ready;
                 self.emitHook(.{
                     .kind = .failed,
                     .id = done.id,
-                    .type_id = slot.type_id,
-                    .path = slot.path,
-                    .version = slot.version,
+                    .type_id = init_slot.type_id,
+                    .path = init_slot.path,
+                    .version = init_slot.version,
                     .err_name = @errorName(err),
                 });
             } else {
-                slot.state = .failed;
+                init_slot.state = .failed;
             }
             return;
         }
 
+        const had_discovered_deps = init_slot.has_discovered_deps;
+
         // Wire discovered dependency paths (loading missing BytesAssets if needed).
-        if (done.discovered_deps.len > 0) {
+        if (done.discovered_deps.len > 0 or had_discovered_deps) {
             var dep_ids: std.ArrayList(AssetId) = .empty;
             defer dep_ids.deinit(self.gpa);
-            for (done.discovered_deps) |dep_path| {
-                const dep_id = self.ensurePathDependency(dep_path) catch continue;
-                try dep_ids.append(self.gpa, dep_id);
+            var newly_loaded: std.ArrayList(AssetId) = .empty;
+            defer newly_loaded.deinit(self.gpa);
+            errdefer {
+                for (newly_loaded.items) |nid| self.release(nid);
             }
-            self.dep_graph.setDependencies(self.gpa, done.id, dep_ids.items) catch |err| {
-                slot.last_error = err;
-                slot.state = .failed;
+
+            for (done.discovered_deps) |dep_path| {
+                const res = self.ensurePathDependency(dep_path) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                if (res.newly_loaded) {
+                    newly_loaded.append(self.gpa, res.id) catch |err| {
+                        self.release(res.id);
+                        return err;
+                    };
+                }
+                var dup = false;
+                for (dep_ids.items) |existing| {
+                    if (existing.eql(res.id)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    try dep_ids.append(self.gpa, res.id);
+                }
+            }
+
+            // Preserve manual dependencies registered via addDependency().
+            if (self.slots.get(done.id)) |cur_slot| {
+                for (cur_slot.manual_deps.items) |m_id| {
+                    if (self.slots.get(m_id) == null) continue;
+                    var dup = false;
+                    for (dep_ids.items) |existing| {
+                        if (existing.eql(m_id)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        try dep_ids.append(self.gpa, m_id);
+                    }
+                }
+            }
+
+            const old_deps = try self.gpa.dupe(AssetId, self.dep_graph.dependenciesOf(done.id));
+            defer self.gpa.free(old_deps);
+
+            if (self.dep_graph.setDependencies(self.gpa, done.id, dep_ids.items)) |_| {
+                if (self.slots.get(done.id)) |s| {
+                    s.has_discovered_deps = (done.discovered_deps.len > 0);
+                }
+                for (self.dep_graph.dependenciesOf(done.id)) |dep_id| {
+                    _ = self.retain(dep_id);
+                }
+                for (newly_loaded.items) |nid| self.release(nid);
+                for (old_deps) |oid| self.release(oid);
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                for (newly_loaded.items) |nid| self.release(nid);
+                const err_slot = self.slots.get(done.id) orelse return;
+                err_slot.last_error = err;
+                self.total_load_failures += 1;
+                if (done.is_reload and err_slot.payload != null) {
+                    err_slot.state = .ready;
+                    self.emitHook(.{
+                        .kind = .failed,
+                        .id = done.id,
+                        .type_id = err_slot.type_id,
+                        .path = err_slot.path,
+                        .version = err_slot.version,
+                        .err_name = @errorName(err),
+                    });
+                } else {
+                    err_slot.state = .failed;
+                }
                 return;
-            };
+            }
         }
 
+        const slot = self.slots.get(done.id) orelse return;
         const new_payload = done.payload orelse return;
         done.payload = null; // Transfer ownership to slot.
 
@@ -706,35 +880,46 @@ pub const AssetServer = struct {
                 .version = slot.version,
             });
             // Notify transitive dependents in topological order.
-            const dependents = try self.dep_graph.collectTransitiveDependents(self.gpa, done.id);
-            defer self.gpa.free(dependents);
-            if (dependents.len > 0) {
-                const ordered = try self.dep_graph.topologicalOrder(self.gpa, dependents);
-                defer self.gpa.free(ordered);
-                for (ordered) |dep_id| {
-                    if (self.slots.get(dep_id)) |dep_slot| {
-                        self.emitHook(.{
-                            .kind = .reloaded,
-                            .id = dep_id,
-                            .type_id = dep_slot.type_id,
-                            .path = dep_slot.path,
-                            .version = dep_slot.version,
-                        });
+            if (self.dep_graph.collectTransitiveDependents(self.gpa, done.id)) |dependents| {
+                defer self.gpa.free(dependents);
+                if (dependents.len > 0) {
+                    if (self.dep_graph.topologicalOrder(self.gpa, dependents)) |ordered| {
+                        defer self.gpa.free(ordered);
+                        for (ordered) |dep_id| {
+                            if (self.slots.get(dep_id)) |dep_slot| {
+                                self.emitHook(.{
+                                    .kind = .reloaded,
+                                    .id = dep_id,
+                                    .type_id = dep_slot.type_id,
+                                    .path = dep_slot.path,
+                                    .version = dep_slot.version,
+                                });
+                            }
+                        }
+                    } else |err| {
+                        core.log.assets.warn("hot-reload topological sort failed: {t}", .{err});
                     }
                 }
+            } else |err| {
+                core.log.assets.warn("hot-reload dependent collection failed: {t}", .{err});
             }
         }
     }
 
-    fn ensurePathDependency(self: *AssetServer, dep_path: []const u8) !AssetId {
+    const PathDepResult = struct {
+        id: AssetId,
+        newly_loaded: bool,
+    };
+
+    fn ensurePathDependency(self: *AssetServer, dep_path: []const u8) !PathDepResult {
         // Match existing loaded asset of any type by path first.
         for (self.slots.slots.items) |slot| {
             if (slot.occupied and std.mem.eql(u8, slot.value.path, dep_path)) {
-                return slot.value.id;
+                return .{ .id = slot.value.id, .newly_loaded = false };
             }
         }
         const h = try self.load(loader_mod.BytesAsset, dep_path);
-        return h.id;
+        return .{ .id = h.id, .newly_loaded = true };
     }
 
     fn areDependenciesReady(self: *const AssetServer, id: AssetId) bool {
@@ -794,7 +979,7 @@ pub const AssetServer = struct {
         while (true) {
             try self.update(0.0);
             const st = self.stats();
-            if (st.loading_count == 0 and st.pending_jobs == 0 and st.completed_jobs == 0 and st.waiting_deps_count == 0) {
+            if (st.loading_count == 0 and st.in_flight_jobs == 0 and st.pending_jobs == 0 and st.completed_jobs == 0 and st.waiting_deps_count == 0) {
                 return;
             }
             if (core.compat.elapsedNs(start, core.compat.now(self.io)) >= timeout_ns) {
@@ -824,8 +1009,96 @@ pub const AssetServer = struct {
         self.shared.mutex.lockUncancelable(self.io);
         out.pending_jobs = self.shared.pending.items.len;
         out.completed_jobs = self.shared.completed.items.len;
-        out.loading_count += self.shared.in_flight;
+        out.in_flight_jobs = self.shared.in_flight;
         self.shared.mutex.unlock(self.io);
         return out;
     }
 };
+
+test "AssetServer.loadWithPriority boosts pending job priority and stats does not double-count in_flight" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const path_low = ".zig-cache/tmp_prio_low.txt";
+    const path_mid = ".zig-cache/tmp_prio_mid.txt";
+    defer std.Io.Dir.cwd().deleteFile(io, path_low) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path_mid) catch {};
+
+    try core.compat.writeFileAll(io, path_low, "low-boosted");
+    try core.compat.writeFileAll(io, path_mid, "mid");
+
+    var srv = try AssetServer.init(std.testing.allocator, io, .{ .worker_count = 0 });
+    defer srv.deinit();
+
+    const h_low = try srv.loadWithPriority(loader_mod.TextAsset, path_low, .low);
+    const h_mid = try srv.loadWithPriority(loader_mod.TextAsset, path_mid, .normal);
+
+    // Boosting h_low to .high updates the pending queue priority, not just slot.priority.
+    const h_low_boost = try srv.loadWithPriority(loader_mod.TextAsset, path_low, .high);
+    try std.testing.expect(h_low.eql(h_low_boost));
+
+    srv.shared.mutex.lockUncancelable(io);
+    const popped_first = srv.shared.popHighestPriorityLocked().?;
+    srv.shared.mutex.unlock(io);
+    defer srv.gpa.free(popped_first.path);
+    try std.testing.expect(popped_first.id.eql(h_low.raw()));
+    try std.testing.expectEqual(LoadPriority.high, popped_first.priority);
+
+    // Simulate 1 in-flight job without inflating loading_count past total_slots.
+    srv.shared.mutex.lockUncancelable(io);
+    srv.shared.in_flight = 1;
+    srv.shared.mutex.unlock(io);
+    const st = srv.stats();
+    try std.testing.expectEqual(@as(usize, 2), st.loading_count);
+    try std.testing.expectEqual(@as(usize, 1), st.in_flight_jobs);
+    srv.shared.mutex.lockUncancelable(io);
+    srv.shared.in_flight = 0;
+    srv.shared.mutex.unlock(io);
+
+    srv.release(h_low_boost.raw());
+    srv.release(h_low.raw());
+    srv.release(h_mid.raw());
+}
+
+test "AssetServer.update preserves remaining completed jobs if commitCompletedJob fails mid-batch" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const path_a = ".zig-cache/tmp_batch_a.manifest";
+    const path_b = ".zig-cache/tmp_batch_b.txt";
+    const dep_x = ".zig-cache/tmp_batch_dep.bin";
+    defer std.Io.Dir.cwd().deleteFile(io, path_a) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path_b) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, dep_x) catch {};
+
+    try core.compat.writeFileAll(io, dep_x, "dep");
+    try core.compat.writeFileAll(io, path_a, "k=v\ndep=.zig-cache/tmp_batch_dep.bin\n");
+    try core.compat.writeFileAll(io, path_b, "hello-b");
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    const fgpa = failing.allocator();
+
+    var srv = try AssetServer.init(fgpa, io, .{ .worker_count = 0 });
+    defer srv.deinit();
+
+    const ha = try srv.load(loader_mod.ManifestAsset, path_a);
+    const hb = try srv.load(loader_mod.TextAsset, path_b);
+
+    // Pump jobs into `shared.completed` first without committing.
+    try srv.pumpSyncQueue();
+
+    // Inject OOM during update()'s first commitCompletedJob (inside ha's discovered_deps handling).
+    failing.fail_index = failing.alloc_index + 2;
+    const upd_res = srv.update(0.0);
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectError(error.OutOfMemory, upd_res);
+
+    // Neither ha nor hb was dropped; waitAll completes both cleanly!
+    try srv.waitAll(2_000_000_000);
+    try std.testing.expect(srv.isReady(ha.raw()));
+    try std.testing.expect(srv.isReady(hb.raw()));
+    try std.testing.expectEqualStrings("hello-b", srv.get(loader_mod.TextAsset, hb).?.text);
+
+    srv.release(ha.raw());
+    srv.release(hb.raw());
+}

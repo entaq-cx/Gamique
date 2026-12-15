@@ -296,6 +296,7 @@ pub const JoltWorld = struct {
             world: *const JoltWorld,
             gpa: Allocator,
             hits: std.ArrayList(types.RayCastHit3D) = .empty,
+            failed_oom: bool = false,
         };
         var ctx: Ctx = .{ .world = self, .gpa = gpa };
         errdefer ctx.hits.deinit(gpa);
@@ -303,6 +304,7 @@ pub const JoltWorld = struct {
         const cb = struct {
             fn fcn(hit: *const c.RayHit, raw_ctx: ?*anyopaque) callconv(.c) void {
                 const st: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                if (st.failed_oom) return;
                 const bh = types.BodyHandle.fromU64(hit.body_user_data);
                 const ud = if (st.world.bodies.getConst(bh)) |be| be.user_data else 0;
                 st.hits.append(st.gpa, .{
@@ -311,11 +313,14 @@ pub const JoltWorld = struct {
                     .normal = fromJphVec3(hit.normal),
                     .fraction = hit.fraction,
                     .user_data = ud,
-                }) catch {};
+                }) catch {
+                    st.failed_oom = true;
+                };
             }
         }.fcn;
 
         c.gamique_jph_cast_ray_all(self.world, toJphVec3(origin), toJphVec3(direction), cb, &ctx);
+        if (ctx.failed_oom) return error.OutOfMemory;
         return ctx.hits.toOwnedSlice(gpa);
     }
 
@@ -329,6 +334,7 @@ pub const JoltWorld = struct {
             world: *const JoltWorld,
             gpa: Allocator,
             hits: std.ArrayList(types.BroadPhaseHit3D) = .empty,
+            failed_oom: bool = false,
         };
         var ctx: Ctx = .{ .world = self, .gpa = gpa };
         errdefer ctx.hits.deinit(gpa);
@@ -336,13 +342,17 @@ pub const JoltWorld = struct {
         const cb = struct {
             fn fcn(hit: *const c.BroadPhaseHit, raw_ctx: ?*anyopaque) callconv(.c) void {
                 const st: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                if (st.failed_oom) return;
                 const bh = types.BodyHandle.fromU64(hit.body_user_data);
                 const ud = if (st.world.bodies.getConst(bh)) |be| be.user_data else 0;
-                st.hits.append(st.gpa, .{ .body = bh, .user_data = ud }) catch {};
+                st.hits.append(st.gpa, .{ .body = bh, .user_data = ud }) catch {
+                    st.failed_oom = true;
+                };
             }
         }.fcn;
 
         c.gamique_jph_broadphase_aabb(self.world, toJphVec3(min_pt), toJphVec3(max_pt), cb, &ctx);
+        if (ctx.failed_oom) return error.OutOfMemory;
         return ctx.hits.toOwnedSlice(gpa);
     }
 
@@ -356,6 +366,7 @@ pub const JoltWorld = struct {
             world: *const JoltWorld,
             gpa: Allocator,
             hits: std.ArrayList(types.BroadPhaseHit3D) = .empty,
+            failed_oom: bool = false,
         };
         var ctx: Ctx = .{ .world = self, .gpa = gpa };
         errdefer ctx.hits.deinit(gpa);
@@ -363,13 +374,17 @@ pub const JoltWorld = struct {
         const cb = struct {
             fn fcn(hit: *const c.BroadPhaseHit, raw_ctx: ?*anyopaque) callconv(.c) void {
                 const st: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                if (st.failed_oom) return;
                 const bh = types.BodyHandle.fromU64(hit.body_user_data);
                 const ud = if (st.world.bodies.getConst(bh)) |be| be.user_data else 0;
-                st.hits.append(st.gpa, .{ .body = bh, .user_data = ud }) catch {};
+                st.hits.append(st.gpa, .{ .body = bh, .user_data = ud }) catch {
+                    st.failed_oom = true;
+                };
             }
         }.fcn;
 
         c.gamique_jph_broadphase_sphere(self.world, toJphVec3(center), radius, cb, &ctx);
+        if (ctx.failed_oom) return error.OutOfMemory;
         return ctx.hits.toOwnedSlice(gpa);
     }
 

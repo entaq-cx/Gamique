@@ -409,13 +409,11 @@ pub const AudioEngine = struct {
 
     pub fn setVoiceSpatial2D(self: *AudioEngine, vh: mixer_mod.VoiceHandle, pos: math.Vec2, vel: math.Vec2) void {
         _ = self.mixer.pushCommand(.{
-            .set_voice_spatial = .{
+            .set_voice_spatial_pose = .{
                 .handle = vh,
-                .source = .{
-                    .mode = .spatial_2d,
-                    .position = math.Vec3.init(pos.x, pos.y, 0.0),
-                    .velocity = math.Vec3.init(vel.x, vel.y, 0.0),
-                },
+                .mode = .spatial_2d,
+                .position = math.Vec3.init(pos.x, pos.y, 0.0),
+                .velocity = math.Vec3.init(vel.x, vel.y, 0.0),
             },
         });
     }

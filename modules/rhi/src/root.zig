@@ -78,6 +78,7 @@ pub const Error = types.Error;
 pub const ShaderReflection = shader_reflection.ShaderReflection;
 pub const ComputeShaderReflection = shader_reflection.ComputeShaderReflection;
 pub const ParsedReflection = shader_reflection.ParsedReflection;
+pub const HotReloadShaderStage = shader_hot_reload.HotReloadShaderStage;
 pub const WatchedShader = shader_hot_reload.WatchedShader;
 pub const ReloadedShader = shader_hot_reload.ReloadedShader;
 pub const ShaderHotReloader = shader_hot_reload.ShaderHotReloader;

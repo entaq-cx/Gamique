@@ -416,3 +416,57 @@ test "AudioEngine & Mixer clamp invalid pitch/gain, validate clips, and emit sil
     for (block) |s| energy += s * s;
     try std.testing.expect(energy > 0.01);
 }
+
+test "AudioEngine.setVoiceSpatial2D preserves attenuation config and Mixer.init cleans up on OOM" {
+    // 1. setVoiceSpatial2D updates position/velocity without wiping min_distance/max_distance/rolloff/attenuation/doppler
+    var audio = try AudioEngine.init(std.testing.allocator, std.testing.io, .{ .sample_rate = 48_000 });
+    defer audio.deinit();
+
+    const tone = try clip.generateSine(std.testing.allocator, 440.0, 0.25, 48_000, 0.5);
+    const ch = try audio.registerClip(tone);
+    const vh = try audio.playSfx2D(ch, math.Vec2.init(2.0, 0.0), .{
+        .min_distance = 3.0,
+        .max_distance = 120.0,
+        .rolloff = 2.5,
+        .attenuation = .exponential,
+        .doppler_factor = 0.75,
+        .looping = true,
+    });
+    audio.setVoiceSpatial2D(vh, math.Vec2.init(6.0, 4.0), math.Vec2.init(1.0, -2.0));
+
+    var out: [128 * 2]f32 = undefined;
+    audio.renderFrames(&out);
+
+    const slot = audio.mixer.voices[vh.index];
+    try std.testing.expect(slot.active);
+    try std.testing.expectEqual(SpatialMode.spatial_2d, slot.spatial_source.mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), slot.spatial_source.position.x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), slot.spatial_source.position.y, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), slot.spatial_source.velocity.x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), slot.spatial_source.velocity.y, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), slot.spatial_source.min_distance, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 120.0), slot.spatial_source.max_distance, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), slot.spatial_source.rolloff, 1e-6);
+    try std.testing.expectEqual(AttenuationModel.exponential, slot.spatial_source.attenuation);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), slot.spatial_source.doppler_factor, 1e-6);
+
+    // 2. Exhaustive OOM injection across Mixer.init leaks zero bytes.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    var step: usize = 0;
+    var saw_oom = false;
+    while (true) : (step += 1) {
+        failing.fail_index = failing.alloc_index + step;
+        if (Mixer.init(failing.allocator(), 48_000)) |m| {
+            failing.fail_index = std.math.maxInt(usize);
+            m.deinit();
+            break;
+        } else |err| {
+            failing.fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}

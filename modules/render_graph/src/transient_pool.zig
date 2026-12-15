@@ -156,7 +156,7 @@ pub const TransientTexturePool = struct {
         while (i > 0) {
             i -= 1;
             const entry = self.entries.items[i];
-            if (!entry.used_this_frame and self.current_frame > entry.last_used_frame + self.max_idle_frames) {
+            if (!entry.used_this_frame and (self.current_frame -| entry.last_used_frame) > self.max_idle_frames) {
                 device.destroyTexture(entry.handle);
                 _ = self.entries.swapRemove(i);
                 reclaimed += 1;
@@ -216,4 +216,14 @@ test "TransientTexturePool aliases disjoint lifetimes and reclaims idle entries"
     pool.endFrame(&dev);
     try std.testing.expectEqual(@as(u32, 2), pool.stats().pool_reclaimed_textures);
     try std.testing.expectEqual(@as(u32, 0), pool.stats().pool_total_textures);
+
+    // max_idle_frames = maxInt(u64) disables eviction without unsigned overflow panic
+    pool.max_idle_frames = std.math.maxInt(u64);
+    pool.beginFrame(7);
+    _ = try pool.acquire(&dev, desc, .{ .first_use = 0, .last_use = 1 });
+    pool.endFrame(&dev);
+    pool.beginFrame(100);
+    pool.endFrame(&dev);
+    try std.testing.expectEqual(@as(u32, 0), pool.stats().pool_reclaimed_textures);
+    try std.testing.expectEqual(@as(u32, 1), pool.stats().pool_total_textures);
 }

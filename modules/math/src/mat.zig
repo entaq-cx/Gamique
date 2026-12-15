@@ -171,8 +171,14 @@ pub const Mat4 = extern struct {
 
     /// Right-handed look-at view matrix (camera looks down -Z in view space).
     pub fn lookAtRH(eye: Vec3, target: Vec3, up_vec: Vec3) Mat4 {
-        const f = target.sub(eye).normalize();
-        const s = f.cross(up_vec).normalize();
+        const diff = target.sub(eye);
+        const f = if (diff.lengthSq() > 1e-12) diff.normalize() else Vec3.init(0.0, 0.0, -1.0);
+        var side_raw = f.cross(up_vec);
+        if (side_raw.lengthSq() <= 1e-12) {
+            const fallback_up = if (@abs(f.y) < 0.999) Vec3.unit_y else Vec3.unit_x;
+            side_raw = f.cross(fallback_up);
+        }
+        const s = side_raw.normalize();
         const u = s.cross(f);
 
         return .{
@@ -515,4 +521,30 @@ test "Mat4 normalMatrix preserves normal-tangent orthogonality under non-uniform
     const flat = Mat4.scaling(Vec3.init(2.0, 0.0, 3.0));
     const flat_n = flat.normalMatrix().mulVec4(Vec3.unit_y.extend(0.0)).xyz().normalize();
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), flat_n.y, 1e-5);
+}
+
+test "Mat4.lookAtRH stays orthonormal and invertible for degenerate eye/target/up" {
+    const cases = [_]struct { eye: Vec3, target: Vec3, up: Vec3 }{
+        .{ .eye = Vec3.init(1.0, 2.0, 3.0), .target = Vec3.init(1.0, 2.0, 3.0), .up = Vec3.unit_y },
+        .{ .eye = Vec3.init(0.0, 0.0, 0.0), .target = Vec3.init(0.0, 5.0, 0.0), .up = Vec3.unit_y },
+        .{ .eye = Vec3.init(0.0, 5.0, 0.0), .target = Vec3.init(0.0, 0.0, 0.0), .up = Vec3.unit_y },
+        .{ .eye = Vec3.init(2.0, 3.0, 4.0), .target = Vec3.init(0.0, 0.0, 0.0), .up = Vec3.zero },
+    };
+
+    for (cases) |c| {
+        const view = Mat4.lookAtRH(c.eye, c.target, c.up);
+        for (view.cols) |col| {
+            for (col) |v| try std.testing.expect(std.math.isFinite(v));
+        }
+        const r0 = Vec3.init(view.cols[0][0], view.cols[1][0], view.cols[2][0]);
+        const r1 = Vec3.init(view.cols[0][1], view.cols[1][1], view.cols[2][1]);
+        const r2 = Vec3.init(view.cols[0][2], view.cols[1][2], view.cols[2][2]);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), r0.length(), 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), r1.length(), 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), r2.length(), 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), r0.dot(r1), 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), r0.dot(r2), 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), r1.dot(r2), 1e-5);
+        try std.testing.expect(view.inverse() != null);
+    }
 }

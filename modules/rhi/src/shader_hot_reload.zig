@@ -9,9 +9,15 @@ const core = @import("gamique_core");
 const types = @import("types.zig");
 const reflection = @import("shader_reflection.zig");
 
+pub const HotReloadShaderStage = enum {
+    vertex,
+    fragment,
+    compute,
+};
+
 pub const WatchedShader = struct {
     name: []const u8,
-    stage: types.ShaderStage,
+    stage: HotReloadShaderStage,
     hlsl_path: ?[]const u8 = null,
     spirv_path: ?[]const u8 = null,
     dxil_path: ?[]const u8 = null,
@@ -22,7 +28,9 @@ pub const WatchedShader = struct {
 
 pub const ReloadedShader = struct {
     name: []const u8,
+    stage: HotReloadShaderStage = .fragment,
     desc: types.ShaderDesc,
+    compute_desc: ?types.ComputePipelineDesc = null,
     owned_spirv: ?[]u8 = null,
     owned_dxil: ?[]u8 = null,
     owned_msl: ?[]u8 = null,
@@ -170,6 +178,13 @@ pub const ShaderHotReloader = struct {
         var num_storage_textures: u32 = 0;
         var num_storage_buffers: u32 = 0;
         var num_uniform_buffers: u32 = 0;
+        var num_ro_tex: u32 = 0;
+        var num_ro_buf: u32 = 0;
+        var num_rw_tex: u32 = 0;
+        var num_rw_buf: u32 = 0;
+        var tc_x: u32 = 1;
+        var tc_y: u32 = 1;
+        var tc_z: u32 = 1;
 
         if (entry.json_path) |jp| {
             const json_bytes = core.compat.readFileAlloc(io, self.gpa, jp, 1024 * 1024) catch |err| {
@@ -189,14 +204,44 @@ pub const ShaderHotReloader = struct {
             num_storage_textures = v.storage_textures;
             num_storage_buffers = v.storage_buffers;
             num_uniform_buffers = v.uniform_buffers;
+            num_ro_tex = v.readonly_storage_textures;
+            num_ro_buf = v.readonly_storage_buffers;
+            num_rw_tex = v.readwrite_storage_textures;
+            num_rw_buf = v.readwrite_storage_buffers;
+            tc_x = @max(v.threadcount_x, 1);
+            tc_y = @max(v.threadcount_y, 1);
+            tc_z = @max(v.threadcount_z, 1);
         }
 
         entry.last_mtime = maxMtime(io, entry.*, can_compile_hlsl);
         self.reload_count += 1;
+
+        const rhi_stage: types.ShaderStage = switch (entry.stage) {
+            .vertex => .vertex,
+            .fragment, .compute => .fragment,
+        };
+        const compute_desc: ?types.ComputePipelineDesc = if (entry.stage == .compute) .{
+            .entrypoint = "main",
+            .spirv = spv,
+            .dxil = dxil,
+            .msl = msl,
+            .num_samplers = num_samplers,
+            .num_readonly_storage_textures = num_ro_tex,
+            .num_readonly_storage_buffers = num_ro_buf,
+            .num_readwrite_storage_textures = num_rw_tex,
+            .num_readwrite_storage_buffers = num_rw_buf,
+            .num_uniform_buffers = num_uniform_buffers,
+            .threadcount_x = tc_x,
+            .threadcount_y = tc_y,
+            .threadcount_z = tc_z,
+            .label = entry.name,
+        } else null;
+
         return .{
             .name = entry.name,
+            .stage = entry.stage,
             .desc = .{
-                .stage = entry.stage,
+                .stage = rhi_stage,
                 .entrypoint = "main",
                 .spirv = spv,
                 .dxil = dxil,
@@ -206,6 +251,7 @@ pub const ShaderHotReloader = struct {
                 .num_storage_buffers = num_storage_buffers,
                 .num_uniform_buffers = num_uniform_buffers,
             },
+            .compute_desc = compute_desc,
             .owned_spirv = spv,
             .owned_dxil = dxil,
             .owned_msl = msl,
@@ -237,6 +283,7 @@ pub const ShaderHotReloader = struct {
         const stage_str: []const u8 = switch (entry.stage) {
             .vertex => "vertex",
             .fragment => "fragment",
+            .compute => "compute",
         };
         const wanted = resolveCompileMask(entry, self.target_formats);
         if (!wanted.any()) {
@@ -605,4 +652,83 @@ test "ShaderHotReloader compiles only target platform formats and tolerates unus
             reloader.checkEntryWithRunner(io, 0, true, mockRunner, &mock),
         );
     }
+}
+
+test "ShaderHotReloader compiles compute HLSL and parses ComputePipelineDesc reflection" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+
+    const hlsl_path = ".zig-cache/tmp_hot_reload_cs.hlsl";
+    const spv_path = ".zig-cache/tmp_hot_reload_cs.spv";
+    const json_path = ".zig-cache/tmp_hot_reload_cs.json";
+    defer std.Io.Dir.cwd().deleteFile(io, hlsl_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, spv_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, json_path) catch {};
+
+    try core.compat.writeFileAll(io, hlsl_path, "[numthreads(64,1,1)] void main() {}");
+    try core.compat.writeFileAll(io, spv_path, "old-cs");
+    try core.compat.writeFileAll(io, json_path, "{}");
+
+    const MockState = struct {
+        saw_compute_stage: bool = false,
+    };
+    const mockRunner = struct {
+        fn run(raw_ctx: ?*anyopaque, gpa: Allocator, run_io: core.Io, argv: []const []const u8) !core.compat.RunOutput {
+            const st: *MockState = @ptrCast(@alignCast(raw_ctx.?));
+            const fmt = argv[5];
+            const stage = argv[7];
+            const out_path = argv[11];
+            if (std.mem.eql(u8, stage, "compute")) st.saw_compute_stage = true;
+            if (std.mem.eql(u8, fmt, "SPIRV")) {
+                try core.compat.writeFileAll(run_io, out_path, "fresh-cs-spv");
+            } else if (std.mem.eql(u8, fmt, "JSON")) {
+                try core.compat.writeFileAll(
+                    run_io,
+                    out_path,
+                    \\{
+                    \\  "samplers": 1,
+                    \\  "readonly_storage_textures": 0,
+                    \\  "readonly_storage_buffers": 2,
+                    \\  "readwrite_storage_textures": 1,
+                    \\  "readwrite_storage_buffers": 3,
+                    \\  "uniform_buffers": 1,
+                    \\  "threadcount_x": 64,
+                    \\  "threadcount_y": 2,
+                    \\  "threadcount_z": 1
+                    \\}
+                );
+            }
+            return .{ .exited_ok = true, .stdout = try gpa.dupe(u8, ""), .stderr = try gpa.dupe(u8, "") };
+        }
+    }.run;
+
+    var reloader = ShaderHotReloader.init(std.testing.allocator, "mock-shadercross");
+    defer reloader.deinit();
+    reloader.target_formats = .{ .spirv = true };
+
+    try reloader.watch(io, .{
+        .name = "frustum_cull.comp",
+        .stage = .compute,
+        .hlsl_path = hlsl_path,
+        .spirv_path = spv_path,
+        .json_path = json_path,
+    });
+
+    var mock: MockState = .{};
+    var reloaded = (try reloader.checkEntryWithRunner(io, 0, true, mockRunner, &mock)).?;
+    defer reloaded.deinit(std.testing.allocator);
+
+    try std.testing.expect(mock.saw_compute_stage);
+    try std.testing.expectEqual(HotReloadShaderStage.compute, reloaded.stage);
+    const cd = reloaded.compute_desc.?;
+    try std.testing.expectEqualStrings("fresh-cs-spv", cd.spirv.?);
+    try std.testing.expectEqual(@as(u32, 1), cd.num_samplers);
+    try std.testing.expectEqual(@as(u32, 2), cd.num_readonly_storage_buffers);
+    try std.testing.expectEqual(@as(u32, 1), cd.num_readwrite_storage_textures);
+    try std.testing.expectEqual(@as(u32, 3), cd.num_readwrite_storage_buffers);
+    try std.testing.expectEqual(@as(u32, 1), cd.num_uniform_buffers);
+    try std.testing.expectEqual(@as(u32, 64), cd.threadcount_x);
+    try std.testing.expectEqual(@as(u32, 2), cd.threadcount_y);
+    try std.testing.expectEqual(@as(u32, 1), cd.threadcount_z);
+    try std.testing.expectEqualStrings("frustum_cull.comp", cd.label);
 }

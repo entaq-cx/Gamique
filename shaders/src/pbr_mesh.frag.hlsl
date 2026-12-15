@@ -5,6 +5,7 @@ struct GpuMaterial {
     float4 mr_ao_alpha;    // x = metallic, y = roughness, z = ao_strength, w = alpha_cutoff
     float4 emissive_flags; // rgb = emissive_factor, w = asfloat(flags)
     float4 uv_scale_offset;// xy = scale, zw = offset
+    float4 extra_params;   // x = normal_scale, yzw = reserved
 };
 
 struct GpuLight {
@@ -218,7 +219,7 @@ float sampleAtlasShadow(uint entry_idx, float3 world_pos, float3 N, float ndotl)
     return sum / 9.0;
 }
 
-float4 main(PSInput input) : SV_Target0 {
+float4 main(PSInput input, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     GpuMaterial mat = materials[input.material_id];
     float2 uv = input.uv * mat.uv_scale_offset.xy + mat.uv_scale_offset.zw;
 
@@ -234,11 +235,14 @@ float4 main(PSInput input) : SV_Target0 {
         return float4(base_rgba.rgb + emissive_tex.Sample(emissive_smp, uv).rgb * mat.emissive_flags.rgb, base_rgba.a);
     }
 
-    float3 geom_N = safeNorm3(input.world_normal, float3(0.0, 1.0, 0.0));
-    float3 world_T = safeNorm3(input.world_tangent.xyz - geom_N * dot(geom_N, input.world_tangent.xyz), float3(1.0, 0.0, 0.0));
-    float3 world_B = cross(geom_N, world_T) * ((input.world_tangent.w < 0.0) ? -1.0 : 1.0);
+    float face_sign = is_front_face ? 1.0 : -1.0;
+    float3 orig_N = safeNorm3(input.world_normal, float3(0.0, 1.0, 0.0));
+    float3 world_T = safeNorm3(input.world_tangent.xyz - orig_N * dot(orig_N, input.world_tangent.xyz), float3(1.0, 0.0, 0.0));
+    float3 world_B = cross(orig_N, world_T) * ((input.world_tangent.w < 0.0) ? -1.0 : 1.0);
     float3 normal_sample = normal_tex.Sample(normal_smp, uv).xyz * 2.0 - 1.0;
-    float3 N = safeNorm3(world_T * normal_sample.x + world_B * normal_sample.y + geom_N * normal_sample.z, geom_N);
+    normal_sample.xy *= mat.extra_params.x;
+    float3 geom_N = orig_N * face_sign;
+    float3 N = safeNorm3(world_T * normal_sample.x + world_B * normal_sample.y + orig_N * normal_sample.z, orig_N) * face_sign;
 
     float4 mr_sample = metallic_roughness_tex.Sample(metallic_roughness_smp, uv);
     float metallic = saturate(mat.mr_ao_alpha.x * mr_sample.b);

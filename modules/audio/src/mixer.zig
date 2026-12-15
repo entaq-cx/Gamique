@@ -77,6 +77,12 @@ pub const AudioCommand = struct {
             handle: VoiceHandle,
             source: spatial.SpatialSource,
         },
+        set_voice_spatial_pose: struct {
+            handle: VoiceHandle,
+            mode: spatial.SpatialMode,
+            position: math.Vec3,
+            velocity: math.Vec3,
+        },
         stop_clip_voices: u64,
         attach_stream: struct {
             handle: StreamHandle,
@@ -211,7 +217,12 @@ pub const Mixer = struct {
 
         for (&self.buses) |*b| {
             b.delay = try dsp.StereoDelay.init(gpa);
+            errdefer b.delay.deinit(gpa);
             b.scratch_l = try gpa.alloc(f32, max_block_frames);
+            errdefer {
+                gpa.free(b.scratch_l);
+                b.scratch_l = &.{};
+            }
             b.scratch_r = try gpa.alloc(f32, max_block_frames);
             @memset(b.scratch_l, 0.0);
             @memset(b.scratch_r, 0.0);
@@ -440,6 +451,13 @@ pub const Mixer = struct {
                 .set_voice_spatial => |vs| {
                     if (vs.handle.index < max_voices and self.voices[vs.handle.index].generation == vs.handle.generation) {
                         self.voices[vs.handle.index].spatial_source = vs.source;
+                    }
+                },
+                .set_voice_spatial_pose => |vs| {
+                    if (vs.handle.index < max_voices and self.voices[vs.handle.index].generation == vs.handle.generation) {
+                        self.voices[vs.handle.index].spatial_source.mode = vs.mode;
+                        self.voices[vs.handle.index].spatial_source.position = vs.position;
+                        self.voices[vs.handle.index].spatial_source.velocity = vs.velocity;
                     }
                 },
                 .stop_clip_voices => |clip_id| {

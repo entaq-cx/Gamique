@@ -693,6 +693,11 @@ pub const MsdfTextRenderer = struct {
                 idx = decoded.next_idx;
 
                 if (cp == '\r') continue;
+                if (cp == '\t') {
+                    pen_x += tabAdvance(font, style);
+                    prev_cp = null;
+                    continue;
+                }
                 if (prev_cp) |p| {
                     pen_x += font.getKerning(p, cp) * fs;
                 }
@@ -862,6 +867,14 @@ fn nextUtf8Codepoint(bytes: []const u8, idx: usize) DecodedCodepoint {
     return .{ .cp = cp, .next_idx = idx + seq_len };
 }
 
+fn tabAdvance(font: *const MsdfFont, style: TextStyle) f32 {
+    const space_adv = if (font.glyphs.get(' ')) |g|
+        g.advance * style.font_size + style.letter_spacing
+    else
+        style.font_size * 0.5 + style.letter_spacing;
+    return space_adv * 4.0;
+}
+
 fn layoutLines(
     gpa: Allocator,
     font: *const MsdfFont,
@@ -908,8 +921,13 @@ fn layoutLines(
             continue;
         }
 
-        const kern = if (prev_cp) |p| font.getKerning(p, cp) * fs else 0.0;
-        const adv = if (font.getGlyph(cp)) |g| g.advance * fs + style.letter_spacing else 0.0;
+        const kern = if (cp != '\t') (if (prev_cp) |p| font.getKerning(p, cp) * fs else 0.0) else 0.0;
+        const adv = if (cp == '\t')
+            tabAdvance(font, style)
+        else if (font.getGlyph(cp)) |g|
+            g.advance * fs + style.letter_spacing
+        else
+            0.0;
 
         if (cp == ' ' or cp == '\t') {
             last_space_end = idx;
@@ -946,8 +964,8 @@ fn layoutLines(
         }
 
         cur_w = next_w;
-        cur_glyphs += 1;
-        prev_cp = cp;
+        if (cp != '\t') cur_glyphs += 1;
+        prev_cp = if (cp == '\t') null else cp;
         idx = next_idx;
     }
 
@@ -1800,4 +1818,46 @@ test "MsdfFont loadFromMsdfJson rejects out-of-range codepoints and atlas dimens
 
     // No GPU textures leaked from any failed load attempt!
     try std.testing.expectEqual(@as(u32, 0), dev.textures.live_count);
+}
+
+test "MsdfTextRenderer expands tabs to 4x space advance consistently in layout and draw" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 360 });
+    defer win.deinit();
+
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var font = try MsdfFont.initBuiltinAscii(std.testing.allocator, &dev);
+    defer font.deinit(&dev);
+
+    var text_r = try MsdfTextRenderer.init(std.testing.allocator, &dev, null);
+    defer text_r.deinit(&dev);
+
+    const style: TextStyle = .{ .font_size = 24.0 };
+    const m_a = text_r.measureText(&font, "A", style);
+    const m_b = text_r.measureText(&font, "B", style);
+    const m_tab = text_r.measureText(&font, "A\tB", style);
+    const tab_adv = tabAdvance(&font, style);
+
+    try std.testing.expectEqual(@as(u32, 2), m_tab.glyph_count);
+    try std.testing.expectApproxEqAbs(m_a.width + tab_adv + m_b.width, m_tab.width, 1e-4);
+
+    text_r.beginFrame();
+    text_r.drawText(&font, "A\tB", math.Vec2.zero, style);
+    try std.testing.expectEqual(@as(usize, 2), text_r.queuedCount());
+
+    const uv_a = font.getGlyph('A').?.uv_rect.toArray();
+    const uv_b = font.getGlyph('B').?.uv_rect.toArray();
+    try std.testing.expectEqualSlices(f32, &uv_a, &text_r.instances.items[0].uv_rect);
+    try std.testing.expectEqualSlices(f32, &uv_b, &text_r.instances.items[1].uv_rect);
+
+    const b_left_expected = m_a.width + tab_adv + font.getGlyph('B').?.plane_bounds[0] * style.font_size;
+    try std.testing.expectApproxEqAbs(b_left_expected, text_r.instances.items[1].pos_size[0], 1e-4);
+
+    // Wrapping breaks cleanly on '\t' when max_width is exceeded.
+    const wrap_style: TextStyle = .{ .font_size = 24.0, .max_width = m_a.width + tab_adv * 0.5 };
+    const m_wrap = text_r.measureText(&font, "A\tB", wrap_style);
+    try std.testing.expectEqual(@as(u32, 2), m_wrap.line_count);
+    try std.testing.expectEqual(@as(u32, 2), m_wrap.glyph_count);
 }

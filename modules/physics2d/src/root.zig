@@ -284,6 +284,142 @@ pub fn runWorldConformanceTests(comptime W: type) !void {
         }
         try std.testing.expect(found_pt);
     }
+
+    // 4. Sensor shapes do not contribute mass; collide_connected & restitution_threshold match Box2D
+    {
+        var world = try W.init(gpa, io, .{
+            .gravity = Vec2.zero,
+            .enable_sleep = false,
+            .restitution_threshold = 0.1,
+        });
+        defer world.deinit();
+
+        const b_mass = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(0.0, 0.0) });
+        _ = try world.addShape(b_mass, .{
+            .geometry = .{ .box = .{ .half_width = 0.5, .half_height = 0.5 } },
+            .material = .{ .density = 1.0 },
+        });
+        const solid_mass = world.getMass(b_mass);
+        _ = try world.addShape(b_mass, .{
+            .geometry = .{ .box = .{ .half_width = 5.0, .half_height = 5.0 } },
+            .material = .{ .density = 10.0 },
+            .is_sensor = true,
+        });
+        try std.testing.expectApproxEqAbs(solid_mass, world.getMass(b_mass), 1e-4);
+
+        // collide_connected = false allows connected bodies to overlap without separating.
+        const ja = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(10.0, 0.0) });
+        _ = try world.addShape(ja, .{ .geometry = .{ .circle = .{ .radius = 0.5 } } });
+        const jb = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(10.4, 0.0) });
+        _ = try world.addShape(jb, .{ .geometry = .{ .circle = .{ .radius = 0.5 } } });
+        const j_no_col = try world.createJoint(.{ .prismatic = .{
+            .body_a = ja,
+            .body_b = jb,
+            .local_anchor_a = Vec2.zero,
+            .local_anchor_b = Vec2.zero,
+            .local_axis_a = Vec2.unit_x,
+            .collide_connected = false,
+        } });
+        for (0..10) |_| world.step(1.0 / 60.0);
+        try std.testing.expect(world.getPosition(ja).?.distance(world.getPosition(jb).?) < 0.55);
+        world.destroyJoint(j_no_col);
+
+        // collide_connected = true separates the overlapping connected bodies.
+        const jc = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(20.0, 0.0) });
+        _ = try world.addShape(jc, .{ .geometry = .{ .circle = .{ .radius = 0.5 } } });
+        const jd = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(20.4, 0.0) });
+        _ = try world.addShape(jd, .{ .geometry = .{ .circle = .{ .radius = 0.5 } } });
+        const j_col = try world.createJoint(.{ .prismatic = .{
+            .body_a = jc,
+            .body_b = jd,
+            .local_anchor_a = Vec2.zero,
+            .local_anchor_b = Vec2.zero,
+            .local_axis_a = Vec2.unit_x,
+            .collide_connected = true,
+        } });
+        for (0..15) |_| world.step(1.0 / 60.0);
+        try std.testing.expect(world.getPosition(jc).?.distance(world.getPosition(jd).?) > 0.65);
+        world.destroyJoint(j_col);
+    }
+
+    // 5. Restitution threshold governs low-speed bounce
+    {
+        var low_thresh_w = try W.init(gpa, io, .{
+            .gravity = Vec2.init(0.0, -10.0),
+            .enable_sleep = false,
+            .restitution_threshold = 0.05,
+        });
+        defer low_thresh_w.deinit();
+        const g1 = try low_thresh_w.createBody(.{ .body_type = .static, .position = Vec2.init(0.0, -1.0) });
+        _ = try low_thresh_w.addShape(g1, .{ .geometry = .{ .box = .{ .half_width = 10.0, .half_height = 1.0 } } });
+        const b1 = try low_thresh_w.createBody(.{
+            .body_type = .dynamic,
+            .position = Vec2.init(0.0, 0.52),
+            .linear_velocity = Vec2.init(0.0, -0.6),
+        });
+        _ = try low_thresh_w.addShape(b1, .{
+            .geometry = .{ .circle = .{ .radius = 0.5 } },
+            .material = .{ .restitution = 0.9 },
+        });
+
+        var high_thresh_w = try W.init(gpa, io, .{
+            .gravity = Vec2.init(0.0, -10.0),
+            .enable_sleep = false,
+            .restitution_threshold = 5.0,
+        });
+        defer high_thresh_w.deinit();
+        const g2 = try high_thresh_w.createBody(.{ .body_type = .static, .position = Vec2.init(0.0, -1.0) });
+        _ = try high_thresh_w.addShape(g2, .{ .geometry = .{ .box = .{ .half_width = 10.0, .half_height = 1.0 } } });
+        const b2 = try high_thresh_w.createBody(.{
+            .body_type = .dynamic,
+            .position = Vec2.init(0.0, 0.52),
+            .linear_velocity = Vec2.init(0.0, -0.6),
+        });
+        _ = try high_thresh_w.addShape(b2, .{
+            .geometry = .{ .circle = .{ .radius = 0.5 } },
+            .material = .{ .restitution = 0.9 },
+        });
+
+        var max_vy_low: f32 = -10.0;
+        var max_vy_high: f32 = -10.0;
+        for (0..12) |_| {
+            low_thresh_w.step(1.0 / 60.0);
+            high_thresh_w.step(1.0 / 60.0);
+            max_vy_low = @max(max_vy_low, low_thresh_w.getLinearVelocity(b1).?.y);
+            max_vy_high = @max(max_vy_high, high_thresh_w.getLinearVelocity(b2).?.y);
+        }
+        try std.testing.expect(max_vy_low > 0.15);
+        try std.testing.expect(max_vy_high < 0.05);
+    }
+
+    // 6. Query OOM propagates error.OutOfMemory and createJoint OOM cleans up cleanly
+    {
+        var world = try W.init(gpa, io, .{ .gravity = Vec2.zero });
+        defer world.deinit();
+
+        const b = try world.createBody(.{ .body_type = .static, .position = Vec2.zero });
+        _ = try world.addShape(b, .{ .geometry = .{ .circle = .{ .radius = 1.0 } } });
+        const b2 = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(2.0, 0.0) });
+        _ = try world.addShape(b2, .{ .geometry = .{ .circle = .{ .radius = 1.0 } } });
+
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, world.castRayAll(failing.allocator(), Vec2.init(0.0, 5.0), Vec2.init(0.0, -10.0), std.math.maxInt(u64)));
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, world.overlapAabb(failing.allocator(), Vec2.init(-2.0, -2.0), Vec2.init(2.0, 2.0), std.math.maxInt(u64)));
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, world.overlapPoint(failing.allocator(), Vec2.zero, std.math.maxInt(u64)));
+
+        // Inject OOM inside World.joints.insert using a failing world allocator.
+        var j_fail = std.testing.FailingAllocator.init(gpa, .{ .fail_index = std.math.maxInt(usize) });
+        var w_oom = try W.init(j_fail.allocator(), io, .{ .gravity = Vec2.zero });
+        defer w_oom.deinit();
+        const ja = try w_oom.createBody(.{ .body_type = .static, .position = Vec2.zero });
+        const jb = try w_oom.createBody(.{ .body_type = .dynamic, .position = Vec2.init(1.0, 0.0) });
+        j_fail.fail_index = j_fail.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, w_oom.createJoint(.{ .distance = .{ .body_a = ja, .body_b = jb } }));
+        j_fail.fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(@as(usize, 0), w_oom.stats().joint_count);
+    }
 }
 
 test "Physics2D active World conformance" {

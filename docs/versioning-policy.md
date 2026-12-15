@@ -29,6 +29,7 @@ Gamique separates **playable-game readiness** from **language stability** with t
 | `0.0.1-dev` | Milestone `0.1` (Foundation) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Initial modular foundation, `std.Io`, zero `@cImport` |
 | `0.0.2-dev` | Milestone `0.2` (Render Graph & Shaders) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Transient pooling/aliasing, HDR/MSAA, Bloom/Tonemap/FXAA, JSON reflection, hot-reload, GPU timing |
 | `0.0.3-dev` | Milestone `0.3` (Modern 2D Suite) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Texture atlas, 100k+ radix mega-batcher, chunked tilemaps, MSDF text, 2D lights/shadows, HD-2D, DebugDraw |
+| `0.0.4-dev` | Milestone `0.4` (Modern 3D PBR & GPU-Driven) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Metallic-Roughness PBR, split-sum IBL, Clustered Forward+, 4-cascade CSM + shadow atlas, glTF 2.0 skinning, GPU culling/indirect |
 | `0.0.5-dev` | Milestone `0.5` (Assets, Audio & Physics) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Threaded `AssetServer`, lock-free `AudioEngine` over `SDL_AudioStream`, Box2D v3.2.0 & Jolt Physics v5.7.0 bridges |
 
 ---

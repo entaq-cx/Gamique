@@ -22,6 +22,8 @@ pub const Window = switch (build_options.rhi_backend) {
     .null => MockWindow,
 };
 
+pub const pollEventsMulti = Window.pollEventsMulti;
+
 test {
     _ = input;
     _ = clock;

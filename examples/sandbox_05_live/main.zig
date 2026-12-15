@@ -2,7 +2,7 @@
 //!
 //! Controls:
 //!   WASD / Arrows : Move 3D character controller
-//!   Space         : Jump / Spawn bouncing 2D & 3D physics body + spatial chime
+//!   Space         : Jump & apply upward impulse to 2D/3D bodies + spatial chime
 //!   M             : Mute/unmute SFX bus
 //!   Escape        : Quit
 //!
@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
     const max_frames = cli.max_frames;
 
     var app = try gq.App.init(init.gpa, io, .{
-        .title = "Gamique 0.0.5-dev — Assets + Spatial Audio + Box2D + Jolt Showcase",
+        .title = "Gamique " ++ gq.core.engine_version.string ++ " — Assets + Spatial Audio + Box2D + Jolt Showcase",
         .width = 1280,
         .height = 720,
         .present_mode = .vsync,
@@ -199,7 +199,7 @@ pub fn main(init: std.process.Init) !void {
         var hud_buf: [192]u8 = undefined;
         const hud = std.fmt.bufPrint(&hud_buf, "Gamique {s} | Physics2D + Physics3D + Spatial Audio | Space: Impulse | M: Mute", .{
             gq.core.engine_version.string,
-        }) catch "Gamique 0.0.5-dev";
+        }) catch "Gamique " ++ gq.core.engine_version.string;
         app.text.drawText(&hud_font, hud, gq.Vec2.init(24.0, 24.0), .{
             .font_size = 18.0,
             .color = gq.Color.white,

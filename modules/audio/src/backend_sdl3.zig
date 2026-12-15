@@ -7,20 +7,18 @@ const mixer_mod = @import("mixer.zig");
 
 const c = sdl3.c;
 
+var active_sdl_audio_backends: std.atomic.Value(u32) = .init(0);
+
 pub const Sdl3AudioBackend = struct {
     stream: *c.AudioStream,
-    owns_audio_subsystem: bool,
     sample_rate: u32,
 
     pub fn init(mixer: *mixer_mod.Mixer, sample_rate: u32) !Sdl3AudioBackend {
-        const was_init = (c.SDL_WasInit(c.INIT_AUDIO) & c.INIT_AUDIO) != 0;
-        if (!was_init) {
-            if (!c.SDL_InitSubSystem(c.INIT_AUDIO)) {
-                core.log.audio.err("SDL_InitSubSystem(AUDIO) failed: {s}", .{std.mem.span(c.SDL_GetError())});
-                return error.AudioDeviceInitFailed;
-            }
+        if (!c.SDL_InitSubSystem(c.INIT_AUDIO)) {
+            core.log.audio.err("SDL_InitSubSystem(AUDIO) failed: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.AudioDeviceInitFailed;
         }
-        errdefer if (!was_init) c.SDL_QuitSubSystem(c.INIT_AUDIO);
+        errdefer releaseAudioSubsystem(false);
 
         const spec: c.AudioSpec = .{
             .format = .@"f32",
@@ -44,9 +42,10 @@ pub const Sdl3AudioBackend = struct {
             return error.AudioDeviceInitFailed;
         }
 
+        _ = active_sdl_audio_backends.fetchAdd(1, .acq_rel);
+
         return .{
             .stream = stream,
-            .owns_audio_subsystem = !was_init,
             .sample_rate = sample_rate,
         };
     }
@@ -54,8 +53,17 @@ pub const Sdl3AudioBackend = struct {
     pub fn deinit(self: *Sdl3AudioBackend) void {
         // Destroying the stream waits for any active SDL audio callback to finish.
         c.SDL_DestroyAudioStream(self.stream);
-        if (self.owns_audio_subsystem) {
-            c.SDL_QuitSubSystem(c.INIT_AUDIO);
+        releaseAudioSubsystem(true);
+    }
+
+    fn releaseAudioSubsystem(decrement_count: bool) void {
+        c.SDL_QuitSubSystem(c.INIT_AUDIO);
+        const remaining = if (decrement_count)
+            active_sdl_audio_backends.fetchSub(1, .acq_rel) - 1
+        else
+            active_sdl_audio_backends.load(.acquire);
+        if (remaining == 0 and c.SDL_WasInit(0) == 0) {
+            c.SDL_Quit();
         }
     }
 

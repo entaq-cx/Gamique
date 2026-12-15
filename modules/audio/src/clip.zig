@@ -255,9 +255,12 @@ pub fn decodePcmSamples(audio_format: u16, bits_per_sample: u16, raw: []const u8
 /// Encodes interleaved `f32` samples as a standard 16-bit PCM WAV file.
 pub fn encodeWavPcm16(gpa: Allocator, samples: []const f32, sample_rate: u32, channels: u8) ![]u8 {
     if (channels == 0 or sample_rate == 0) return error.InvalidArgument;
-    const data_size: u32 = @intCast(samples.len * 2);
-    const riff_size: u32 = 36 + data_size;
-    const out = try gpa.alloc(u8, 44 + data_size);
+    const data_bytes_usize = std.math.mul(usize, samples.len, 2) catch return error.WavTooLarge;
+    const data_size = std.math.cast(u32, data_bytes_usize) orelse return error.WavTooLarge;
+    const riff_size = std.math.add(u32, 36, data_size) catch return error.WavTooLarge;
+    const total_bytes = std.math.add(usize, 44, data_bytes_usize) catch return error.WavTooLarge;
+    const byte_rate = std.math.mul(u32, sample_rate, @as(u32, channels) * 2) catch return error.InvalidArgument;
+    const out = try gpa.alloc(u8, total_bytes);
 
     @memcpy(out[0..4], "RIFF");
     std.mem.writeInt(u32, out[4..8], riff_size, .little);
@@ -267,7 +270,6 @@ pub fn encodeWavPcm16(gpa: Allocator, samples: []const f32, sample_rate: u32, ch
     std.mem.writeInt(u16, out[20..22], 1, .little); // PCM
     std.mem.writeInt(u16, out[22..24], channels, .little);
     std.mem.writeInt(u32, out[24..28], sample_rate, .little);
-    const byte_rate: u32 = sample_rate * @as(u32, channels) * 2;
     const block_align: u16 = @as(u16, channels) * 2;
     std.mem.writeInt(u32, out[28..32], byte_rate, .little);
     std.mem.writeInt(u16, out[32..34], block_align, .little);
@@ -276,7 +278,8 @@ pub fn encodeWavPcm16(gpa: Allocator, samples: []const f32, sample_rate: u32, ch
     std.mem.writeInt(u32, out[40..44], data_size, .little);
 
     for (samples, 0..) |s, i| {
-        const clamped = std.math.clamp(s, -1.0, 1.0);
+        const finite = if (std.math.isFinite(s)) s else 0.0;
+        const clamped = std.math.clamp(finite, -1.0, 1.0);
         const scaled = std.math.clamp(clamped * 32767.0, -32768.0, 32767.0);
         const pcm: i16 = @intFromFloat(@round(scaled));
         std.mem.writeInt(i16, out[44 + i * 2 ..][0..2], pcm, .little);
@@ -285,8 +288,18 @@ pub fn encodeWavPcm16(gpa: Allocator, samples: []const f32, sample_rate: u32, ch
     return out;
 }
 
+fn computeSynthFrameCount(duration_s: f32, sample_rate: u32) !usize {
+    if (sample_rate == 0) return error.InvalidArgument;
+    const safe_dur: f32 = if (!std.math.isFinite(duration_s) or duration_s <= 0.0) 0.0 else duration_s;
+    const raw = @round(safe_dur * @as(f32, @floatFromInt(sample_rate)));
+    if (!std.math.isFinite(raw) or raw > @as(f32, @floatFromInt(std.math.maxInt(u32)))) {
+        return error.InvalidArgument;
+    }
+    return @max(1, @as(usize, @intFromFloat(raw)));
+}
+
 pub fn generateSine(gpa: Allocator, freq_hz: f32, duration_s: f32, sample_rate: u32, amplitude: f32) !AudioClip {
-    const frame_count: usize = @max(1, @as(usize, @intFromFloat(@round(duration_s * @as(f32, @floatFromInt(sample_rate))))));
+    const frame_count = try computeSynthFrameCount(duration_s, sample_rate);
     const samples = try gpa.alloc(f32, frame_count);
     const sr_f: f32 = @floatFromInt(sample_rate);
     for (samples, 0..) |*s, i| {
@@ -302,7 +315,7 @@ pub fn generateSine(gpa: Allocator, freq_hz: f32, duration_s: f32, sample_rate: 
 }
 
 pub fn generateSquare(gpa: Allocator, freq_hz: f32, duration_s: f32, sample_rate: u32, amplitude: f32) !AudioClip {
-    const frame_count: usize = @max(1, @as(usize, @intFromFloat(@round(duration_s * @as(f32, @floatFromInt(sample_rate))))));
+    const frame_count = try computeSynthFrameCount(duration_s, sample_rate);
     const samples = try gpa.alloc(f32, frame_count);
     const sr_f: f32 = @floatFromInt(sample_rate);
     for (samples, 0..) |*s, i| {
@@ -600,4 +613,45 @@ test "AudioStreamSource.openFile handles WAV files with metadata chunks exceedin
     var first_stereo: [2]f32 = undefined;
     try std.testing.expectEqual(@as(usize, 2), stream.ring.popSlice(&first_stereo));
     try std.testing.expectApproxEqAbs(clip.samples[0], first_stereo[0], 2e-4);
+}
+
+test "generateSine/generateSquare and encodeWavPcm16 guard invalid durations, sample rates, and NaN" {
+    try std.testing.expectError(error.InvalidArgument, generateSine(std.testing.allocator, 440.0, 0.1, 0, 0.5));
+    try std.testing.expectError(error.InvalidArgument, generateSquare(std.testing.allocator, 440.0, 0.1, 0, 0.5));
+
+    var neg_sine = try generateSine(std.testing.allocator, 440.0, -2.0, 48_000, 0.5);
+    defer neg_sine.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), neg_sine.frame_count);
+
+    var nan_sq = try generateSquare(std.testing.allocator, 440.0, std.math.nan(f32), 48_000, 0.5);
+    defer nan_sq.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), nan_sq.frame_count);
+
+    const nan_samples = [_]f32{ std.math.nan(f32), std.math.inf(f32), 0.5, -0.5 };
+    const wav = try encodeWavPcm16(std.testing.allocator, &nan_samples, 48_000, 1);
+    defer std.testing.allocator.free(wav);
+    var decoded = try decodeWav(std.testing.allocator, wav);
+    defer decoded.deinit(std.testing.allocator);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), decoded.samples[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), decoded.samples[1], 1e-4);
+
+    // Exhaustive OOM check on AudioStreamSource.fromWavBytes
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    var step: usize = 0;
+    var saw_oom = false;
+    while (true) : (step += 1) {
+        failing.fail_index = failing.alloc_index + step;
+        if (AudioStreamSource.fromWavBytes(failing.allocator(), std.testing.io, wav, false)) |src| {
+            failing.fail_index = std.math.maxInt(usize);
+            src.deinit();
+            break;
+        } else |err| {
+            failing.fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

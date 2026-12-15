@@ -55,6 +55,8 @@ pub const SubmittedObject = struct {
     frustum_cull: bool = true,
     cast_shadow: bool = true,
     transparent: bool = false,
+    double_sided: bool = false,
+    alpha_masked: bool = false,
     distance_sq: f32 = 0.0,
 };
 
@@ -88,6 +90,15 @@ pub const GpuCuller = struct {
         }
         try self.ensureCapacity(device, @max(initial_capacity, 256));
         return self;
+    }
+
+    pub fn setPipeline(self: *GpuCuller, device: *rhi.Device, desc: rhi.ComputePipelineDesc) !void {
+        const new_pipe = try device.createComputePipeline(desc);
+        if (self.cull_pipeline.isValid()) {
+            device.waitIdle();
+            device.destroyComputePipeline(self.cull_pipeline);
+        }
+        self.cull_pipeline = new_pipe;
     }
 
     pub fn deinit(self: *GpuCuller, device: *rhi.Device) void {

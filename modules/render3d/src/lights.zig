@@ -109,6 +109,15 @@ pub const ClusteredLightGrid = struct {
         };
     }
 
+    pub fn setPipeline(self: *ClusteredLightGrid, device: *rhi.Device, desc: rhi.ComputePipelineDesc) !void {
+        const new_pipe = try device.createComputePipeline(desc);
+        if (self.cull_pipeline.isValid()) {
+            device.waitIdle();
+            device.destroyComputePipeline(self.cull_pipeline);
+        }
+        self.cull_pipeline = new_pipe;
+    }
+
     pub fn deinit(self: *ClusteredLightGrid, device: *rhi.Device) void {
         if (self.cull_pipeline.isValid()) device.destroyComputePipeline(self.cull_pipeline);
         if (self.lights_buf.isValid()) device.destroyBuffer(self.lights_buf);

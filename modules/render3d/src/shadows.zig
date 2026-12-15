@@ -125,6 +125,9 @@ pub const ShadowSystem = struct {
     shadow_sampler: rhi.SamplerHandle = .invalid,
     atlas_entries_buf: rhi.BufferHandle = .invalid,
     shadow_pipeline: rhi.PipelineHandle = .invalid,
+    shadow_double_sided_pipeline: rhi.PipelineHandle = .invalid,
+    shadow_mask_pipeline: rhi.PipelineHandle = .invalid,
+    shadow_mask_double_sided_pipeline: rhi.PipelineHandle = .invalid,
 
     cascades: [csm_cascade_count]CascadeData = undefined,
     atlas_entries: std.ArrayList(GpuShadowAtlasEntry) = .empty,
@@ -181,32 +184,16 @@ pub const ShadowSystem = struct {
         errdefer device.destroyBuffer(entries_buf);
 
         var pipe: rhi.PipelineHandle = .invalid;
+        var ds_pipe: rhi.PipelineHandle = .invalid;
         if (shadow_vs_opt != null and shadow_fs_opt != null) {
             const vs = try device.createShader(shadow_vs_opt.?);
             defer device.destroyShader(vs);
             const fs = try device.createShader(shadow_fs_opt.?);
             defer device.destroyShader(fs);
 
-            pipe = try device.createGraphicsPipeline(.{
-                .vertex_shader = vs,
-                .fragment_shader = fs,
-                .vertex_buffers = vertex_buffers,
-                .vertex_attributes = vertex_attributes,
-                .topology = .triangle_list,
-                .cull_mode = .back,
-                .front_face = .ccw,
-                .depth_test = true,
-                .depth_write = true,
-                .depth_compare = .less,
-                .enable_depth_bias = true,
-                .depth_bias_constant = 1.5,
-                .depth_bias_slope = 2.0,
-                .enable_depth_clip = false,
-                .color_targets = &.{},
-                .color_format = null,
-                .depth_format = depth_fmt,
-                .label = "shadows.depth_pipeline",
-            });
+            pipe = try createShadowPipeline(device, vs, fs, vertex_buffers, vertex_attributes, depth_fmt, false, "shadows.depth_pipeline");
+            errdefer device.destroyGraphicsPipeline(pipe);
+            ds_pipe = try createShadowPipeline(device, vs, fs, vertex_buffers, vertex_attributes, depth_fmt, true, "shadows.depth_double_sided_pipeline");
         }
 
         return .{
@@ -217,11 +204,101 @@ pub const ShadowSystem = struct {
             .shadow_sampler = smp,
             .atlas_entries_buf = entries_buf,
             .shadow_pipeline = pipe,
+            .shadow_double_sided_pipeline = ds_pipe,
         };
+    }
+
+    fn createShadowPipeline(
+        device: *rhi.Device,
+        vs: rhi.ShaderHandle,
+        fs: rhi.ShaderHandle,
+        vertex_buffers: []const rhi.VertexBufferLayout,
+        vertex_attributes: []const rhi.VertexAttribute,
+        depth_fmt: rhi.TextureFormat,
+        double_sided: bool,
+        label: []const u8,
+    ) !rhi.PipelineHandle {
+        return device.createGraphicsPipeline(.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
+            .vertex_buffers = vertex_buffers,
+            .vertex_attributes = vertex_attributes,
+            .topology = .triangle_list,
+            .cull_mode = if (double_sided) .none else .back,
+            .front_face = .ccw,
+            .depth_test = true,
+            .depth_write = true,
+            .depth_compare = .less,
+            .enable_depth_bias = true,
+            .depth_bias_constant = 1.5,
+            .depth_bias_slope = 2.0,
+            .enable_depth_clip = false,
+            .color_targets = &.{},
+            .color_format = null,
+            .depth_format = depth_fmt,
+            .label = label,
+        });
+    }
+
+    pub fn setShaders(
+        self: *ShadowSystem,
+        device: *rhi.Device,
+        shadow_vs: rhi.ShaderDesc,
+        shadow_fs: rhi.ShaderDesc,
+        shadow_mask_vs_opt: ?rhi.ShaderDesc,
+        shadow_mask_fs_opt: ?rhi.ShaderDesc,
+        vertex_buffers: []const rhi.VertexBufferLayout,
+        shadow_attrs: []const rhi.VertexAttribute,
+        shadow_mask_attrs: []const rhi.VertexAttribute,
+    ) !void {
+        const depth_fmt = device.depthFormat();
+
+        const vs = try device.createShader(shadow_vs);
+        defer device.destroyShader(vs);
+        const fs = try device.createShader(shadow_fs);
+        defer device.destroyShader(fs);
+
+        const new_pipe = try createShadowPipeline(device, vs, fs, vertex_buffers, shadow_attrs, depth_fmt, false, "shadows.depth_pipeline");
+        errdefer device.destroyGraphicsPipeline(new_pipe);
+        const new_ds_pipe = try createShadowPipeline(device, vs, fs, vertex_buffers, shadow_attrs, depth_fmt, true, "shadows.depth_double_sided_pipeline");
+        errdefer device.destroyGraphicsPipeline(new_ds_pipe);
+
+        var new_mask_pipe: rhi.PipelineHandle = .invalid;
+        errdefer if (new_mask_pipe.isValid()) device.destroyGraphicsPipeline(new_mask_pipe);
+        var new_mask_ds_pipe: rhi.PipelineHandle = .invalid;
+        errdefer if (new_mask_ds_pipe.isValid()) device.destroyGraphicsPipeline(new_mask_ds_pipe);
+
+        if (shadow_mask_vs_opt != null and shadow_mask_fs_opt != null) {
+            const mvs = try device.createShader(shadow_mask_vs_opt.?);
+            defer device.destroyShader(mvs);
+            const mfs = try device.createShader(shadow_mask_fs_opt.?);
+            defer device.destroyShader(mfs);
+
+            new_mask_pipe = try createShadowPipeline(device, mvs, mfs, vertex_buffers, shadow_mask_attrs, depth_fmt, false, "shadows.mask_depth_pipeline");
+            new_mask_ds_pipe = try createShadowPipeline(device, mvs, mfs, vertex_buffers, shadow_mask_attrs, depth_fmt, true, "shadows.mask_depth_double_sided_pipeline");
+        }
+
+        if (self.shadow_pipeline.isValid() or self.shadow_double_sided_pipeline.isValid() or
+            self.shadow_mask_pipeline.isValid() or self.shadow_mask_double_sided_pipeline.isValid())
+        {
+            device.waitIdle();
+        }
+        if (self.shadow_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_pipeline);
+        if (self.shadow_double_sided_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_double_sided_pipeline);
+        if (self.shadow_mask_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_mask_pipeline);
+        if (self.shadow_mask_double_sided_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_mask_double_sided_pipeline);
+
+        self.shadow_pipeline = new_pipe;
+        self.shadow_double_sided_pipeline = new_ds_pipe;
+        self.shadow_mask_pipeline = new_mask_pipe;
+        self.shadow_mask_double_sided_pipeline = new_mask_ds_pipe;
     }
 
     pub fn deinit(self: *ShadowSystem, device: *rhi.Device) void {
         if (self.shadow_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_pipeline);
+        if (self.shadow_double_sided_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_double_sided_pipeline);
+        if (self.shadow_mask_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_mask_pipeline);
+        if (self.shadow_mask_double_sided_pipeline.isValid()) device.destroyGraphicsPipeline(self.shadow_mask_double_sided_pipeline);
         if (self.atlas_entries_buf.isValid()) device.destroyBuffer(self.atlas_entries_buf);
         if (self.shadow_sampler.isValid()) device.destroySampler(self.shadow_sampler);
         if (self.atlas_texture.isValid()) device.destroyTexture(self.atlas_texture);
@@ -245,6 +322,9 @@ pub const ShadowSystem = struct {
         const max_tiles = self.config.atlas_grid * self.config.atlas_grid;
         if (self.next_tile >= max_tiles) return null;
 
+        self.atlas_entries.ensureUnusedCapacity(self.gpa, 1) catch return null;
+        self.atlas_tasks.ensureUnusedCapacity(self.gpa, 1) catch return null;
+
         const tile_idx = self.next_tile;
         self.next_tile += 1;
 
@@ -254,7 +334,7 @@ pub const ShadowSystem = struct {
         const inv_grid = 1.0 / @as(f32, @floatFromInt(self.config.atlas_grid));
 
         const entry_idx: u32 = @intCast(self.atlas_entries.items.len);
-        self.atlas_entries.append(self.gpa, .{
+        self.atlas_entries.appendAssumeCapacity(.{
             .view_proj = vp,
             .uv_rect = .{
                 @as(f32, @floatFromInt(tx)) * inv_grid,
@@ -262,15 +342,15 @@ pub const ShadowSystem = struct {
                 inv_grid,
                 inv_grid,
             },
-        }) catch return null;
+        });
 
-        self.atlas_tasks.append(self.gpa, .{
+        self.atlas_tasks.appendAssumeCapacity(.{
             .entry_index = entry_idx,
             .tile_x = tx * tile_size,
             .tile_y = ty * tile_size,
             .tile_size = tile_size,
             .view_proj = vp,
-        }) catch return null;
+        });
 
         return entry_idx;
     }
@@ -288,6 +368,13 @@ pub const ShadowSystem = struct {
     pub fn allocatePointShadow(self: *ShadowSystem, pos: math.Vec3, range: f32) ?u32 {
         const max_tiles = self.config.atlas_grid * self.config.atlas_grid;
         if (self.next_tile + 6 > max_tiles) return null;
+
+        self.atlas_entries.ensureUnusedCapacity(self.gpa, 6) catch return null;
+        self.atlas_tasks.ensureUnusedCapacity(self.gpa, 6) catch return null;
+
+        const saved_next_tile = self.next_tile;
+        const saved_entries_len = self.atlas_entries.items.len;
+        const saved_tasks_len = self.atlas_tasks.items.len;
 
         const proj = math.Mat4.perspectiveRH_ZO(std.math.degreesToRadians(90.0), 1.0, 0.1, @max(range, 0.5));
         const dirs = [6]math.Vec3{
@@ -310,7 +397,12 @@ pub const ShadowSystem = struct {
         var base_idx: ?u32 = null;
         for (0..6) |face| {
             const view = math.Mat4.lookAtRH(pos, pos.add(dirs[face]), ups[face]);
-            const idx = self.allocTile(proj.mul(view)) orelse return null;
+            const idx = self.allocTile(proj.mul(view)) orelse {
+                self.next_tile = saved_next_tile;
+                self.atlas_entries.items.len = saved_entries_len;
+                self.atlas_tasks.items.len = saved_tasks_len;
+                return null;
+            };
             if (face == 0) base_idx = idx;
         }
         return base_idx;
@@ -461,4 +553,50 @@ test "computeCsmCascades snaps texel grid, prevents near-plane caster clipping, 
         try std.testing.expect(std.math.isFinite(short_res[ci].split_depth));
         try std.testing.expect(short_res[ci].split_depth > short_res[ci - 1].split_depth);
     }
+}
+
+test "ShadowSystem.allocTile and allocatePointShadow keep atlas state atomic on OOM" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    var ss = try ShadowSystem.init(failing.allocator(), &dev, .{
+        .csm_resolution = 256,
+        .atlas_resolution = 512,
+        .atlas_grid = 4,
+    }, null, null, &.{}, &.{});
+    defer ss.deinit(&dev);
+
+    // OOM on spot shadow leaves next_tile, atlas_entries, and atlas_tasks completely unchanged.
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expect(ss.allocateSpotShadow(math.Vec3.init(0, 5, 0), math.Vec3.init(0, -1, 0), 0.5, 10.0) == null);
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(u32, 0), ss.next_tile);
+    try std.testing.expectEqual(@as(usize, 0), ss.atlas_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ss.atlas_tasks.items.len);
+
+    // Succeed one spot shadow first, then inject OOM on point shadow allocation (6 tiles).
+    const s0 = ss.allocateSpotShadow(math.Vec3.init(0, 5, 0), math.Vec3.init(0, -1, 0), 0.5, 10.0);
+    try std.testing.expectEqual(@as(?u32, 0), s0);
+    try std.testing.expectEqual(@as(u32, 1), ss.next_tile);
+
+    // Fail on the 2nd allocation inside allocatePointShadow (atlas_entries grows first, atlas_tasks grows second).
+    failing.fail_index = failing.alloc_index + 1;
+    try std.testing.expect(ss.allocatePointShadow(math.Vec3.init(1, 2, 3), 10.0) == null);
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(u32, 1), ss.next_tile);
+    try std.testing.expectEqual(@as(usize, 1), ss.atlas_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ss.atlas_tasks.items.len);
+
+    // Subsequent point allocation succeeds cleanly at tile 1.
+    const p0 = ss.allocatePointShadow(math.Vec3.init(1, 2, 3), 10.0);
+    try std.testing.expectEqual(@as(?u32, 1), p0);
+    try std.testing.expectEqual(@as(u32, 7), ss.next_tile);
+    try std.testing.expectEqual(@as(usize, 7), ss.atlas_entries.items.len);
+    try std.testing.expectEqual(@as(usize, 7), ss.atlas_tasks.items.len);
 }

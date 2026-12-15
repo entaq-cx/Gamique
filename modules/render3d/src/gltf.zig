@@ -244,7 +244,10 @@ fn appendPngChunk(out: *std.ArrayList(u8), gpa: Allocator, chunk_type: [4]u8, da
 
 /// Encodes RGBA8 pixels into a valid uncompressed (zlib stored-block) PNG byte buffer.
 pub fn encodePngUncompressed(gpa: Allocator, width: u32, height: u32, rgba: []const u8) ![]u8 {
-    if (rgba.len < @as(usize, width) * @as(usize, height) * 4) return error.InvalidImageSize;
+    if (width == 0 or height == 0) return error.InvalidImageSize;
+    const pixel_count = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch return error.InvalidImageSize;
+    const expected_bytes = std.math.mul(usize, pixel_count, 4) catch return error.InvalidImageSize;
+    if (rgba.len < expected_bytes) return error.InvalidImageSize;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -334,6 +337,7 @@ pub const GltfMaterial = struct {
     metallic_factor: f32 = 1.0,
     roughness_factor: f32 = 1.0,
     occlusion_strength: f32 = 1.0,
+    normal_scale: f32 = 1.0,
     emissive_factor: math.Vec3 = math.Vec3.zero,
     alpha_mode: mat_mod.AlphaMode = .opaque_mode,
     alpha_cutoff: f32 = 0.5,
@@ -802,6 +806,10 @@ const JsonOcclusionTextureInfo = struct {
     strength: f32 = 1.0,
 };
 
+const JsonMaterialExtensions = struct {
+    KHR_materials_unlit: ?std.json.Value = null,
+};
+
 const JsonMaterial = struct {
     name: ?[]const u8 = null,
     pbrMetallicRoughness: ?JsonPbrMetallicRoughness = null,
@@ -812,6 +820,7 @@ const JsonMaterial = struct {
     alphaMode: ?[]const u8 = null,
     alphaCutoff: f32 = 0.5,
     doubleSided: bool = false,
+    extensions: ?JsonMaterialExtensions = null,
 };
 
 const JsonImage = struct {
@@ -1320,10 +1329,12 @@ fn parseGltfInternal(
             .metallic_factor = pbr.metallicFactor,
             .roughness_factor = pbr.roughnessFactor,
             .occlusion_strength = if (jm.occlusionTexture) |ot| ot.strength else 1.0,
+            .normal_scale = if (jm.normalTexture) |nt| nt.scale else 1.0,
             .emissive_factor = math.Vec3.init(jm.emissiveFactor[0], jm.emissiveFactor[1], jm.emissiveFactor[2]),
             .alpha_mode = alpha_mode,
             .alpha_cutoff = jm.alphaCutoff,
             .double_sided = jm.doubleSided,
+            .unlit = if (jm.extensions) |ext| ext.KHR_materials_unlit != null else false,
             .base_color_tex = if (pbr.baseColorTexture) |t| t.index else null,
             .metallic_roughness_tex = if (pbr.metallicRoughnessTexture) |t| t.index else null,
             .normal_tex = if (jm.normalTexture) |t| t.index else null,
@@ -1522,6 +1533,10 @@ fn loadPrimitive(
     buffers: []const []const u8,
     jp: JsonPrimitive,
 ) !GltfPrimitive {
+    switch (jp.mode) {
+        4, 5, 6 => {},
+        else => return error.UnsupportedPrimitiveMode,
+    }
     const pos_acc = attrIndex(jp.attributes, "POSITION") orelse return error.MissingPositionAttribute;
     const pos_f = try readAccessorFloats(gpa, root, buffers, pos_acc);
     defer gpa.free(pos_f);
@@ -1614,12 +1629,49 @@ fn loadPrimitive(
         }
     }
 
-    const indices: []u32 = if (jp.indices) |idx_acc|
+    const raw_indices: []u32 = if (jp.indices) |idx_acc|
         try readAccessorU32(gpa, root, buffers, idx_acc)
     else blk: {
         const seq = try gpa.alloc(u32, vert_count);
         for (0..vert_count) |i| seq[i] = @intCast(i);
         break :blk seq;
+    };
+
+    const indices: []u32 = switch (jp.mode) {
+        4 => raw_indices,
+        5 => blk: { // TRIANGLE_STRIP -> TRIANGLES
+            defer gpa.free(raw_indices);
+            if (raw_indices.len < 3) break :blk try gpa.alloc(u32, 0);
+            const tri_count = raw_indices.len - 2;
+            const tri_len = std.math.mul(usize, tri_count, 3) catch return error.OutOfMemory;
+            const out_idx = try gpa.alloc(u32, tri_len);
+            for (0..tri_count) |i| {
+                if ((i & 1) == 0) {
+                    out_idx[i * 3 + 0] = raw_indices[i];
+                    out_idx[i * 3 + 1] = raw_indices[i + 1];
+                    out_idx[i * 3 + 2] = raw_indices[i + 2];
+                } else {
+                    out_idx[i * 3 + 0] = raw_indices[i + 1];
+                    out_idx[i * 3 + 1] = raw_indices[i];
+                    out_idx[i * 3 + 2] = raw_indices[i + 2];
+                }
+            }
+            break :blk out_idx;
+        },
+        6 => blk: { // TRIANGLE_FAN -> TRIANGLES
+            defer gpa.free(raw_indices);
+            if (raw_indices.len < 3) break :blk try gpa.alloc(u32, 0);
+            const tri_count = raw_indices.len - 2;
+            const tri_len = std.math.mul(usize, tri_count, 3) catch return error.OutOfMemory;
+            const out_idx = try gpa.alloc(u32, tri_len);
+            for (0..tri_count) |i| {
+                out_idx[i * 3 + 0] = raw_indices[0];
+                out_idx[i * 3 + 1] = raw_indices[i + 1];
+                out_idx[i * 3 + 2] = raw_indices[i + 2];
+            }
+            break :blk out_idx;
+        },
+        else => unreachable,
     };
     errdefer gpa.free(indices);
 
@@ -2194,5 +2246,71 @@ test "loadGltf validates bounds, sparse accessors, COLOR_0, animation leaks, and
         pose.translations[0] = math.Vec3.init(-3.0, 2.0, 1.0);
         pose.updateWorldTransforms(&scene);
         try std.testing.expectApproxEqAbs(@as(f32, -3.0), pose.world_matrices[0].cols[3][0], 1e-5);
+    }
+}
+
+test "glTF/PNG spec compliance: zero-dim PNG, KHR_materials_unlit, normalTexture.scale, and primitive modes" {
+    // 1. encodePngUncompressed rejects zero width or height.
+    const dummy_px = [_]u8{ 255, 255, 255, 255 };
+    try std.testing.expectError(error.InvalidImageSize, encodePngUncompressed(std.testing.allocator, 0, 1, &dummy_px));
+    try std.testing.expectError(error.InvalidImageSize, encodePngUncompressed(std.testing.allocator, 1, 0, &dummy_px));
+
+    // 2. KHR_materials_unlit and normalTexture.scale are parsed accurately.
+    {
+        const json =
+            \\{
+            \\  "asset": { "version": "2.0" },
+            \\  "materials": [
+            \\    {
+            \\      "normalTexture": { "index": 0, "scale": 0.35 },
+            \\      "extensions": { "KHR_materials_unlit": {} }
+            \\    }
+            \\  ]
+            \\}
+        ;
+        var scene = try loadGltf(std.testing.allocator, json, null, null);
+        defer scene.deinit();
+        try std.testing.expectEqual(@as(usize, 1), scene.materials.len);
+        try std.testing.expect(scene.materials[0].unlit);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.35), scene.materials[0].normal_scale, 1e-6);
+    }
+
+    // 3. TRIANGLE_STRIP (mode=5) and TRIANGLE_FAN (mode=6) triangulate properly; POINTS (mode=0) errors.
+    const positions = [_]f32{
+        0, 0, 0,
+        1, 0, 0,
+        0, 1, 0,
+        1, 1, 0,
+    };
+    const b64_pos = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(std.mem.sliceAsBytes(&positions).len));
+    defer std.testing.allocator.free(b64_pos);
+    _ = std.base64.standard.Encoder.encode(b64_pos, std.mem.sliceAsBytes(&positions));
+
+    {
+        const strip_json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":48}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"mode\":5}},{{\"attributes\":{{\"POSITION\":0}},\"mode\":6}}]}}]}}",
+            .{b64_pos},
+        );
+        defer std.testing.allocator.free(strip_json);
+
+        var scene = try loadGltf(std.testing.allocator, strip_json, null, null);
+        defer scene.deinit();
+
+        const strip_idx = scene.meshes[0].primitives[0].mesh_data.indices;
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 2, 1, 3 }, strip_idx);
+
+        const fan_idx = scene.meshes[0].primitives[1].mesh_data.indices;
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 0, 2, 3 }, fan_idx);
+    }
+
+    {
+        const pts_json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":48}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"mode\":0}}]}}]}}",
+            .{b64_pos},
+        );
+        defer std.testing.allocator.free(pts_json);
+        try std.testing.expectError(error.UnsupportedPrimitiveMode, loadGltf(std.testing.allocator, pts_json, null, null));
     }
 }

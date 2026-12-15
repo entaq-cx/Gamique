@@ -64,27 +64,64 @@ pub const DependencyGraph = struct {
     }
 
     /// Replaces all dependencies of `asset` with `deps`.
-    /// Validates every edge for cycles before mutating so failure leaves prior state intact.
+    /// Validates cycles and reserves all allocations before mutating so failure leaves prior state intact.
     pub fn setDependencies(self: *DependencyGraph, gpa: Allocator, asset: AssetId, deps: []const AssetId) !void {
         if (!asset.isValid()) return error.InvalidHandle;
+
+        var unique_deps: std.ArrayList(AssetId) = .empty;
+        defer unique_deps.deinit(gpa);
+
         for (deps) |dep| {
             if (!dep.isValid()) return error.InvalidHandle;
             if (asset.eql(dep)) return error.CyclicDependency;
+            var duplicate = false;
+            for (unique_deps.items) |u| {
+                if (u.eql(dep)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
             if (try self.isReachable(gpa, dep, asset)) {
                 return error.CyclicDependency;
             }
+            try unique_deps.append(gpa, dep);
         }
 
-        // Remove existing forward edges and their reverse links.
-        if (self.forward.getPtr(asset.toU64())) |list| {
-            for (list.items) |old_dep| {
-                removeFromList(&self.reverse, old_dep.toU64(), asset);
+        // Phase 1: Pre-allocate all map entries and list capacities before mutating edges.
+        const fgop = try self.forward.getOrPut(gpa, asset.toU64());
+        if (!fgop.found_existing) {
+            fgop.value_ptr.* = .empty;
+        }
+        try fgop.value_ptr.ensureTotalCapacity(gpa, unique_deps.items.len);
+
+        for (unique_deps.items) |dep| {
+            const rgop = try self.reverse.getOrPut(gpa, dep.toU64());
+            if (!rgop.found_existing) {
+                rgop.value_ptr.* = .empty;
             }
-            list.clearRetainingCapacity();
+            var already_present = false;
+            for (rgop.value_ptr.items) |existing| {
+                if (existing.eql(asset)) {
+                    already_present = true;
+                    break;
+                }
+            }
+            if (!already_present) {
+                try rgop.value_ptr.ensureUnusedCapacity(gpa, 1);
+            }
         }
 
-        for (deps) |dep| {
-            self.addDependency(gpa, asset, dep) catch |err| return err;
+        // Phase 2: Infallible commit (no allocations from here on).
+        const fwd_list = self.forward.getPtr(asset.toU64()).?;
+        for (fwd_list.items) |old_dep| {
+            removeFromList(&self.reverse, old_dep.toU64(), asset);
+        }
+        fwd_list.clearRetainingCapacity();
+
+        for (unique_deps.items) |dep| {
+            fwd_list.appendAssumeCapacity(dep);
+            self.reverse.getPtr(dep.toU64()).?.appendAssumeCapacity(asset);
         }
     }
 
@@ -274,4 +311,52 @@ test "DependencyGraph rejects cycles, cleans nodes, and computes transitive depe
     graph.removeNode(std.testing.allocator, b);
     try std.testing.expectEqual(@as(usize, 0), graph.dependenciesOf(a).len);
     try std.testing.expectEqual(@as(usize, 0), graph.dependentsOf(c).len);
+}
+
+test "DependencyGraph.setDependencies preserves prior edges atomically on OutOfMemory" {
+    var graph: DependencyGraph = .{};
+    defer graph.deinit(std.testing.allocator);
+
+    const a: AssetId = .{ .index = 0, .generation = 1 };
+    const b: AssetId = .{ .index = 1, .generation = 1 };
+    const c: AssetId = .{ .index = 2, .generation = 1 };
+    const d: AssetId = .{ .index = 3, .generation = 1 };
+    const e: AssetId = .{ .index = 4, .generation = 1 };
+    const f: AssetId = .{ .index = 5, .generation = 1 };
+
+    try graph.addDependency(std.testing.allocator, a, b);
+    try graph.addDependency(std.testing.allocator, a, c);
+
+    const new_deps = [_]AssetId{ d, e, f, d };
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        const res = graph.setDependencies(fa.allocator(), a, &new_deps);
+        if (res) |_| {
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            // Prior edges a -> [b, c] and reverse edges b -> [a], c -> [a] must be intact.
+            const cur = graph.dependenciesOf(a);
+            try std.testing.expectEqual(@as(usize, 2), cur.len);
+            try std.testing.expect(cur[0].eql(b));
+            try std.testing.expect(cur[1].eql(c));
+            try std.testing.expectEqual(@as(usize, 1), graph.dependentsOf(b).len);
+            try std.testing.expectEqual(@as(usize, 1), graph.dependentsOf(c).len);
+            try std.testing.expectEqual(@as(usize, 0), graph.dependentsOf(d).len);
+            try std.testing.expectEqual(@as(usize, 0), graph.dependentsOf(e).len);
+            try std.testing.expectEqual(@as(usize, 0), graph.dependentsOf(f).len);
+        }
+        if (fail_idx > 64) return error.TestUnexpectedResult;
+    }
+
+    // After success, new deduplicated edges [d, e, f] are active and old reverse links removed.
+    const updated = graph.dependenciesOf(a);
+    try std.testing.expectEqual(@as(usize, 3), updated.len);
+    try std.testing.expect(updated[0].eql(d));
+    try std.testing.expect(updated[1].eql(e));
+    try std.testing.expect(updated[2].eql(f));
+    try std.testing.expectEqual(@as(usize, 0), graph.dependentsOf(b).len);
+    try std.testing.expectEqual(@as(usize, 0), graph.dependentsOf(c).len);
+    try std.testing.expectEqual(@as(usize, 1), graph.dependentsOf(d).len);
 }

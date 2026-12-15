@@ -21,6 +21,7 @@
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 
 #include <atomic>
+#include <cmath>
 #include <mutex>
 
 JPH_SUPPRESS_WARNINGS
@@ -113,7 +114,14 @@ public:
 
 inline Vec3 ToJphVec3(GamiqueJphVec3 v) { return Vec3(v.x, v.y, v.z); }
 inline GamiqueJphVec3 FromJphVec3(Vec3Arg v) { return { v.GetX(), v.GetY(), v.GetZ() }; }
-inline Quat ToJphQuat(GamiqueJphQuat q) { return Quat(q.x, q.y, q.z, q.w).Normalized(); }
+inline Quat ToJphQuat(GamiqueJphQuat q) {
+    Quat raw(q.x, q.y, q.z, q.w);
+    float len_sq = raw.LengthSq();
+    if (!(len_sq > 1e-12f) || !std::isfinite(len_sq)) {
+        return Quat::sIdentity();
+    }
+    return raw.Normalized();
+}
 inline GamiqueJphQuat FromJphQuat(QuatArg q) { return { q.GetX(), q.GetY(), q.GetZ(), q.GetW() }; }
 
 } // namespace
@@ -318,21 +326,31 @@ uint64_t gamique_jph_body_get_user_data(const GamiqueJphWorld *world, uint32_t b
 GamiqueJphCharacter *gamique_jph_character_create(GamiqueJphWorld *world, const GamiqueJphCharacterDesc *desc) {
     if (!world || !desc) return nullptr;
 
+    float half_h = (desc->capsule_half_height > 0.005f && std::isfinite(desc->capsule_half_height)) ? desc->capsule_half_height : 0.005f;
+    float radius = (desc->capsule_radius > 0.005f && std::isfinite(desc->capsule_radius)) ? desc->capsule_radius : 0.005f;
+    float mass = (desc->mass > 0.0f && std::isfinite(desc->mass)) ? desc->mass : 70.0f;
+    float padding = (desc->character_padding >= 0.0f && std::isfinite(desc->character_padding)) ? desc->character_padding : 0.02f;
+
+    CapsuleShapeSettings inner_settings(half_h, radius);
+    ShapeSettings::ShapeResult inner_res = inner_settings.Create();
+    if (inner_res.HasError()) return nullptr;
+
+    RotatedTranslatedShapeSettings stand_settings(
+        Vec3(0.0f, half_h + radius, 0.0f),
+        Quat::sIdentity(),
+        inner_res.Get()
+    );
+    ShapeSettings::ShapeResult stand_res = stand_settings.Create();
+    if (stand_res.HasError()) return nullptr;
+
     Ref<CharacterVirtualSettings> settings = new CharacterVirtualSettings();
-    settings->mMass = desc->mass;
+    settings->mMass = mass;
     settings->mMaxStrength = desc->max_strength;
     settings->mMaxSlopeAngle = desc->max_slope_angle_rad;
-    settings->mCharacterPadding = desc->character_padding;
-    settings->mSupportingVolume = Plane(Vec3::sAxisY(), -desc->capsule_radius);
-
+    settings->mCharacterPadding = padding;
+    settings->mSupportingVolume = Plane(Vec3::sAxisY(), -radius);
     // Bottom of the character capsule sits at local y = 0 (Jolt CharacterVirtual convention).
-    RefConst<Shape> inner_capsule = new CapsuleShape(desc->capsule_half_height, desc->capsule_radius);
-    RefConst<Shape> standing_shape = RotatedTranslatedShapeSettings(
-        Vec3(0.0f, desc->capsule_half_height + desc->capsule_radius, 0.0f),
-        Quat::sIdentity(),
-        inner_capsule
-    ).Create().Get();
-    settings->mShape = standing_shape;
+    settings->mShape = stand_res.Get();
 
     auto *ch = new GamiqueJphCharacter();
     ch->impl = new CharacterVirtual(

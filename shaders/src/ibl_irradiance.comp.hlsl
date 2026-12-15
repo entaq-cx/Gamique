@@ -36,15 +36,21 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     up = cross(N, right);
 
     float3 irradiance = float3(0.0, 0.0, 0.0);
-    float sample_delta = 0.06;
-    float nr_samples = 0.0;
+    uint phi_steps = max(sample_count, 4u);
+    uint theta_steps = max(phi_steps / 4u, 2u);
+    float nr_samples = (float)(phi_steps * theta_steps);
 
-    for (float phi = 0.0; phi < 2.0 * PI; phi += sample_delta) {
-        for (float theta = 0.0; theta < 0.5 * PI; theta += sample_delta) {
-            float3 tangent_sample = float3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
+    for (uint pi = 0u; pi < phi_steps; ++pi) {
+        float phi = ((float)pi + 0.5) / (float)phi_steps * (2.0 * PI);
+        float cos_phi = cos(phi);
+        float sin_phi = sin(phi);
+        for (uint ti = 0u; ti < theta_steps; ++ti) {
+            float theta = ((float)ti + 0.5) / (float)theta_steps * (0.5 * PI);
+            float sin_theta = sin(theta);
+            float cos_theta = cos(theta);
+            float3 tangent_sample = float3(sin_theta * cos_phi, sin_theta * sin_phi, cos_theta);
             float3 sample_vec = tangent_sample.x * right + tangent_sample.y * up + tangent_sample.z * N;
-            irradiance += env_map.SampleLevel(env_smp, sample_vec, 0.0).rgb * cos(theta) * sin(theta);
-            nr_samples += 1.0;
+            irradiance += env_map.SampleLevel(env_smp, sample_vec, 0.0).rgb * cos_theta * sin_theta;
         }
     }
 

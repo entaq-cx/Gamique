@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
     const max_frames = cli.max_frames;
 
     var app = try gq.App.init(init.gpa, io, .{
-        .title = "Gamique 0.0.3-dev — HDR + Post-Process + MSDF + 2D/3D Sandbox (SDL3 GPU)",
+        .title = "Gamique " ++ gq.core.engine_version.string ++ " — HDR + Post-Process + MSDF + 2D/3D Sandbox (SDL3 GPU)",
         .width = 1280,
         .height = 720,
         .present_mode = .vsync,
@@ -258,7 +258,7 @@ pub fn main(init: std.process.Init) !void {
                 st_now.draw_calls,
                 if (show_debug) "ON" else "OFF",
             },
-        ) catch "Gamique 0.0.3-dev";
+        ) catch "Gamique " ++ gq.core.engine_version.string;
         app.text.drawText(&hud_font, hud_line, gq.Vec2.init(32, 30), .{
             .font_size = 16.0,
             .color = gq.Color.white,

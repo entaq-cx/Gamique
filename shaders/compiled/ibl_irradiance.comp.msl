@@ -77,29 +77,28 @@ kernel void main0(constant type_IblParams& IblParams [[buffer(0)]], texturecube<
         float3 _132 = fast::normalize(_131);
         float3 _139 = fast::normalize(cross(select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(_132.y) < 0.999000012874603271484375)), _132));
         float3 _140 = cross(_132, _139);
-        float _142;
-        float3 _145;
-        float _147;
-        _142 = 0.0;
-        _145 = float3(0.0);
-        _147 = 0.0;
-        float _143;
-        float3 _146;
-        for (; _147 < 6.283185482025146484375; _142 = _143, _145 = _146, _147 += 0.0599999986588954925537109375)
+        uint _143 = max(IblParams.sample_count, 4u);
+        uint _145 = max((_143 / 4u), 2u);
+        float3 _149;
+        _149 = float3(0.0);
+        float3 _150;
+        for (uint _152 = 0u; _152 < _143; _149 = _150, _152++)
         {
-            _143 = _142;
-            _146 = _145;
-            for (float _156 = 0.0; _156 < 1.57079637050628662109375; )
+            float _161 = ((float(_152) + 0.5) / float(_143)) * 6.283185482025146484375;
+            float _162 = cos(_161);
+            float _163 = sin(_161);
+            _150 = _149;
+            for (uint _167 = 0u; _167 < _145; )
             {
-                float _160 = sin(_156);
-                float _165 = cos(_156);
-                _143 += 1.0;
-                _146 += ((env_map.sample(env_smp, (((_139 * (_160 * cos(_147))) + (_140 * (_160 * sin(_147)))) + (_132 * _165)), level(0.0)).xyz * _165) * _160);
-                _156 += 0.0599999986588954925537109375;
+                float _175 = ((float(_167) + 0.5) / float(_145)) * 1.57079637050628662109375;
+                float _176 = sin(_175);
+                float _177 = cos(_175);
+                _150 += ((env_map.sample(env_smp, (((_139 * (_176 * _162)) + (_140 * (_176 * _163))) + (_132 * _177)), level(0.0)).xyz * _177) * _176);
+                _167++;
                 continue;
             }
         }
-        out_face.write(float4((_145 * 3.1415927410125732421875) / float3(precise::max(_142, 1.0)), 1.0), uint2(gl_GlobalInvocationID.xy));
+        out_face.write(float4((_149 * 3.1415927410125732421875) / float3(precise::max(float(_143 * _145), 1.0)), 1.0), uint2(gl_GlobalInvocationID.xy));
         break;
     } while(false);
 }

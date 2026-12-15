@@ -17,6 +17,7 @@ comptime {
     reflection.assertVertexLayout(reflection.mesh3d_basic_vert, &render3d.Render3D.vertex_attributes);
     reflection.assertVertexLayout(reflection.pbr_mesh_vert, &render3d.PbrRenderer.vertex_attributes);
     reflection.assertVertexLayout(reflection.pbr_shadow_vert, &render3d.PbrRenderer.shadow_vertex_attributes);
+    reflection.assertVertexLayout(reflection.pbr_shadow_mask_vert, &render3d.PbrRenderer.shadow_mask_vertex_attributes);
 
     reflection.assertBindings(reflection.sprite2d_vert, 1, 0);
     reflection.assertBindings(reflection.sprite2d_frag, 1, 2);
@@ -71,6 +72,14 @@ comptime {
         .storage_buffers = 2,
     });
     reflection.assertBindings(reflection.pbr_shadow_frag, 0, 0);
+    reflection.assertResourceBindings(reflection.pbr_shadow_mask_vert, .{
+        .uniform_buffers = 1,
+        .storage_buffers = 2,
+    });
+    reflection.assertResourceBindings(reflection.pbr_shadow_mask_frag, .{
+        .samplers = 1,
+        .storage_buffers = 1,
+    });
     reflection.assertResourceBindings(reflection.pbr_mesh_vert, .{
         .uniform_buffers = 1,
         .storage_buffers = 2,
@@ -226,6 +235,20 @@ pub const pbr_bundle: render3d.PbrShaderBundle = .{
         @embedFile("compiled/pbr_shadow.frag.dxil"),
         @embedFile("compiled/pbr_shadow.frag.msl"),
     ),
+    .shadow_mask_vert = reflection.toShaderDesc(
+        reflection.pbr_shadow_mask_vert,
+        .vertex,
+        @embedFile("compiled/pbr_shadow_mask.vert.spv"),
+        @embedFile("compiled/pbr_shadow_mask.vert.dxil"),
+        @embedFile("compiled/pbr_shadow_mask.vert.msl"),
+    ),
+    .shadow_mask_frag = reflection.toShaderDesc(
+        reflection.pbr_shadow_mask_frag,
+        .fragment,
+        @embedFile("compiled/pbr_shadow_mask.frag.spv"),
+        @embedFile("compiled/pbr_shadow_mask.frag.dxil"),
+        @embedFile("compiled/pbr_shadow_mask.frag.msl"),
+    ),
     .mesh_vert = reflection.toShaderDesc(
         reflection.pbr_mesh_vert,
         .vertex,
@@ -299,6 +322,8 @@ test "embedded shader bundles are non-empty and match comptime reflection" {
         .{ debug_line_bundle.fragment, reflection.debug_line_frag },
         .{ pbr_bundle.shadow_vert, reflection.pbr_shadow_vert },
         .{ pbr_bundle.shadow_frag, reflection.pbr_shadow_frag },
+        .{ pbr_bundle.shadow_mask_vert.?, reflection.pbr_shadow_mask_vert },
+        .{ pbr_bundle.shadow_mask_frag.?, reflection.pbr_shadow_mask_frag },
         .{ pbr_bundle.mesh_vert, reflection.pbr_mesh_vert },
         .{ pbr_bundle.mesh_frag, reflection.pbr_mesh_frag },
         .{ pbr_bundle.skybox_vert, reflection.skybox_vert },

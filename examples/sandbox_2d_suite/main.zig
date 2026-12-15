@@ -141,7 +141,7 @@ pub fn main(init: std.process.Init) !void {
     const cli = parseCli(init);
 
     var app = try gq.App.init(init.gpa, io, .{
-        .title = "Gamique 0.0.3-dev — Modern 2D Rendering Suite (Atlas + Tilemap + 2D Lights + MSDF + HD-2D)",
+        .title = "Gamique " ++ gq.core.engine_version.string ++ " — Modern 2D Rendering Suite (Atlas + Tilemap + 2D Lights + MSDF + HD-2D)",
         .width = 1280,
         .height = 720,
         .present_mode = .vsync,
@@ -400,8 +400,9 @@ pub fn main(init: std.process.Init) !void {
         const st = app.stats();
         const hud_txt = std.fmt.bufPrint(
             &hud_buf,
-            "Gamique 0.0.3-dev | Mode [C]: {t} | Chunks: {d}/{d} ({d} tiles) | Draws: {d} | Sprites: {d} | [L] Light: {s} | [G] Debug: {s} | [T] 100k: {s}",
+            "Gamique {s} | Mode [C]: {t} | Chunks: {d}/{d} ({d} tiles) | Draws: {d} | Sprites: {d} | [L] Light: {s} | [G] Debug: {s} | [T] 100k: {s}",
             .{
+                gq.core.engine_version.string,
                 app.r2d.camera.mode,
                 cull_stats.visible_chunks,
                 cull_stats.total_chunks,

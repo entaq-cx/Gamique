@@ -34,6 +34,7 @@ test {
     _ = dep_graph;
     _ = loader;
     _ = hot_reload;
+    _ = server;
 }
 
 test "AssetServer streams files on worker threads with deduplication and generational safety" {
@@ -177,4 +178,141 @@ test "AssetServer memory assets and synchronous mode (worker_count = 0)" {
     try std.testing.expect(srv.isReady(h.raw()));
     try std.testing.expectEqual(@as(i32, 42), srv.get(Custom, h).?.value);
     srv.release(h.raw());
+}
+
+test "AssetServer.loadFromMemory cleans up owned values on duplicate paths and OOM" {
+    const OwnedMem = struct {
+        buf: []u8,
+        pub fn deinit(gpa: std.mem.Allocator, self: *@This()) void {
+            gpa.free(self.buf);
+            self.buf = &.{};
+        }
+    };
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    const fgpa = failing.allocator();
+
+    var srv = try AssetServer.init(fgpa, std.testing.io, .{ .worker_count = 0 });
+    defer srv.deinit();
+
+    // 1. Duplicate virtual_path frees the incoming value cleanly without leaking.
+    const h1 = try srv.loadFromMemory(OwnedMem, "mem://dup", .{ .buf = try fgpa.dupe(u8, "first") });
+    const h2 = try srv.loadFromMemory(OwnedMem, "mem://dup", .{ .buf = try fgpa.dupe(u8, "second") });
+    try std.testing.expect(h1.eql(h2));
+    try std.testing.expectEqualStrings("first", srv.get(OwnedMem, h1).?.buf);
+    srv.release(h2.raw());
+    srv.release(h1.raw());
+
+    // 2. Exhaustive OOM injection across dupe / create / insert / path_map.put never leaks `value.buf`.
+    var step: usize = 0;
+    var saw_oom = false;
+    while (true) : (step += 1) {
+        const owned_val: OwnedMem = .{ .buf = try fgpa.dupe(u8, "oom-payload") };
+
+        failing.fail_index = failing.alloc_index + step;
+        if (srv.loadFromMemory(OwnedMem, "mem://oom", owned_val)) |h_ok| {
+            failing.fail_index = std.math.maxInt(usize);
+            srv.release(h_ok.raw());
+            break;
+        } else |err| {
+            failing.fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "AssetServer refcounts auto-loaded and manual dependencies uniformly" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const parent_path = ".zig-cache/tmp_rc_parent.manifest";
+    const child_path = ".zig-cache/tmp_rc_child.bin";
+    const manual_path = ".zig-cache/tmp_rc_manual.txt";
+    defer std.Io.Dir.cwd().deleteFile(io, parent_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, child_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, manual_path) catch {};
+
+    try core.compat.writeFileAll(io, child_path, "child-bytes");
+    try core.compat.writeFileAll(io, manual_path, "manual-text");
+    try core.compat.writeFileAll(io, parent_path, "role=bundle\ndep=.zig-cache/tmp_rc_child.bin\n");
+
+    var srv = try AssetServer.init(std.testing.allocator, io, .{ .worker_count = 0 });
+    defer srv.deinit();
+
+    // 1. Auto-loaded child is freed when parent is released.
+    const hp = try srv.load(ManifestAsset, parent_path);
+    try srv.waitAll(2_000_000_000);
+    try std.testing.expect(srv.isReady(hp.raw()));
+    try std.testing.expectEqual(@as(usize, 2), srv.stats().total_slots);
+
+    srv.release(hp.raw());
+    try std.testing.expectEqual(@as(usize, 0), srv.stats().total_slots);
+
+    // 2. Pre-loaded dependency survives releasing user handle while parent depends on it,
+    // then frees once parent is released.
+    const hm = try srv.load(TextAsset, manual_path);
+    const hp2 = try srv.load(ManifestAsset, parent_path);
+    try srv.addDependency(hp2.raw(), hm.raw());
+    try srv.waitAll(2_000_000_000);
+
+    srv.release(hm.raw());
+    try std.testing.expect(srv.isReady(hm.raw())); // still kept alive by hp2 -> hm edge
+
+    // Removing discovered dep from manifest on reload releases auto-loaded child immediately,
+    // while keeping the manual hp2 -> hm dependency alive until hp2 is released.
+    try core.compat.writeFileAll(io, parent_path, "role=bundle\n");
+    try srv.forceReload(hp2.raw());
+    try srv.waitAll(2_000_000_000);
+    try std.testing.expectEqual(@as(usize, 2), srv.stats().total_slots);
+    try std.testing.expect(srv.isReady(hm.raw()));
+
+    srv.release(hp2.raw());
+    try std.testing.expectEqual(@as(usize, 0), srv.stats().total_slots);
+}
+
+test "AssetServer preserves valid payload and emits failed hook when hot-reload introduces a dependency cycle" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const path_a = ".zig-cache/tmp_cycle_a.manifest";
+    const path_b = ".zig-cache/tmp_cycle_b.manifest";
+    defer std.Io.Dir.cwd().deleteFile(io, path_a) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path_b) catch {};
+
+    try core.compat.writeFileAll(io, path_b, "name=b\n");
+    try core.compat.writeFileAll(io, path_a, "name=a\ndep=.zig-cache/tmp_cycle_b.manifest\n");
+
+    var srv = try AssetServer.init(std.testing.allocator, io, .{ .worker_count = 0 });
+    defer srv.deinit();
+
+    const hb = try srv.load(ManifestAsset, path_b);
+    const ha = try srv.load(ManifestAsset, path_a);
+    try srv.waitAll(2_000_000_000);
+    try std.testing.expect(srv.isReady(ha.raw()));
+    try std.testing.expect(srv.isReady(hb.raw()));
+
+    const HookState = struct {
+        saw_failed: bool = false,
+        fn onEvent(ev: HotReloadEvent, ctx: ?*anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (ev.kind == .failed) st.saw_failed = true;
+        }
+    };
+    var hooks: HookState = .{};
+    try srv.addHotReloadHook(.{ .ctx = &hooks, .callback = HookState.onEvent });
+
+    // Hot-reload B to depend on A (creating A -> B -> A cycle).
+    try core.compat.writeFileAll(io, path_b, "name=b-cyclic\ndep=.zig-cache/tmp_cycle_a.manifest\n");
+    try srv.forceReload(hb.raw());
+    try srv.waitAll(2_000_000_000);
+
+    try std.testing.expect(hooks.saw_failed);
+    try std.testing.expectEqual(AssetState.ready, srv.state(hb.raw()));
+    try std.testing.expectEqualStrings("b", srv.get(ManifestAsset, hb).?.get("name").?);
+    try std.testing.expectEqual(error.CyclicDependency, srv.lastError(hb.raw()).?);
+
+    srv.release(ha.raw());
+    srv.release(hb.raw());
 }

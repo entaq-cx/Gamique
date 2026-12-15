@@ -49,6 +49,7 @@ const CharacterData = struct {
 pub const BuiltinWorld = struct {
     gpa: Allocator,
     gravity: Vec3,
+    collision_steps: u32,
     bodies: core.HandlePool(types.BodyTag, BodyState) = .{},
     characters: core.HandlePool(types.CharacterTag, CharacterData) = .{},
     step_count: u64 = 0,
@@ -57,6 +58,7 @@ pub const BuiltinWorld = struct {
         return .{
             .gpa = gpa,
             .gravity = config.gravity,
+            .collision_steps = @max(config.collision_steps, 1),
         };
     }
 
@@ -68,7 +70,7 @@ pub const BuiltinWorld = struct {
     pub fn step(self: *BuiltinWorld, dt: f32) void {
         if (dt <= 0.0) return;
 
-        const sub_steps: usize = 2;
+        const sub_steps: usize = @intCast(self.collision_steps);
         const sub_dt = dt / @as(f32, @floatFromInt(sub_steps));
 
         for (0..sub_steps) |_| {
@@ -79,9 +81,21 @@ pub const BuiltinWorld = struct {
                     const acc = self.gravity.scale(b.gravity_factor).add(b.force.scale(b.inv_mass));
                     b.linear_velocity = b.linear_velocity.add(acc.scale(sub_dt));
                     b.linear_velocity = b.linear_velocity.scale(@max(0.0, 1.0 - b.linear_damping * sub_dt));
+                    b.angular_velocity = b.angular_velocity.scale(@max(0.0, 1.0 - b.angular_damping * sub_dt));
                 }
                 if (b.motion_type != .static) {
                     b.position = b.position.add(b.linear_velocity.scale(sub_dt));
+                    if (b.angular_velocity.lengthSq() > 1e-12) {
+                        const wq = Quat.init(b.angular_velocity.x, b.angular_velocity.y, b.angular_velocity.z, 0.0);
+                        const dq = wq.mul(b.rotation);
+                        const half_dt = 0.5 * sub_dt;
+                        b.rotation = Quat.init(
+                            b.rotation.x + dq.x * half_dt,
+                            b.rotation.y + dq.y * half_dt,
+                            b.rotation.z + dq.z * half_dt,
+                            b.rotation.w + dq.w * half_dt,
+                        ).normalize();
+                    }
                 }
             }
 
@@ -115,7 +129,7 @@ pub const BuiltinWorld = struct {
             .shape = desc.shape,
             .motion_type = desc.motion_type,
             .position = desc.position,
-            .rotation = desc.rotation,
+            .rotation = desc.rotation.normalize(),
             .linear_velocity = desc.linear_velocity,
             .angular_velocity = desc.angular_velocity,
             .friction = desc.friction,
@@ -153,7 +167,7 @@ pub const BuiltinWorld = struct {
     pub fn setTransform(self: *BuiltinWorld, handle: types.BodyHandle, pos: Vec3, rot: Quat) void {
         const b = self.bodies.get(handle) orelse return;
         b.position = pos;
-        b.rotation = rot;
+        b.rotation = rot.normalize();
     }
 
     pub fn getLinearVelocity(self: *const BuiltinWorld, handle: types.BodyHandle) ?Vec3 {
@@ -200,7 +214,7 @@ pub const BuiltinWorld = struct {
     pub fn createCharacter(self: *BuiltinWorld, desc: types.CharacterDesc) !types.CharacterHandle {
         return try self.characters.insert(self.gpa, .{
             .position = desc.position,
-            .rotation = desc.rotation,
+            .rotation = desc.rotation.normalize(),
             .capsule_half_height = desc.capsule_half_height,
             .capsule_radius = desc.capsule_radius,
             .max_slope_cos = @cos(desc.max_slope_angle_rad),
@@ -255,7 +269,7 @@ pub const BuiltinWorld = struct {
 
                 // Try stair step-up if collision is near foot and <= step_up_height
                 const step_diff = b_box.max.y - next_pos.y;
-                if (step_diff > 0.0 and step_diff <= ch.step_up_height and (ox < r or oz < r)) {
+                if (b.shape != .sphere and step_diff > 0.0 and step_diff <= ch.step_up_height and (ox < r or oz < r)) {
                     next_pos.y = b_box.max.y;
                     ground_state = .on_ground;
                     ground_normal = Vec3.up;
@@ -266,14 +280,36 @@ pub const BuiltinWorld = struct {
 
                 const c_center = c_min.add(c_max).scale(0.5);
                 const b_center = b_box.center();
+                if (b.shape == .sphere) {
+                    const seg_y = std.math.clamp(b.position.y, next_pos.y + r, next_pos.y + total_h - r);
+                    const closest = Vec3.init(next_pos.x, seg_y, next_pos.z);
+                    const delta = closest.sub(b.position);
+                    const dist = delta.length();
+                    const sum_r = r + b.shape.sphere.radius;
+                    if (dist < sum_r) {
+                        const n = if (dist > 1e-6) delta.scale(1.0 / dist) else Vec3.up;
+                        next_pos = next_pos.add(n.scale(sum_r - dist));
+                        if (n.y >= ch.max_slope_cos) {
+                            const vn = ch.linear_velocity.dot(n);
+                            if (vn < 0.0) ch.linear_velocity = ch.linear_velocity.sub(n.scale(vn));
+                        }
+                        if (n.y > 0.0) {
+                            ground_normal = n;
+                            ground_vel = b.linear_velocity;
+                            ground_body = b.handle;
+                            ground_state = if (n.y >= ch.max_slope_cos) .on_ground else .on_steep_ground;
+                        }
+                    }
+                    continue;
+                }
                 if (oy <= ox and oy <= oz) {
                     if (c_center.y >= b_center.y) {
                         next_pos.y += oy;
                         if (ch.linear_velocity.y < 0.0) ch.linear_velocity.y = 0.0;
-                        ground_state = .on_ground;
                         ground_normal = Vec3.up;
                         ground_vel = b.linear_velocity;
                         ground_body = b.handle;
+                        ground_state = if (ground_normal.y >= ch.max_slope_cos) .on_ground else .on_steep_ground;
                     } else {
                         next_pos.y -= oy;
                         if (ch.linear_velocity.y > 0.0) ch.linear_velocity.y = 0.0;
@@ -295,7 +331,7 @@ pub const BuiltinWorld = struct {
             var best_y: ?f32 = null;
             var best_b: ?BodyState = null;
             for (self.bodies.slots.items) |slot| {
-                if (!slot.occupied or slot.value.is_sensor) continue;
+                if (!slot.occupied or slot.value.is_sensor or slot.value.shape == .sphere) continue;
                 const b = slot.value;
                 const b_box = bodyAabb(b);
                 if (next_pos.x + r > b_box.min.x and next_pos.x - r < b_box.max.x and
@@ -469,19 +505,42 @@ pub const BuiltinWorld = struct {
                 const imp = n.scale(jn);
                 ba.linear_velocity = ba.linear_velocity.sub(imp.scale(ba.inv_mass));
                 bb.linear_velocity = bb.linear_velocity.add(imp.scale(bb.inv_mass));
+
+                // Coulomb friction
+                const rv2 = bb.linear_velocity.sub(ba.linear_velocity);
+                const tang_raw = rv2.sub(n.scale(rv2.dot(n)));
+                const tang_len = tang_raw.length();
+                if (tang_len > 1e-5) {
+                    const tang = tang_raw.scale(1.0 / tang_len);
+                    const mu = @sqrt(@max(ba.friction, 0.0) * @max(bb.friction, 0.0));
+                    var jt = -rv2.dot(tang) / inv_sum;
+                    const max_f = jn * mu;
+                    jt = std.math.clamp(jt, -max_f, max_f);
+                    const f_imp = tang.scale(jt);
+                    ba.linear_velocity = ba.linear_velocity.sub(f_imp.scale(ba.inv_mass));
+                    bb.linear_velocity = bb.linear_velocity.add(f_imp.scale(bb.inv_mass));
+                }
             }
         }
     }
 };
 
 fn bodyAabb(b: BodyState) Aabb {
-    const ext = switch (b.shape) {
+    const local_ext = switch (b.shape) {
         .box => |bx| bx.half_extents,
-        .sphere => |s| Vec3.splat(s.radius),
+        .sphere => |s| return Aabb.fromCenterExtents(b.position, Vec3.splat(s.radius)),
         .capsule => |cap| Vec3.init(cap.radius, cap.half_height + cap.radius, cap.radius),
         .cylinder => |cyl| Vec3.init(cyl.radius, cyl.half_height, cyl.radius),
     };
-    return Aabb.fromCenterExtents(b.position, ext);
+    const ax = b.rotation.rotateVec3(Vec3.unit_x);
+    const ay = b.rotation.rotateVec3(Vec3.unit_y);
+    const az = b.rotation.rotateVec3(Vec3.unit_z);
+    const world_ext = Vec3.init(
+        @abs(ax.x) * local_ext.x + @abs(ay.x) * local_ext.y + @abs(az.x) * local_ext.z,
+        @abs(ax.y) * local_ext.x + @abs(ay.y) * local_ext.y + @abs(az.y) * local_ext.z,
+        @abs(ax.z) * local_ext.x + @abs(ay.z) * local_ext.y + @abs(az.z) * local_ext.z,
+    );
+    return Aabb.fromCenterExtents(b.position, world_ext);
 }
 
 fn raycastBody(b: BodyState, origin: Vec3, dir: Vec3) ?types.RayCastHit3D {

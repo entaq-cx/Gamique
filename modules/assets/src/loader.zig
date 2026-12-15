@@ -30,6 +30,7 @@ pub const LoaderVTable = struct {
     ctx: ?*anyopaque = null,
     loadFn: *const fn (ctx: ?*anyopaque, load_ctx: *LoadContext) anyerror!*anyopaque,
     destroyFn: *const fn (gpa: Allocator, ptr: *anyopaque) void,
+    deinitInPlaceFn: ?*const fn (gpa: Allocator, ptr: *anyopaque) void = null,
 };
 
 /// Generates a type-safe `LoaderVTable` for any Zig struct `T`.
@@ -55,6 +56,11 @@ pub fn TypedLoader(comptime T: type) type {
                     deinitTypedFn(gpa, typed_ptr);
                     gpa.destroy(typed_ptr);
                 }
+
+                fn deinitInPlaceOpaque(gpa: Allocator, raw_ptr: *anyopaque) void {
+                    const typed_ptr: *T = @ptrCast(@alignCast(raw_ptr));
+                    deinitTypedFn(gpa, typed_ptr);
+                }
             };
 
             return .{
@@ -64,6 +70,7 @@ pub fn TypedLoader(comptime T: type) type {
                 .ctx = ctx,
                 .loadFn = Adapter.loadOpaque,
                 .destroyFn = Adapter.destroyOpaque,
+                .deinitInPlaceFn = Adapter.deinitInPlaceOpaque,
             };
         }
     };
@@ -170,6 +177,7 @@ pub const ManifestAsset = struct {
                 if (v.len > 0) {
                     try ctx.addDependencyPath(v);
                     const owned_dep = try ctx.gpa.dupe(u8, v);
+                    errdefer ctx.gpa.free(owned_dep);
                     try deps.append(ctx.gpa, owned_dep);
                 }
             } else {

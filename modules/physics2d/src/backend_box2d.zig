@@ -239,7 +239,7 @@ pub const Box2DWorld = struct {
         });
         errdefer _ = self.bodies.remove(self.gpa, handle);
 
-        bdef.userData = @ptrFromInt(handle.toU64());
+        bdef.userData = bodyHandleToUserData(handle);
         const b2_id = c.b2CreateBody(self.world_id, &bdef);
         if (!c.b2Body_IsValid(b2_id)) return error.BodyCreationFailed;
         self.bodies.get(handle).?.b2_id = b2_id;
@@ -271,7 +271,7 @@ pub const Box2DWorld = struct {
         var sdef = c.b2DefaultShapeDef();
         sdef.material.friction = desc.material.friction;
         sdef.material.restitution = desc.material.restitution;
-        sdef.density = desc.material.density;
+        sdef.density = if (desc.is_sensor) 0.0 else desc.material.density;
         sdef.filter = .{
             .categoryBits = desc.filter.category_bits,
             .maskBits = desc.filter.mask_bits,
@@ -287,7 +287,7 @@ pub const Box2DWorld = struct {
             .user_data = desc.user_data,
         });
         errdefer _ = self.shapes.remove(self.gpa, handle);
-        sdef.userData = @ptrFromInt(handle.toU64());
+        sdef.userData = shapeHandleToUserData(handle);
 
         const b2_shape: c.ShapeId = switch (desc.geometry) {
             .circle => |cir| blk: {
@@ -415,6 +415,7 @@ pub const Box2DWorld = struct {
         };
 
         if (!c.b2Joint_IsValid(b2_joint)) return error.JointCreationFailed;
+        errdefer c.b2DestroyJoint(b2_joint);
         return try self.joints.insert(self.gpa, .{
             .b2_id = b2_joint,
             .body_a = pair[0],
@@ -530,6 +531,7 @@ pub const Box2DWorld = struct {
             world: *const Box2DWorld,
             gpa: Allocator,
             hits: std.ArrayList(types.RayCastHit2D) = .empty,
+            failed_oom: bool = false,
         };
         var ctx: Ctx = .{ .world = self, .gpa = gpa };
         errdefer ctx.hits.deinit(gpa);
@@ -547,7 +549,10 @@ pub const Box2DWorld = struct {
                     .normal = fromB2Vec(normal),
                     .fraction = fraction,
                     .user_data = ud,
-                }) catch return 0.0;
+                }) catch {
+                    st.failed_oom = true;
+                    return 0.0;
+                };
                 return 1.0;
             }
         }.fcn;
@@ -555,6 +560,7 @@ pub const Box2DWorld = struct {
         var qf = c.b2DefaultQueryFilter();
         qf.maskBits = mask_bits;
         _ = c.b2World_CastRay(self.world_id, toB2Vec(origin), toB2Vec(translation), qf, cb, &ctx);
+        if (ctx.failed_oom) return error.OutOfMemory;
 
         std.mem.sort(types.RayCastHit2D, ctx.hits.items, {}, struct {
             fn lessThan(_: void, a: types.RayCastHit2D, b: types.RayCastHit2D) bool {
@@ -575,6 +581,7 @@ pub const Box2DWorld = struct {
             world: *const Box2DWorld,
             gpa: Allocator,
             hits: std.ArrayList(types.OverlapHit2D) = .empty,
+            failed_oom: bool = false,
         };
         var ctx: Ctx = .{ .world = self, .gpa = gpa };
         errdefer ctx.hits.deinit(gpa);
@@ -589,7 +596,10 @@ pub const Box2DWorld = struct {
                     .shape = sh,
                     .body = bh,
                     .user_data = ud,
-                }) catch return false;
+                }) catch {
+                    st.failed_oom = true;
+                    return false;
+                };
                 return true;
             }
         }.fcn;
@@ -600,6 +610,7 @@ pub const Box2DWorld = struct {
             .lowerBound = toB2Vec(lower),
             .upperBound = toB2Vec(upper),
         }, qf, cb, &ctx);
+        if (ctx.failed_oom) return error.OutOfMemory;
 
         return ctx.hits.toOwnedSlice(gpa);
     }
@@ -615,6 +626,7 @@ pub const Box2DWorld = struct {
             gpa: Allocator,
             pt: c.Vec2,
             hits: std.ArrayList(types.OverlapHit2D) = .empty,
+            failed_oom: bool = false,
         };
         var ctx: Ctx = .{ .world = self, .gpa = gpa, .pt = toB2Vec(point) };
         errdefer ctx.hits.deinit(gpa);
@@ -630,7 +642,10 @@ pub const Box2DWorld = struct {
                     .shape = sh,
                     .body = bh,
                     .user_data = ud,
-                }) catch return false;
+                }) catch {
+                    st.failed_oom = true;
+                    return false;
+                };
                 return true;
             }
         }.fcn;
@@ -642,6 +657,7 @@ pub const Box2DWorld = struct {
             .lowerBound = .{ .x = point.x - eps, .y = point.y - eps },
             .upperBound = .{ .x = point.x + eps, .y = point.y + eps },
         }, qf, cb, &ctx);
+        if (ctx.failed_oom) return error.OutOfMemory;
 
         return ctx.hits.toOwnedSlice(gpa);
     }
@@ -736,18 +752,46 @@ pub const Box2DWorld = struct {
         };
     }
 
+    inline fn bodyHandleToUserData(handle: types.BodyHandle) ?*anyopaque {
+        if (@sizeOf(usize) >= @sizeOf(u64)) {
+            return @ptrFromInt(@as(usize, @intCast(handle.toU64())));
+        }
+        return @ptrFromInt(@as(usize, handle.index) + 1);
+    }
+
+    inline fn shapeHandleToUserData(handle: types.ShapeHandle) ?*anyopaque {
+        if (@sizeOf(usize) >= @sizeOf(u64)) {
+            return @ptrFromInt(@as(usize, @intCast(handle.toU64())));
+        }
+        return @ptrFromInt(@as(usize, handle.index) + 1);
+    }
+
     fn bodyFromB2(self: *const Box2DWorld, b2_id: c.BodyId) types.BodyHandle {
-        _ = self;
         if (!c.b2Body_IsValid(b2_id)) return .invalid;
         const ud = c.b2Body_GetUserData(b2_id) orelse return .invalid;
-        return types.BodyHandle.fromU64(@intFromPtr(ud));
+        if (comptime @sizeOf(usize) >= @sizeOf(u64)) {
+            return types.BodyHandle.fromU64(@intFromPtr(ud));
+        } else {
+            const idx: usize = @intFromPtr(ud) - 1;
+            if (idx >= self.bodies.slots.items.len) return .invalid;
+            const slot = self.bodies.slots.items[idx];
+            if (!slot.occupied) return .invalid;
+            return .{ .index = @intCast(idx), .generation = slot.generation };
+        }
     }
 
     fn shapeFromB2(self: *const Box2DWorld, b2_id: c.ShapeId) types.ShapeHandle {
-        _ = self;
         if (!c.b2Shape_IsValid(b2_id)) return .invalid;
         const ud = c.b2Shape_GetUserData(b2_id) orelse return .invalid;
-        return types.ShapeHandle.fromU64(@intFromPtr(ud));
+        if (comptime @sizeOf(usize) >= @sizeOf(u64)) {
+            return types.ShapeHandle.fromU64(@intFromPtr(ud));
+        } else {
+            const idx: usize = @intFromPtr(ud) - 1;
+            if (idx >= self.shapes.slots.items.len) return .invalid;
+            const slot = self.shapes.slots.items[idx];
+            if (!slot.occupied) return .invalid;
+            return .{ .index = @intCast(idx), .generation = slot.generation };
+        }
     }
 
     inline fn toB2Vec(v: Vec2) c.Vec2 {

@@ -332,6 +332,8 @@ fn buildModuleGraph(
         .{ .ident = "ibl_prefilter_comp", .path = "shaders/compiled/ibl_prefilter.comp.json" },
         .{ .ident = "pbr_shadow_vert", .path = "shaders/compiled/pbr_shadow.vert.json" },
         .{ .ident = "pbr_shadow_frag", .path = "shaders/compiled/pbr_shadow.frag.json" },
+        .{ .ident = "pbr_shadow_mask_vert", .path = "shaders/compiled/pbr_shadow_mask.vert.json" },
+        .{ .ident = "pbr_shadow_mask_frag", .path = "shaders/compiled/pbr_shadow_mask.frag.json" },
         .{ .ident = "pbr_mesh_vert", .path = "shaders/compiled/pbr_mesh.vert.json" },
         .{ .ident = "pbr_mesh_frag", .path = "shaders/compiled/pbr_mesh.frag.json" },
         .{ .ident = "skybox_vert", .path = "shaders/compiled/skybox.vert.json" },
@@ -400,6 +402,41 @@ fn anyFileExists(b: *std.Build, p: []const u8) bool {
     return true;
 }
 
+fn compareVersionedNames(a: []const u8, b: []const u8) std.math.Order {
+    var ia: usize = 0;
+    var ib: usize = 0;
+    while (ia < a.len and ib < b.len) {
+        const da = std.ascii.isDigit(a[ia]);
+        const db = std.ascii.isDigit(b[ib]);
+        if (da and db) {
+            var ea = ia;
+            while (ea < a.len and std.ascii.isDigit(a[ea])) : (ea += 1) {}
+            var eb = ib;
+            while (eb < b.len and std.ascii.isDigit(b[eb])) : (eb += 1) {}
+
+            var za = ia;
+            while (za < ea and a[za] == '0') : (za += 1) {}
+            var zb = ib;
+            while (zb < eb and b[zb] == '0') : (zb += 1) {}
+
+            const na = a[za..ea];
+            const nb = b[zb..eb];
+            if (na.len != nb.len) return std.math.order(na.len, nb.len);
+            const ord = std.mem.order(u8, na, nb);
+            if (ord != .eq) return ord;
+
+            if (ea - ia != eb - ib) return std.math.order(ea - ia, eb - ib);
+            ia = ea;
+            ib = eb;
+        } else {
+            if (a[ia] != b[ib]) return std.math.order(a[ia], b[ib]);
+            ia += 1;
+            ib += 1;
+        }
+    }
+    return std.math.order(a.len, b.len);
+}
+
 fn detectThirdPartyDir(
     b: *std.Build,
     dir_prefix: []const u8,
@@ -425,7 +462,7 @@ fn detectThirdPartyDir(
         }
         const sentinel = b.pathJoin(full_parts[0 .. sentinel_parts.len + 1]);
         if (rootFileExists(b, sentinel)) {
-            if (best_name == null or std.mem.order(u8, dir_name, best_name.?) == .gt) {
+            if (best_name == null or compareVersionedNames(dir_name, best_name.?) == .gt) {
                 best_name = dir_name;
                 best_path = cand;
             }
@@ -477,7 +514,7 @@ fn detectSdl3Prefix(
             }
         }
         if (candidate_prefix) |cand| {
-            if (best_dir_name == null or std.mem.order(u8, dir_name, best_dir_name.?) == .gt) {
+            if (best_dir_name == null or compareVersionedNames(dir_name, best_dir_name.?) == .gt) {
                 best_dir_name = dir_name;
                 best_prefix = cand;
             }
@@ -525,7 +562,7 @@ fn detectShadercross(b: *std.Build) ?[]const u8 {
                 break;
             }
         }
-        if (score > best_score or (score == best_score and (best_dir_name == null or std.mem.order(u8, dir_name, best_dir_name.?) == .gt))) {
+        if (score > best_score or (score == best_score and (best_dir_name == null or compareVersionedNames(dir_name, best_dir_name.?) == .gt))) {
             best_score = score;
             best_dir_name = dir_name;
             best_exe = rel_exe;
@@ -851,6 +888,19 @@ pub fn build(b: *std.Build) void {
         .jolt => .jolt,
     };
 
+    if (physics2d_backend == .box2d and !has_box2d_sources) {
+        std.debug.panic(
+            "Explicitly requested -Dphysics2d=box2d, but Box2D v3 sources were not found (expected include/box2d/box2d.h under {s}). Run scripts/fetch_deps.ps1, pass -Dbox2d-prefix=<path>, or use -Dphysics2d=builtin.",
+            .{resolved_box2d_prefix orelse "third_party/box2d-*"},
+        );
+    }
+    if (physics3d_backend == .jolt and !has_jolt_sources) {
+        std.debug.panic(
+            "Explicitly requested -Dphysics3d=jolt, but JoltPhysics sources were not found (expected Jolt/Jolt.h under {s}). Run scripts/fetch_deps.ps1, pass -Djolt-prefix=<path>, or use -Dphysics3d=builtin.",
+            .{resolved_jolt_prefix orelse "third_party/JoltPhysics-*"},
+        );
+    }
+
     const box2d_lib: ?*std.Build.Step.Compile = if (has_box2d_sources)
         buildBox2dLib(b, target, optimize, resolved_box2d_prefix.?)
     else
@@ -924,6 +974,8 @@ pub fn build(b: *std.Build) void {
         .{ .src = "shaders/src/ibl_prefilter.comp.hlsl", .stem = "ibl_prefilter.comp", .stage = "compute" },
         .{ .src = "shaders/src/pbr_shadow.vert.hlsl", .stem = "pbr_shadow.vert", .stage = "vertex" },
         .{ .src = "shaders/src/pbr_shadow.frag.hlsl", .stem = "pbr_shadow.frag", .stage = "fragment" },
+        .{ .src = "shaders/src/pbr_shadow_mask.vert.hlsl", .stem = "pbr_shadow_mask.vert", .stage = "vertex" },
+        .{ .src = "shaders/src/pbr_shadow_mask.frag.hlsl", .stem = "pbr_shadow_mask.frag", .stage = "fragment" },
         .{ .src = "shaders/src/pbr_mesh.vert.hlsl", .stem = "pbr_mesh.vert", .stage = "vertex" },
         .{ .src = "shaders/src/pbr_mesh.frag.hlsl", .stem = "pbr_mesh.frag", .stage = "fragment" },
         .{ .src = "shaders/src/skybox.vert.hlsl", .stem = "skybox.vert", .stage = "vertex" },
@@ -1267,7 +1319,7 @@ pub fn build(b: *std.Build) void {
     const run_sandbox = b.addRunArtifact(sandbox_exe);
     run_sandbox.step.dependOn(&install_sandbox.step);
     run_sandbox.addPassthruArgs();
-    if (rhi_backend == .sdl3) {
+    if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
         linkSdl3(b, sandbox_exe, run_sandbox, resolved_sdl3_prefix, install_sdl3_dll);
     }
     const sandbox_step = b.step("run-sandbox", "Build and launch the unified 2D/3D SDL3 GPU sandbox");
@@ -1295,7 +1347,7 @@ pub fn build(b: *std.Build) void {
     const run_pbr_sandbox = b.addRunArtifact(pbr_sandbox_exe);
     run_pbr_sandbox.step.dependOn(&install_pbr_sandbox.step);
     run_pbr_sandbox.addPassthruArgs();
-    if (rhi_backend == .sdl3) {
+    if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
         linkSdl3(b, pbr_sandbox_exe, run_pbr_sandbox, resolved_sdl3_prefix, install_sdl3_dll);
     }
     const pbr_sandbox_step = b.step("run-04-pbr", "Build and launch the Milestone 0.4 PBR & GPU-Driven sandbox");
@@ -1323,7 +1375,7 @@ pub fn build(b: *std.Build) void {
     const run_suite = b.addRunArtifact(suite_exe);
     run_suite.step.dependOn(&install_suite.step);
     run_suite.addPassthruArgs();
-    if (rhi_backend == .sdl3) {
+    if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
         linkSdl3(b, suite_exe, run_suite, resolved_sdl3_prefix, install_sdl3_dll);
     }
     const suite_step = b.step("run-2d-suite", "Build and launch the Milestone 0.3 2D rendering suite showcase");

@@ -96,7 +96,7 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
     defer frame_arena.deinit();
 
     var win = try gq.platform.Window.init(.{
-        .title = "Gamique 0.4.0 — PBR + IBL + Clustered+ + CSM Shadows + GPU Indirect",
+        .title = "Gamique " ++ gq.core.engine_version.string ++ " — PBR + IBL + Clustered+ + CSM Shadows + GPU Indirect",
         .width = 1280,
         .height = 720,
         .resizable = true,
@@ -138,13 +138,21 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
     // Optional GPU compute IBL bake (uploads env_cube first, then runs all 3 compute shaders)
     if (cli.gpu_ibl) {
         var up_cmd = try dev.beginCommandBuffer();
-        var cp = try dev.beginCopyPass(&up_cmd);
-        try pbr.ibl.uploadIfDirty(&cp);
-        cp.end();
+        var up_finalized = false;
+        errdefer if (!up_finalized) dev.cancel(&up_cmd);
+        {
+            var cp = try dev.beginCopyPass(&up_cmd);
+            defer cp.end();
+            try pbr.ibl.uploadIfDirty(&cp);
+        }
+        up_finalized = true;
         try dev.submit(&up_cmd);
 
         var ibl_cmd = try dev.beginCommandBuffer();
+        var ibl_finalized = false;
+        errdefer if (!ibl_finalized) dev.cancel(&ibl_cmd);
         try pbr.ibl.bakeOnGpu(&dev, &ibl_cmd, shaders.ibl_compute_bundle);
+        ibl_finalized = true;
         try dev.submit(&ibl_cmd);
         dev.waitIdle();
     }
@@ -426,8 +434,9 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
             const gpu_ms = @as(f64, @floatFromInt(gp_timing.last_gpu_frame_ns)) / 1_000_000.0;
             const hud_text = std.fmt.bufPrint(
                 &hud_buf,
-                "Gamique 0.4 PBR | obj={d} cull={d} batch={d} | lights={d} | atlas={d} | gpu={d:.2}ms | [C]Cull:{s} [F]Shad:{s} [L]128L:{s}",
+                "Gamique {s} PBR | obj={d} cull={d} batch={d} | lights={d} | atlas={d} | gpu={d:.2}ms | [C]Cull:{s} [F]Shad:{s} [L]128L:{s}",
                 .{
+                    gq.core.engine_version.string,
                     gpu_stats.submitted_opaque,
                     gpu_stats.cpu_culled_opaque,
                     gpu_stats.indirect_batches,
@@ -438,7 +447,7 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
                     if (pbr.shadows_enabled) "ON" else "OFF",
                     if (many_lights) "ON" else "OFF",
                 },
-            ) catch "Gamique 0.4 PBR";
+            ) catch "Gamique " ++ gq.core.engine_version.string ++ " PBR";
             text.drawText(&hud_font, hud_text, gq.Vec2.init(32, 34), .{
                 .font_size = 15.0,
                 .color = gq.Color.white,

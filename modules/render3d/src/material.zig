@@ -19,6 +19,7 @@ pub const PbrMaterial = struct {
     metallic_factor: f32 = 0.0,
     roughness_factor: f32 = 0.5,
     occlusion_strength: f32 = 1.0,
+    normal_scale: f32 = 1.0,
     emissive_factor: math.Vec3 = math.Vec3.zero,
     alpha_mode: AlphaMode = .opaque_mode,
     alpha_cutoff: f32 = 0.5,
@@ -68,20 +69,27 @@ pub const PbrMaterial = struct {
                 self.uv_offset.x,
                 self.uv_offset.y,
             },
+            .extra_params = .{
+                self.normal_scale,
+                0.0,
+                0.0,
+                0.0,
+            },
         };
     }
 };
 
-/// GPU StructuredBuffer payload matching `GpuMaterial` in `pbr_mesh.frag.hlsl` (64 bytes).
+/// GPU StructuredBuffer payload matching `GpuMaterial` in `pbr_mesh.frag.hlsl` (80 bytes).
 pub const GpuMaterialParams = extern struct {
     base_color: [4]f32 = .{ 1, 1, 1, 1 },
     mr_ao_alpha: [4]f32 = .{ 0, 0.5, 1, 0.5 },
     emissive_flags: [4]f32 = .{ 0, 0, 0, 0 },
     uv_scale_offset: [4]f32 = .{ 1, 1, 0, 0 },
+    extra_params: [4]f32 = .{ 1, 0, 0, 0 },
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuMaterialParams) == 64);
+    std.debug.assert(@sizeOf(GpuMaterialParams) == 80);
 }
 
 test "PbrMaterial packs GPU parameters and flags accurately" {
@@ -89,6 +97,7 @@ test "PbrMaterial packs GPU parameters and flags accurately" {
         .base_color_factor = math.Color.rgba(0.8, 0.4, 0.2, 0.9),
         .metallic_factor = 1.0,
         .roughness_factor = 0.25,
+        .normal_scale = 0.65,
         .alpha_mode = .mask,
         .alpha_cutoff = 0.45,
         .emissive_factor = math.Vec3.init(2.0, 1.0, 0.5),
@@ -97,5 +106,6 @@ test "PbrMaterial packs GPU parameters and flags accurately" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.8), gpu.base_color[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), gpu.mr_ao_alpha[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), gpu.mr_ao_alpha[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), gpu.extra_params[0], 1e-6);
     try std.testing.expectEqual(@as(u32, 1), @as(u32, @bitCast(gpu.emissive_flags[3])));
 }

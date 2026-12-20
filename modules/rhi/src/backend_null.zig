@@ -12,6 +12,7 @@ const types = @import("types.zig");
 const BufferRecord = struct {
     size: u32,
     usage: types.BufferUsage,
+    shadow: ?[]u8 = null,
 };
 
 const TextureRecord = struct {
@@ -23,7 +24,16 @@ const TextureRecord = struct {
     format: types.TextureFormat,
     sample_count: types.SampleCount,
     usage: types.TextureUsage,
+    shadow: ?[]u8 = null,
 };
+
+const ReadbackRecord = struct {
+    data: ?[]u8 = null,
+    status: types.ReadbackStatus = .pending,
+};
+
+pub const max_claimed_windows: usize = 16;
+pub const max_pending_readbacks_per_cmd: usize = 16;
 
 const SamplerRecord = struct {
     min_filter: types.Filter,
@@ -61,10 +71,13 @@ pub const CommandBuffer = struct {
     swapchain_height: u32 = 0,
     submitted: bool = false,
     cancelled: bool = false,
+    pending_readbacks: [max_pending_readbacks_per_cmd]types.ReadbackHandle = @splat(.invalid),
+    pending_readback_count: usize = 0,
 };
 
 pub const CopyPass = struct {
     device: *NullDevice,
+    cmd: *CommandBuffer,
 
     pub fn uploadBuffer(self: *CopyPass, handle: types.BufferHandle, offset: u32, data: []const u8) types.Error!void {
         return self.uploadBufferWithCycle(handle, offset, data, false);
@@ -77,9 +90,12 @@ pub const CopyPass = struct {
         data: []const u8,
         cycle: bool,
     ) types.Error!void {
-        const rec = self.device.buffers.getConst(handle) orelse return types.Error.InvalidHandle;
+        const rec = self.device.buffers.get(handle) orelse return types.Error.InvalidHandle;
         if (data.len == 0) return;
         const size = try types.validateBufferUpload(rec.size, offset, data.len);
+        if (rec.shadow) |sh| {
+            @memcpy(sh[offset .. offset + size], data[0..size]);
+        }
         self.device.counters.upload_bytes += size;
         if (cycle) self.device.cycled_buffer_uploads += 1;
     }
@@ -90,7 +106,7 @@ pub const CopyPass = struct {
         region: types.TextureUploadRegion,
         pixels: []const u8,
     ) types.Error!void {
-        const rec = self.device.textures.getConst(handle) orelse return types.Error.InvalidHandle;
+        const rec = self.device.textures.get(handle) orelse return types.Error.InvalidHandle;
         if (region.width == 0 or region.height == 0) return;
         const expected_bytes = try types.validateTextureUploadLayered(
             rec.width,
@@ -101,8 +117,117 @@ pub const CopyPass = struct {
             region,
             pixels.len,
         );
+        if (region.mip_level == 0 and region.layer == 0) {
+            if (rec.shadow) |sh| {
+                if (rec.format.isCompressed()) {
+                    const bh = rec.format.blockHeight();
+                    const row_bytes = rec.format.rowByteSize(region.width).?;
+                    const tex_stride = rec.format.rowByteSize(rec.width).?;
+                    const block_y0 = region.y / bh;
+                    const block_x0 = region.x / rec.format.blockWidth();
+                    const bpb = rec.format.bytesPerBlock().?;
+                    const block_rows = (region.height + bh - 1) / bh;
+                    for (0..block_rows) |by| {
+                        const dst_off = (@as(usize, block_y0) + by) * tex_stride + @as(usize, block_x0) * bpb;
+                        const src_off = by * row_bytes;
+                        @memcpy(sh[dst_off .. dst_off + row_bytes], pixels[src_off .. src_off + row_bytes]);
+                    }
+                } else if (rec.format.bytesPerPixel()) |bpp| {
+                    const row_bytes = region.width * bpp;
+                    const tex_stride = rec.width * bpp;
+                    for (0..region.height) |ry| {
+                        const dst_off = (@as(usize, region.y) + ry) * tex_stride + @as(usize, region.x) * bpp;
+                        const src_off = ry * row_bytes;
+                        @memcpy(sh[dst_off .. dst_off + row_bytes], pixels[src_off .. src_off + row_bytes]);
+                    }
+                }
+            }
+        }
         self.device.counters.upload_bytes += expected_bytes;
         if (region.cycle) self.device.cycled_texture_uploads += 1;
+    }
+
+    pub fn downloadBuffer(
+        self: *CopyPass,
+        handle: types.BufferHandle,
+        region: types.BufferDownloadRegion,
+    ) types.Error!types.ReadbackHandle {
+        const rec = self.device.buffers.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (self.cmd.pending_readback_count >= max_pending_readbacks_per_cmd) return types.Error.ReadbackFailed;
+        const size = try types.validateBufferDownload(rec.size, region);
+        if (size == 0) return types.Error.ReadbackFailed;
+
+        const copy = self.device.gpa.alloc(u8, size) catch return types.Error.OutOfMemory;
+        errdefer self.device.gpa.free(copy);
+        if (rec.shadow) |sh| {
+            @memcpy(copy, sh[region.offset .. region.offset + size]);
+        } else {
+            @memset(copy, 0);
+        }
+
+        const rh = self.device.readbacks.insert(self.device.gpa, .{
+            .data = copy,
+            .status = .pending,
+        }) catch return types.Error.OutOfMemory;
+        self.cmd.pending_readbacks[self.cmd.pending_readback_count] = rh;
+        self.cmd.pending_readback_count += 1;
+        return rh;
+    }
+
+    pub fn downloadTexture(
+        self: *CopyPass,
+        handle: types.TextureHandle,
+        region: types.TextureDownloadRegion,
+    ) types.Error!types.ReadbackHandle {
+        const rec = self.device.textures.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (self.cmd.pending_readback_count >= max_pending_readbacks_per_cmd) return types.Error.ReadbackFailed;
+        const byte_size = try types.validateTextureDownloadLayered(
+            rec.width,
+            rec.height,
+            rec.layer_count,
+            rec.mip_levels,
+            rec.format,
+            region,
+        );
+        if (byte_size == 0) return types.Error.ReadbackFailed;
+
+        const copy = self.device.gpa.alloc(u8, byte_size) catch return types.Error.OutOfMemory;
+        errdefer self.device.gpa.free(copy);
+        @memset(copy, 0);
+        if (region.mip_level == 0 and region.layer == 0) {
+            if (rec.shadow) |sh| {
+                if (rec.format.isCompressed()) {
+                    const bh = rec.format.blockHeight();
+                    const row_bytes = rec.format.rowByteSize(region.width).?;
+                    const tex_stride = rec.format.rowByteSize(rec.width).?;
+                    const block_y0 = region.y / bh;
+                    const block_x0 = region.x / rec.format.blockWidth();
+                    const bpb = rec.format.bytesPerBlock().?;
+                    const block_rows = (region.height + bh - 1) / bh;
+                    for (0..block_rows) |by| {
+                        const src_off = (@as(usize, block_y0) + by) * tex_stride + @as(usize, block_x0) * bpb;
+                        const dst_off = by * row_bytes;
+                        @memcpy(copy[dst_off .. dst_off + row_bytes], sh[src_off .. src_off + row_bytes]);
+                    }
+                } else if (rec.format.bytesPerPixel()) |bpp| {
+                    const row_bytes = region.width * bpp;
+                    const tex_stride = rec.width * bpp;
+                    for (0..region.height) |ry| {
+                        const src_off = (@as(usize, region.y) + ry) * tex_stride + @as(usize, region.x) * bpp;
+                        const dst_off = ry * row_bytes;
+                        @memcpy(copy[dst_off .. dst_off + row_bytes], sh[src_off .. src_off + row_bytes]);
+                    }
+                }
+            }
+        }
+
+        const rh = self.device.readbacks.insert(self.device.gpa, .{
+            .data = copy,
+            .status = .pending,
+        }) catch return types.Error.OutOfMemory;
+        self.cmd.pending_readbacks[self.cmd.pending_readback_count] = rh;
+        self.cmd.pending_readback_count += 1;
+        return rh;
     }
 
     pub fn end(_: *CopyPass) void {}
@@ -378,6 +503,8 @@ pub const NullDevice = struct {
     shaders: core.HandlePool(types.ShaderHandle.tag_type, ShaderRecord) = .{},
     pipelines: core.HandlePool(types.PipelineHandle.tag_type, PipelineRecord) = .{},
     compute_pipelines: core.HandlePool(types.ComputePipelineHandle.tag_type, ComputePipelineRecord) = .{},
+    readbacks: core.HandlePool(types.ReadbackHandle.tag_type, ReadbackRecord) = .{},
+    claimed_windows: [max_claimed_windows]u32 = @splat(0),
     counters: types.DrawCounters = .{},
     timing_stats: types.GpuTimingStats = .{},
     debug_group_depth: u32 = 0,
@@ -391,11 +518,29 @@ pub const NullDevice = struct {
     fail_next_buffer_create: bool = false,
     fail_pipeline_create_countdown: u32 = 0,
 
-    pub fn init(gpa: Allocator, _: *platform.MockWindow, _: types.DeviceConfig) types.Error!NullDevice {
-        return .{ .gpa = gpa };
+    pub fn init(gpa: Allocator, win: *platform.MockWindow, _: types.DeviceConfig) types.Error!NullDevice {
+        var dev: NullDevice = .{ .gpa = gpa };
+        dev.claimed_windows[0] = win.window_id;
+        return dev;
     }
 
     pub fn deinit(self: *NullDevice) void {
+        for (self.buffers.slots.items) |*slot| {
+            if (slot.occupied) {
+                if (slot.value.shadow) |sh| self.gpa.free(sh);
+            }
+        }
+        for (self.textures.slots.items) |*slot| {
+            if (slot.occupied) {
+                if (slot.value.shadow) |sh| self.gpa.free(sh);
+            }
+        }
+        for (self.readbacks.slots.items) |*slot| {
+            if (slot.occupied) {
+                if (slot.value.data) |d| self.gpa.free(d);
+            }
+        }
+        self.readbacks.deinit(self.gpa);
         self.buffers.deinit(self.gpa);
         self.textures.deinit(self.gpa);
         self.samplers.deinit(self.gpa);
@@ -410,6 +555,48 @@ pub const NullDevice = struct {
 
     pub fn swapchainFormat(_: *const NullDevice) types.TextureFormat {
         return .bgra8_unorm;
+    }
+
+    pub fn swapchainFormatFor(_: *const NullDevice, _: *const platform.MockWindow) types.TextureFormat {
+        return .bgra8_unorm;
+    }
+
+    pub fn isWindowClaimed(self: *const NullDevice, win: *const platform.MockWindow) bool {
+        if (win.window_id == 0) return false;
+        for (self.claimed_windows) |id| {
+            if (id == win.window_id) return true;
+        }
+        return false;
+    }
+
+    pub fn claimWindow(self: *NullDevice, win: *platform.MockWindow) types.Error!void {
+        if (win.window_id == 0) return types.Error.SwapchainClaimFailed;
+        if (self.isWindowClaimed(win)) return;
+        for (&self.claimed_windows) |*slot| {
+            if (slot.* == 0) {
+                slot.* = win.window_id;
+                return;
+            }
+        }
+        return types.Error.SwapchainClaimFailed;
+    }
+
+    pub fn releaseWindow(self: *NullDevice, win: *platform.MockWindow) void {
+        if (win.window_id == 0) return;
+        for (&self.claimed_windows) |*slot| {
+            if (slot.* == win.window_id) {
+                slot.* = 0;
+                return;
+            }
+        }
+    }
+
+    pub fn claimedWindowCount(self: *const NullDevice) usize {
+        var n: usize = 0;
+        for (self.claimed_windows) |slot| {
+            if (slot != 0) n += 1;
+        }
+        return n;
     }
 
     pub fn depthFormat(_: *const NullDevice) types.TextureFormat {
@@ -456,11 +643,19 @@ pub const NullDevice = struct {
             self.fail_next_buffer_create = false;
             return types.Error.ResourceCreationFailed;
         }
-        return self.buffers.insert(self.gpa, .{ .size = desc.size, .usage = desc.usage }) catch types.Error.OutOfMemory;
+        const shadow: ?[]u8 = if (desc.size > 0 and desc.size <= 1024 * 1024) blk: {
+            const s = self.gpa.alloc(u8, desc.size) catch return types.Error.OutOfMemory;
+            @memset(s, 0);
+            break :blk s;
+        } else null;
+        errdefer if (shadow) |s| self.gpa.free(s);
+        return self.buffers.insert(self.gpa, .{ .size = desc.size, .usage = desc.usage, .shadow = shadow }) catch types.Error.OutOfMemory;
     }
 
     pub fn destroyBuffer(self: *NullDevice, handle: types.BufferHandle) void {
-        _ = self.buffers.remove(self.gpa, handle);
+        if (self.buffers.remove(self.gpa, handle)) |rec| {
+            if (rec.shadow) |s| self.gpa.free(s);
+        }
     }
 
     pub fn createTexture(self: *NullDevice, desc: types.TextureDesc) types.Error!types.TextureHandle {
@@ -473,6 +668,15 @@ pub const NullDevice = struct {
         if (desc.texture_type == .cube_array and (desc.layer_count < 6 or (desc.layer_count % 6) != 0)) {
             return types.Error.ResourceCreationFailed;
         }
+        const shadow: ?[]u8 = blk: {
+            if (desc.layer_count != 1 or desc.sample_count != .x1) break :blk null;
+            const total = desc.format.surfaceByteSize(desc.width, desc.height) orelse break :blk null;
+            if (total == 0 or total > 1024 * 1024) break :blk null;
+            const s = self.gpa.alloc(u8, total) catch return types.Error.OutOfMemory;
+            @memset(s, 0);
+            break :blk s;
+        };
+        errdefer if (shadow) |s| self.gpa.free(s);
         return self.textures.insert(self.gpa, .{
             .width = desc.width,
             .height = desc.height,
@@ -482,11 +686,14 @@ pub const NullDevice = struct {
             .format = desc.format,
             .sample_count = desc.sample_count,
             .usage = desc.usage,
+            .shadow = shadow,
         }) catch types.Error.OutOfMemory;
     }
 
     pub fn destroyTexture(self: *NullDevice, handle: types.TextureHandle) void {
-        _ = self.textures.remove(self.gpa, handle);
+        if (self.textures.remove(self.gpa, handle)) |rec| {
+            if (rec.shadow) |s| self.gpa.free(s);
+        }
     }
 
     pub fn createSampler(self: *NullDevice, desc: types.SamplerDesc) types.Error!types.SamplerHandle {
@@ -501,7 +708,7 @@ pub const NullDevice = struct {
     }
 
     pub fn createShader(self: *NullDevice, desc: types.ShaderDesc) types.Error!types.ShaderHandle {
-        const code = desc.spirv orelse desc.dxil orelse desc.msl orelse return types.Error.UnsupportedShaderFormat;
+        const code = desc.spirv orelse desc.dxil orelse desc.msl orelse desc.wgsl orelse return types.Error.UnsupportedShaderFormat;
         return self.shaders.insert(self.gpa, .{ .stage = desc.stage, .code_len = code.len }) catch types.Error.OutOfMemory;
     }
 
@@ -540,7 +747,7 @@ pub const NullDevice = struct {
     }
 
     pub fn createComputePipeline(self: *NullDevice, desc: types.ComputePipelineDesc) types.Error!types.ComputePipelineHandle {
-        _ = desc.spirv orelse desc.dxil orelse desc.msl orelse return types.Error.UnsupportedShaderFormat;
+        _ = desc.spirv orelse desc.dxil orelse desc.msl orelse desc.wgsl orelse return types.Error.UnsupportedShaderFormat;
         return self.compute_pipelines.insert(self.gpa, .{
             .threadcount_x = @max(desc.threadcount_x, 1),
             .threadcount_y = @max(desc.threadcount_y, 1),
@@ -557,15 +764,20 @@ pub const NullDevice = struct {
         return .{ .device = self };
     }
 
-    pub fn acquireSwapchain(_: *NullDevice, cmd: *CommandBuffer, win: *platform.MockWindow) types.Error!?SwapchainFrame {
+    pub fn acquireSwapchain(self: *NullDevice, cmd: *CommandBuffer, win: *platform.MockWindow) types.Error!?SwapchainFrame {
+        return self.acquireSwapchainFor(cmd, win);
+    }
+
+    pub fn acquireSwapchainFor(self: *NullDevice, cmd: *CommandBuffer, win: *platform.MockWindow) types.Error!?SwapchainFrame {
+        if (!self.isWindowClaimed(win)) return types.Error.SwapchainAcquireFailed;
         if (win.minimized or win.pixel_width == 0 or win.pixel_height == 0) return null;
         cmd.swapchain_width = win.pixel_width;
         cmd.swapchain_height = win.pixel_height;
         return .{ .width = win.pixel_width, .height = win.pixel_height };
     }
 
-    pub fn beginCopyPass(self: *NullDevice, _: *CommandBuffer) types.Error!CopyPass {
-        return .{ .device = self };
+    pub fn beginCopyPass(self: *NullDevice, cmd: *CommandBuffer) types.Error!CopyPass {
+        return .{ .device = self, .cmd = cmd };
     }
 
     pub fn beginRenderPass(self: *NullDevice, _: *CommandBuffer, desc: types.RenderPassDesc) types.Error!RenderPass {
@@ -619,10 +831,51 @@ pub const NullDevice = struct {
 
     pub fn pollGpuTimings(_: *NullDevice, _: core.Io) void {}
 
+    pub fn pollReadback(self: *NullDevice, handle: types.ReadbackHandle) types.ReadbackStatus {
+        const rb = self.readbacks.getConst(handle) orelse return .failed;
+        return rb.status;
+    }
+
+    pub fn waitReadback(self: *NullDevice, handle: types.ReadbackHandle) types.Error!void {
+        const rb = self.readbacks.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (rb.status != .ready) return types.Error.ReadbackFailed;
+    }
+
+    pub fn readbackByteSize(self: *const NullDevice, handle: types.ReadbackHandle) ?usize {
+        const rb = self.readbacks.getConst(handle) orelse return null;
+        const d = rb.data orelse return null;
+        return d.len;
+    }
+
+    pub fn readbackData(self: *NullDevice, handle: types.ReadbackHandle, out_buf: []u8) types.Error![]u8 {
+        const rb = self.readbacks.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (rb.status != .ready) return types.Error.ReadbackFailed;
+        const d = rb.data orelse return types.Error.ReadbackFailed;
+        if (out_buf.len < d.len) return types.Error.ReadbackFailed;
+        @memcpy(out_buf[0..d.len], d);
+        return out_buf[0..d.len];
+    }
+
+    pub fn destroyReadback(self: *NullDevice, handle: types.ReadbackHandle) void {
+        if (self.readbacks.remove(self.gpa, handle)) |rb| {
+            if (rb.data) |d| self.gpa.free(d);
+        }
+    }
+
+    fn completeCmdReadbacks(self: *NullDevice, cmd: *CommandBuffer, status: types.ReadbackStatus) void {
+        for (0..cmd.pending_readback_count) |i| {
+            if (self.readbacks.get(cmd.pending_readbacks[i])) |rb| {
+                rb.status = status;
+            }
+        }
+        cmd.pending_readback_count = 0;
+    }
+
     pub fn submit(self: *NullDevice, cmd: *CommandBuffer) types.Error!void {
         if (!cmd.submitted and !cmd.cancelled and self.active_command_buffers > 0) {
             self.active_command_buffers -= 1;
         }
+        self.completeCmdReadbacks(cmd, .ready);
         cmd.submitted = true;
         self.submitted_frames += 1;
     }
@@ -631,6 +884,7 @@ pub const NullDevice = struct {
         if (!cmd.submitted and !cmd.cancelled and self.active_command_buffers > 0) {
             self.active_command_buffers -= 1;
         }
+        self.completeCmdReadbacks(cmd, .ready);
         cmd.submitted = true;
         self.submitted_frames += 1;
         self.timing_stats.completed_gpu_frames += 1;
@@ -639,6 +893,7 @@ pub const NullDevice = struct {
 
     pub fn cancel(self: *NullDevice, cmd: *CommandBuffer) void {
         if (!cmd.submitted and !cmd.cancelled) {
+            self.completeCmdReadbacks(cmd, .failed);
             cmd.cancelled = true;
             self.cancelled_command_buffers += 1;
             if (self.active_command_buffers > 0) self.active_command_buffers -= 1;
@@ -1099,4 +1354,137 @@ test "NullDevice supports compute pipelines, compute passes, layered cubemaps, a
     try std.testing.expectEqual(@as(u32, 2), stats.compute_dispatches);
     try std.testing.expectEqual(@as(u32, 2), stats.draw_calls);
     try std.testing.expectEqual(@as(u32, 5), stats.indirect_draw_calls);
+}
+
+test "NullDevice supports multi-window swapchains and async GPU texture/buffer readback" {
+    var win1 = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win1.deinit();
+    var win2 = try platform.MockWindow.init(.{ .width = 800, .height = 600 });
+    defer win2.deinit();
+
+    var tracker = core.TrackingAllocator.init(std.testing.allocator);
+    {
+        var dev = try NullDevice.init(tracker.allocator(), &win1, .{});
+        defer dev.deinit();
+
+        // Multi-window claim / idempotency / acquireSwapchainFor / release
+        try std.testing.expectEqual(@as(usize, 1), dev.claimedWindowCount());
+        try dev.claimWindow(&win2);
+        try dev.claimWindow(&win2); // idempotent
+        try std.testing.expectEqual(@as(usize, 2), dev.claimedWindowCount());
+
+        var cmd_win = try dev.beginCommandBuffer();
+        const f2 = (try dev.acquireSwapchainFor(&cmd_win, &win2)).?;
+        try std.testing.expectEqual(@as(u32, 800), f2.width);
+        try std.testing.expectEqual(@as(u32, 600), f2.height);
+        try dev.submit(&cmd_win);
+        dev.releaseWindow(&win2);
+        try std.testing.expectEqual(@as(usize, 1), dev.claimedWindowCount());
+
+        // Unclaimed / released windows must be rejected by acquireSwapchainFor.
+        var cmd_unclaimed = try dev.beginCommandBuffer();
+        try std.testing.expectError(types.Error.SwapchainAcquireFailed, dev.acquireSwapchainFor(&cmd_unclaimed, &win2));
+        dev.cancel(&cmd_unclaimed);
+
+        // Upload & readback r32_uint ID texture + storage buffer
+        const buf = try dev.createBuffer(.{ .size = 16, .usage = .{ .vertex = true } });
+        defer dev.destroyBuffer(buf);
+        const id_tex = try dev.createTexture(.{
+            .width = 2,
+            .height = 2,
+            .format = .r32_uint,
+            .usage = .{ .color_target = true, .sampler = true },
+        });
+        defer dev.destroyTexture(id_tex);
+
+        const src_buf = [_]u32{ 11, 22, 33, 44 };
+        const src_tex = [_]u32{ 101, 202, 303, 404 };
+
+        var cmd_up = try dev.beginCommandBuffer();
+        var cp_up = try dev.beginCopyPass(&cmd_up);
+        try cp_up.uploadBuffer(buf, 0, std.mem.sliceAsBytes(&src_buf));
+        try cp_up.uploadTexture(id_tex, .{ .width = 2, .height = 2 }, std.mem.sliceAsBytes(&src_tex));
+        const rb_buf = try cp_up.downloadBuffer(buf, .{ .offset = 4, .size = 8 });
+        const rb_tex = try cp_up.downloadTexture(id_tex, .{ .x = 1, .y = 0, .width = 1, .height = 2 });
+        cp_up.end();
+
+        // Pending before submit
+        try std.testing.expectEqual(types.ReadbackStatus.pending, dev.pollReadback(rb_buf));
+        try std.testing.expectEqual(types.ReadbackStatus.pending, dev.pollReadback(rb_tex));
+
+        try dev.submit(&cmd_up);
+
+        // Ready after submit with exact slices
+        try std.testing.expectEqual(types.ReadbackStatus.ready, dev.pollReadback(rb_buf));
+        try dev.waitReadback(rb_buf);
+        var out_buf: [8]u8 = undefined;
+        const got_buf = try dev.readbackData(rb_buf, &out_buf);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(src_buf[1..3]), got_buf);
+        dev.destroyReadback(rb_buf);
+
+        var out_tex: [8]u8 = undefined;
+        const got_tex = try dev.readbackData(rb_tex, &out_tex);
+        const expected_col = [_]u32{ 202, 404 };
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected_col), got_tex);
+        dev.destroyReadback(rb_tex);
+
+        // Cancelled command buffer marks pending readbacks failed
+        var cmd_cancel = try dev.beginCommandBuffer();
+        var cp_cancel = try dev.beginCopyPass(&cmd_cancel);
+        const rb_fail = try cp_cancel.downloadBuffer(buf, .{ .offset = 0, .size = 4 });
+        cp_cancel.end();
+        dev.cancel(&cmd_cancel);
+        try std.testing.expectEqual(types.ReadbackStatus.failed, dev.pollReadback(rb_fail));
+        dev.destroyReadback(rb_fail);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
+}
+
+test "NullDevice supports compressed BC5, BC7, and ASTC textures and mip uploads" {
+    var tracker = core.TrackingAllocator.init(std.testing.allocator);
+    {
+        var win = try platform.MockWindow.init(.{ .width = 64, .height = 64 });
+        defer win.deinit();
+        var dev = try NullDevice.init(tracker.allocator(), &win, .{});
+        defer dev.deinit();
+
+        const formats = [_]types.TextureFormat{
+            .bc5_rg_unorm,
+            .bc7_rgba_unorm,
+            .bc7_rgba_srgb,
+            .astc_4x4_unorm,
+            .astc_4x4_srgb,
+            .astc_6x6_unorm,
+            .astc_8x8_unorm,
+        };
+        for (formats) |fmt| {
+            try std.testing.expect(fmt.isCompressed());
+            const tex = try dev.createTexture(.{
+                .width = 16,
+                .height = 16,
+                .mip_levels = 3,
+                .format = fmt,
+                .usage = .{ .sampler = true },
+            });
+            defer dev.destroyTexture(tex);
+
+            const mip0_bytes = fmt.surfaceByteSize(16, 16).?;
+            const mip1_bytes = fmt.surfaceByteSize(8, 8).?;
+            const mip2_bytes = fmt.surfaceByteSize(4, 4).?;
+            const buf = try tracker.allocator().alloc(u8, mip0_bytes);
+            defer tracker.allocator().free(buf);
+            @memset(buf, 0xA5);
+
+            var cmd = try dev.beginCommandBuffer();
+            var cp = try dev.beginCopyPass(&cmd);
+            try cp.uploadTexture(tex, .{ .mip_level = 0, .width = 16, .height = 16 }, buf[0..mip0_bytes]);
+            try cp.uploadTexture(tex, .{ .mip_level = 1, .width = 8, .height = 8 }, buf[0..mip1_bytes]);
+            try cp.uploadTexture(tex, .{ .mip_level = 2, .width = 4, .height = 4 }, buf[0..mip2_bytes]);
+            // Misaligned origin on compressed format must fail
+            try std.testing.expectError(types.Error.UploadFailed, cp.uploadTexture(tex, .{ .x = 1, .y = 0, .width = 4, .height = 4 }, buf[0..mip2_bytes]));
+            cp.end();
+            try dev.submit(&cmd);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
 }

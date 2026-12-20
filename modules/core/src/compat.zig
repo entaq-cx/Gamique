@@ -22,6 +22,16 @@ pub inline fn sleepNs(io: Io, ns: u64) void {
     std.Io.sleep(io, Duration.fromNanoseconds(@intCast(ns)), .awake) catch {};
 }
 
+/// Waits on `cond` up to `timeout_ns` nanoseconds using the monotonic awake clock.
+pub inline fn condWaitTimeoutNs(cond: *Condition, io: Io, mutex: *Mutex, timeout_ns: u64) void {
+    cond.waitTimeout(io, mutex, .{
+        .duration = .{
+            .raw = Duration.fromNanoseconds(@intCast(timeout_ns)),
+            .clock = .awake,
+        },
+    }) catch {};
+}
+
 /// Monotonic awake clock timestamp suitable for frame deltas and profiling.
 pub inline fn now(io: Io) Timestamp {
     return std.Io.Clock.awake.now(io);

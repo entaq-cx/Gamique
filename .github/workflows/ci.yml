@@ -1,0 +1,114 @@
+name: Gamique Multi-Platform CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  ZIG_VERSION: "0.17.1"
+  SDL_VERSION: "3.4.22"
+  BOX2D_VERSION: "3.2.0"
+  JOLT_VERSION: "5.7.0"
+  TRACY_VERSION: "0.11.1"
+
+jobs:
+  native-matrix:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (D3D12/Vulkan)
+            os: windows-latest
+          - name: Linux (Vulkan)
+            os: ubuntu-latest
+          - name: macOS (Metal)
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig ${{ env.ZIG_VERSION }}
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Fetch Windows dependencies (SDL3, Box2D, Jolt, Tracy)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/fetch_deps.ps1 -SdlVersion "${{ env.SDL_VERSION }}" -Box2dVersion "${{ env.BOX2D_VERSION }}" -JoltVersion "${{ env.JOLT_VERSION }}" -IncludeTracy -TracyVersion "${{ env.TRACY_VERSION }}" -SkipDxc
+
+      - name: Fetch Linux dependencies (SDL3, Box2D, Jolt, Tracy)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libasound2-dev libpulse-dev libvulkan-dev
+          ./scripts/fetch_deps.sh --box2d "${{ env.BOX2D_VERSION }}" --jolt "${{ env.JOLT_VERSION }}" --sdl "${{ env.SDL_VERSION }}" --tracy "${{ env.TRACY_VERSION }}"
+
+      - name: Fetch macOS dependencies (SDL3, Box2D, Jolt, Tracy)
+        if: runner.os == 'macOS'
+        run: |
+          ./scripts/fetch_deps.sh --box2d "${{ env.BOX2D_VERSION }}" --jolt "${{ env.JOLT_VERSION }}" --sdl "${{ env.SDL_VERSION }}" --tracy "${{ env.TRACY_VERSION }}"
+
+      - name: Run full headless & ABI test suite (Debug)
+        run: zig build test
+
+      - name: Run tests with profiler stripped (-Dprofile=false)
+        run: zig build test -Dprofile=false
+
+      - name: Run tests in ReleaseFast (-Doptimize=fast)
+        run: zig build test -Doptimize=fast
+
+      - name: Verify SDL3 header ABI parity
+        run: zig build test-sdl3-abi
+
+      - name: Verify Tracy C-ABI parity
+        run: zig build test-tracy-abi
+
+      - name: Run Milestone 0.5 simulation demo (Box2D + Jolt & Builtin)
+        run: |
+          zig build run-05-demo
+          zig build run-05-demo -Dphysics2d=builtin -Dphysics3d=builtin
+
+      - name: Run Milestone 0.7 scene, reflection, prefab & input showcase
+        run: zig build run-07-scene
+
+      - name: Run headless ECS & Sprite benchmarks
+        run: |
+          zig build bench-ecs -Doptimize=fast
+          zig build bench-sprites -Doptimize=fast
+
+      - name: Build all live GPU sandboxes & examples
+        run: zig build
+
+      - name: Build with Tracy instrumentation (-Dtracy=true)
+        run: zig build -Dtracy=true
+
+  cross-platform-and-wasm:
+    name: Cross-Platform Parity & WASM Spike
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig ${{ env.ZIG_VERSION }}
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cross-compile Windows, Linux, macOS, and WASM32 targets
+        run: zig build check-platforms
+
+      - name: Build wasm32-freestanding spike
+        run: |
+          zig build wasm-spike -Doptimize=small
+          test -f zig-out/bin/gamique_wasm_spike.wasm
+          test -f zig-out/bin/index.html
+          ls -lh zig-out/bin/gamique_wasm_spike.wasm zig-out/bin/index.html

@@ -153,7 +153,8 @@ pub const Tilemap = struct {
         var stats: TilemapCullStats = .{ .total_chunks = total_chunks };
 
         const ts = self.config.tile_size;
-        if (!std.math.isFinite(ts) or ts <= 0.0 or
+        if (total_chunks == 0 or
+            !std.math.isFinite(ts) or ts <= 0.0 or
             !std.math.isFinite(view_rect.x) or !std.math.isFinite(view_rect.y) or
             !std.math.isFinite(view_rect.w) or !std.math.isFinite(view_rect.h))
         {
@@ -161,11 +162,33 @@ pub const Tilemap = struct {
             return stats;
         }
         const chunk_px = @as(f32, @floatFromInt(chunk_dim)) * ts;
+        if (!std.math.isFinite(chunk_px) or chunk_px <= 0.0) {
+            stats.culled_chunks = total_chunks;
+            return stats;
+        }
 
-        const min_cx_f = @floor((view_rect.x - self.config.origin.x) / chunk_px);
-        const max_cx_f = @floor(((view_rect.x + view_rect.w) - self.config.origin.x) / chunk_px);
-        const min_cy_f = @floor((view_rect.y - self.config.origin.y) / chunk_px);
-        const max_cy_f = @floor(((view_rect.y + view_rect.h) - self.config.origin.y) / chunk_px);
+        const vr_min_x = @min(view_rect.x, view_rect.x + view_rect.w);
+        const vr_max_x = @max(view_rect.x, view_rect.x + view_rect.w);
+        const vr_min_y = @min(view_rect.y, view_rect.y + view_rect.h);
+        const vr_max_y = @max(view_rect.y, view_rect.y + view_rect.h);
+        if (!std.math.isFinite(vr_min_x) or !std.math.isFinite(vr_max_x) or
+            !std.math.isFinite(vr_min_y) or !std.math.isFinite(vr_max_y))
+        {
+            stats.culled_chunks = total_chunks;
+            return stats;
+        }
+        const norm_rect = math.Rect.init(vr_min_x, vr_min_y, vr_max_x - vr_min_x, vr_max_y - vr_min_y);
+
+        const min_cx_f = @floor((vr_min_x - self.config.origin.x) / chunk_px);
+        const max_cx_f = @floor((vr_max_x - self.config.origin.x) / chunk_px);
+        const min_cy_f = @floor((vr_min_y - self.config.origin.y) / chunk_px);
+        const max_cy_f = @floor((vr_max_y - self.config.origin.y) / chunk_px);
+        if (!std.math.isFinite(min_cx_f) or !std.math.isFinite(max_cx_f) or
+            !std.math.isFinite(min_cy_f) or !std.math.isFinite(max_cy_f))
+        {
+            stats.culled_chunks = total_chunks;
+            return stats;
+        }
 
         if (max_cx_f < 0.0 or max_cy_f < 0.0 or
             min_cx_f >= @as(f32, @floatFromInt(self.chunks_x)) or
@@ -186,7 +209,7 @@ pub const Tilemap = struct {
             var cx = cx0;
             while (cx <= cx1) : (cx += 1) {
                 const chunk = &self.chunks[@as(usize, cy) * self.chunks_x + cx];
-                if (!chunk.bounds.intersects(view_rect)) continue;
+                if (!chunk.bounds.intersects(norm_rect)) continue;
                 stats.visible_chunks += 1;
                 if (chunk.non_empty_count == 0) continue;
 
@@ -196,7 +219,7 @@ pub const Tilemap = struct {
                     const ty = base_ty + @as(u32, @intCast(ly));
                     if (ty >= self.config.height_tiles) break;
                     const world_y = self.config.origin.y + @as(f32, @floatFromInt(ty)) * ts;
-                    if (world_y + ts < view_rect.y or world_y > view_rect.y + view_rect.h) continue;
+                    if (world_y + ts < vr_min_y or world_y > vr_max_y) continue;
 
                     for (0..chunk_dim) |lx| {
                         const tx = base_tx + @as(u32, @intCast(lx));
@@ -205,7 +228,7 @@ pub const Tilemap = struct {
                         if (tile.isEmpty()) continue;
 
                         const world_x = self.config.origin.x + @as(f32, @floatFromInt(tx)) * ts;
-                        if (world_x + ts < view_rect.x or world_x > view_rect.x + view_rect.w) continue;
+                        if (world_x + ts < vr_min_x or world_x > vr_max_x) continue;
 
                         const reg = atlas.getRegion(tile.region_id) orelse continue;
                         var uv = reg.uv;
@@ -501,4 +524,40 @@ test "Tilemap guards fillRect u32 overflow and non-positive tile_size in extract
     map.config.tile_size = -16.0;
     try map.extractShadowOccluders(std.testing.allocator, math.Rect.init(0, 0, 256, 256), &segs);
     try std.testing.expectEqual(@as(usize, 0), segs.items.len);
+}
+
+test "Tilemap.submitVisible normalizes negative view_rect and guards non-finite quotients" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+    var atlas = try atlas_mod.TextureAtlas.init(std.testing.allocator, &dev, .{ .width = 64, .height = 64 });
+    defer atlas.deinit(&dev);
+    const tile_id = (try atlas.addSolidRegion("tile", 16, 16, math.Color.white)).?;
+    var r2d = try batcher_mod.Render2D.init(std.testing.allocator, &dev, null);
+    defer r2d.deinit(&dev);
+
+    var map = try Tilemap.init(std.testing.allocator, .{
+        .width_tiles = 32,
+        .height_tiles = 32,
+        .tile_size = 16.0,
+    });
+    defer map.deinit();
+    map.fillRect(0, 0, 32, 32, .{ .region_id = tile_id });
+
+    r2d.beginFrame();
+    const pos_stats = map.submitVisible(&r2d, &atlas, math.Rect.init(64.0, 64.0, 128.0, 96.0));
+    r2d.beginFrame();
+    const neg_stats = map.submitVisible(&r2d, &atlas, math.Rect.init(192.0, 160.0, -128.0, -96.0));
+    try std.testing.expect(pos_stats.submitted_tiles > 0);
+    try std.testing.expectEqual(pos_stats.visible_chunks, neg_stats.visible_chunks);
+    try std.testing.expectEqual(pos_stats.submitted_tiles, neg_stats.submitted_tiles);
+
+    // Tiny tile_size + extreme view_rect producing +/-inf quotient must return safely without panicking.
+    map.config.tile_size = 1.0e-30;
+    r2d.beginFrame();
+    const inf_stats = map.submitVisible(&r2d, &atlas, math.Rect.init(1.0e20, 1.0e20, 1.0e20, 1.0e20));
+    try std.testing.expectEqual(@as(u32, 0), inf_stats.submitted_tiles);
+    try std.testing.expectEqual(inf_stats.total_chunks, inf_stats.culled_chunks);
 }

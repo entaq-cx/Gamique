@@ -4,20 +4,22 @@ Gamique is engineered so performance work is **transparent, measurable, and incr
 
 ---
 
-## 1. Know Your Budgets Every Frame (`FrameStats` & `TrackingAllocator`)
+## 1. Know Your Budgets Every Frame (`FrameStats`, `PerfHud` & `AllocatorRegistry`)
 
-Before optimizing, measure. Every `gamique_app.App` wires a `TrackingAllocator` and `FrameStats` collector automatically:
+Before optimizing, measure. Every `gamique_app.App` wires a `TrackingAllocator`, `AllocatorRegistry`, `FrameHistory`, and `FrameStats` collector automatically, and can display the live `PerfHud` overlay (`enable_perf_hud = true`, toggle with `F3` / compact with `F4`):
 
-- **Allocator telemetry**: Track `live_bytes`, `peak_bytes`, and `allocation_count` per subsystem. A steady-state game loop should produce **0 persistent heap allocations per frame**.
+- **Allocator telemetry & budgets**: Register game subsystems with `app.registerSubsystemAllocator("gameplay", budget_bytes)` and inspect `live_bytes`, `peak_bytes`, and budget utilization per subsystem. A steady-state game loop should produce **0 persistent heap allocations per frame**.
 - **GPU telemetry & transient aliasing**: Inspect `draw_calls`, `instances`, `triangles`, `upload_bytes`, `cpu_render_ns`, `swapchain_wait_ns`, `gpuFrameTimeMs()`, `render_passes`, and `transient_virtual_textures` / `transient_physical_textures` / `transient_aliased_textures` right from `app.stats()` to verify Render Graph memory reuse and CPU/GPU frame time.
-- **CPU zones**: Wrap hot scopes with `gamique_core.Profiler`:
+- **CPU zones & Tracy bridge**: Wrap hot scopes with `gamique_core.Profiler`:
 
 ```zig
-const zone = app.profiler.beginZone(io, "ai.pathfinding");
+const zone = app.profiler.beginZoneSrc(io, "ai.pathfinding", @src());
 defer zone.end(io);
 ```
 
-When compiled with `-Dprofile=false` (the default in `-Doptimize=fast` / `ReleaseFast`), every `Profiler.beginZone` / `zone.end` compiles to **zero instructions**.
+When compiled with `-Dprofile=false` (the default in `-Doptimize=fast` / `ReleaseFast`), every `Profiler.beginZoneSrc` / `Profiler.beginZone` / `zone.end` compiles to **zero instructions**. Use `beginZoneSrc(io, name, @src())` (or `beginZoneDynamicSrc`) when you want exact caller file/line information in Tracy; `beginZone` / `beginZoneDynamic` omit source locations so they do not point into `profiler.zig`. Pass `-Dtracy=true` to forward all zones, frame marks, plots, worker thread names, and named allocations directly to Tracy without changing game code.
+
+- **Parallel ECS & Job System**: Use `app.world.parallelForEach2(...)` or `app.jobs.parallelFor(...)` to fan out entity updates across `App.jobs`'s work-stealing worker pool.
 
 ---
 
@@ -48,7 +50,7 @@ Pointer chasing kills modern CPUs far more than arithmetic.
 
 - **2D Mega-Batching & Tilemap Culling (`gamique_render2d`)**: Group sprites into a `TextureAtlas` and preallocate with `reserveSprites()` for 100k+ sprite scenes. `Render2D` interns batch states and runs an O(N) 8-bit LSD radix sort (skipping uniform byte lanes and already-sorted runs) before merging compatible sprites into minimal instanced draws. For large worlds, `Tilemap.submitVisible()` culls `16x16` chunks in O(1).
 - **3D Sorting & Culling (`gamique_render3d`)**: Submit meshes with `Aabb` bounds so `Render3D` / `PbrRenderer` cull off-screen meshes against `Camera3D.frustum()` on the CPU and via compute shaders (`frustum_cull.comp`, `cluster_cull.comp`) before sorting draw keys by `(pipeline, material, mesh)` or dispatching GPU indirect draws.
-- **Explicit Escape Hatch**: If a specialized effect needs custom vertex layouts, MRT targets, compute dispatches, or direct `RenderPass` draws, bypass `Render2D`/`Render3D` for that pass and register custom render or compute passes directly on `gamique_graph.RenderGraph` (`addRenderPass` / `addComputePass`) using `gamique_rhi`.
+- **Explicit Escape Hatch**: If a specialized effect needs custom vertex layouts, MRT targets, compute dispatches, or direct `RenderPass` draws, bypass `Render2D`/`Render3D` for that pass and register custom render or compute passes directly on `gamique_graph.RenderGraph` (`addGraphicsPass` / `addComputePass`) using `gamique_rhi`.
 
 ---
 

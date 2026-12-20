@@ -19,12 +19,13 @@ Layer 0 (Pure Zig, Zero External Dependencies):
   gamique_core
   gamique_math
   gamique_ecs (optional) ──> core
+  gamique_reflect ──> core, math
 
 Layer 1 (Platform & Swappable Hardware Abstraction):
   gamique_sdl3 (hand-curated extern "c" SDL 3.4+ ABI) ──> core
        │
-       ├──> gamique_platform (Window, InputState, FrameClock; SDL3 or Mock) ──> core, sdl3
-       └──> gamique_rhi      (Device, Buffers, Textures, Pipelines, Commands; SDL_GPU or Null) ──> core, math, platform, sdl3
+       ├──> gamique_platform (Window, InputState, FrameClock; SDL3, Web, or Mock) ──> core, sdl3
+       └──> gamique_rhi      (Device, Buffers, Textures, Pipelines, Commands; SDL_GPU, WebGPU, or Null) ──> core, math, platform, sdl3
 
 Layer 2 (Unified Rendering & Gameplay Subsystems):
   gamique_graph       ──> core, math, rhi, platform (tests)
@@ -36,12 +37,23 @@ Layer 2 (Unified Rendering & Gameplay Subsystems):
   gamique_audio       ──> core, math, sdl3
   gamique_physics2d   ──> core, math (+ static Box2D v3.2.0 C17 or pure-Zig builtin)
   gamique_physics3d   ──> core, math (+ static Jolt Physics v5.7.0 C++17 or pure-Zig builtin)
+  gamique_input ──> core, math, platform
+  gamique_scene ──> core, math, ecs, reflect, assets, render2d, render3d, audio, physics2d, physics3d
+  gamique_ui ──> core, math, platform, rhi, render2d
+  gamique_anim        ──> core, math, reflect, render2d, render3d
+  gamique_particles   ──> core, math, rhi, graph, platform
+  gamique_nav         ──> core, math, render2d, render3d
 
 Layer 3 (Optional Ergonomic Facade):
-  gamique_app     ──> core, math, ecs, platform, rhi, graph, postprocess, debug_draw, render2d, render3d
-  gamique_shaders ──> postprocess, debug_draw, render2d, render3d, gamique_shader_reflection
+  gamique_app     ──> core, math, ecs, platform, rhi, graph, postprocess, debug_draw, render2d, render3d (+ ui/scene planned)
+  gamique_shaders ──> postprocess, debug_draw, render2d, render3d, particles, ui, gamique_shader_reflection (+ editor planned)
   gamique         ──> umbrella re-export
+
+Layer 4 (Editor-Only — Strictly Stripped from Shipped Game Builds):
+  gamique_editor (planned M0.10) ──> gamique, ui, scene, reflect, input, anim, particles, nav
 ```
+
+For the detailed designs of Gamique's ground-up unified UI framework and Engine Editor, see [UI Framework Architecture](ui-architecture.md) and [Engine Editor Architecture](editor-architecture.md).
 
 ### Headless & Server-Friendly by Construction
 

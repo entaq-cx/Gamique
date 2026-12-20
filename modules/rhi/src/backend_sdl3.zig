@@ -33,6 +33,35 @@ const PipelineEntry = struct {
     topology: types.PrimitiveTopology,
 };
 
+const SharedFence = struct {
+    raw: *c.GPUFence,
+    ref_count: u32,
+
+    fn retain(self: *SharedFence) void {
+        self.ref_count += 1;
+    }
+
+    fn release(self: *SharedFence, gpa: Allocator, dev: *c.GPUDevice) void {
+        std.debug.assert(self.ref_count > 0);
+        self.ref_count -= 1;
+        if (self.ref_count == 0) {
+            c.SDL_ReleaseGPUFence(dev, self.raw);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const ReadbackEntry = struct {
+    transfer_buffer: ?*c.GPUTransferBuffer = null,
+    byte_size: u32 = 0,
+    fence: ?*SharedFence = null,
+    status: types.ReadbackStatus = .pending,
+    submitted: bool = false,
+};
+
+pub const max_claimed_windows: usize = 16;
+pub const max_pending_readbacks_per_cmd: usize = 16;
+
 pub const SwapchainFrame = struct {
     width: u32,
     height: u32,
@@ -43,12 +72,16 @@ pub const CommandBuffer = struct {
     device: *Sdl3Device,
     raw: *c.GPUCommandBuffer,
     swapchain_texture: ?*c.GPUTexture = null,
+    swapchain_depth_tex: ?*c.GPUTexture = null,
     swapchain_width: u32 = 0,
     swapchain_height: u32 = 0,
+    pending_readbacks: [max_pending_readbacks_per_cmd]types.ReadbackHandle = @splat(.invalid),
+    pending_readback_count: usize = 0,
 };
 
 pub const CopyPass = struct {
     device: *Sdl3Device,
+    cmd: *CommandBuffer,
     raw: *c.GPUCopyPass,
 
     pub fn uploadBuffer(self: *CopyPass, handle: types.BufferHandle, offset: u32, data: []const u8) types.Error!void {
@@ -118,8 +151,8 @@ pub const CopyPass = struct {
         const src_info: c.GPUTextureTransferInfo = .{
             .transfer_buffer = transfer,
             .offset = 0,
-            .pixels_per_row = region.width,
-            .rows_per_layer = region.height,
+            .pixels_per_row = if (entry.format.isCompressed()) 0 else region.width,
+            .rows_per_layer = if (entry.format.isCompressed()) 0 else region.height,
         };
         const dst_region: c.GPUTextureRegion = .{
             .texture = entry.handle,
@@ -134,6 +167,109 @@ pub const CopyPass = struct {
         };
         c.SDL_UploadToGPUTexture(self.raw, &src_info, &dst_region, region.cycle);
         self.device.counters.upload_bytes += expected_bytes;
+    }
+
+    pub fn downloadTexture(
+        self: *CopyPass,
+        handle: types.TextureHandle,
+        region: types.TextureDownloadRegion,
+    ) types.Error!types.ReadbackHandle {
+        const entry = self.device.textures.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (self.cmd.pending_readback_count >= max_pending_readbacks_per_cmd) {
+            return types.Error.ReadbackFailed;
+        }
+        const byte_size = try types.validateTextureDownloadLayered(
+            entry.width,
+            entry.height,
+            entry.layer_count,
+            entry.mip_levels,
+            entry.format,
+            region,
+        );
+        if (byte_size == 0) return types.Error.ReadbackFailed;
+
+        const info: c.GPUTransferBufferCreateInfo = .{
+            .usage = .download,
+            .size = byte_size,
+        };
+        const tb = c.SDL_CreateGPUTransferBuffer(self.device.raw, &info) orelse {
+            sdl3.gpu.logLastError("SDL_CreateGPUTransferBuffer(download)");
+            return types.Error.ResourceCreationFailed;
+        };
+        errdefer c.SDL_ReleaseGPUTransferBuffer(self.device.raw, tb);
+
+        const src_region: c.GPUTextureRegion = .{
+            .texture = entry.handle,
+            .mip_level = region.mip_level,
+            .layer = region.layer,
+            .x = region.x,
+            .y = region.y,
+            .z = 0,
+            .w = region.width,
+            .h = region.height,
+            .d = 1,
+        };
+        const dst_info: c.GPUTextureTransferInfo = .{
+            .transfer_buffer = tb,
+            .offset = 0,
+            .pixels_per_row = region.width,
+            .rows_per_layer = region.height,
+        };
+        c.SDL_DownloadFromGPUTexture(self.raw, &src_region, &dst_info);
+
+        const rh = self.device.readbacks.insert(self.device.gpa, .{
+            .transfer_buffer = tb,
+            .byte_size = byte_size,
+            .status = .pending,
+            .submitted = false,
+        }) catch return types.Error.OutOfMemory;
+        self.cmd.pending_readbacks[self.cmd.pending_readback_count] = rh;
+        self.cmd.pending_readback_count += 1;
+        return rh;
+    }
+
+    pub fn downloadBuffer(
+        self: *CopyPass,
+        handle: types.BufferHandle,
+        region: types.BufferDownloadRegion,
+    ) types.Error!types.ReadbackHandle {
+        const entry = self.device.buffers.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (self.cmd.pending_readback_count >= max_pending_readbacks_per_cmd) {
+            return types.Error.ReadbackFailed;
+        }
+        const byte_size = try types.validateBufferDownload(entry.size, region);
+        if (byte_size == 0) return types.Error.ReadbackFailed;
+
+        const info: c.GPUTransferBufferCreateInfo = .{
+            .usage = .download,
+            .size = byte_size,
+        };
+        const tb = c.SDL_CreateGPUTransferBuffer(self.device.raw, &info) orelse {
+            sdl3.gpu.logLastError("SDL_CreateGPUTransferBuffer(download)");
+            return types.Error.ResourceCreationFailed;
+        };
+        errdefer c.SDL_ReleaseGPUTransferBuffer(self.device.raw, tb);
+
+        const src_region: c.GPUBufferRegion = .{
+            .buffer = entry.handle,
+            .offset = region.offset,
+            .size = byte_size,
+        };
+        const dst_loc: c.GPUTransferBufferLocation = .{
+            .transfer_buffer = tb,
+            .offset = 0,
+        };
+        c.SDL_DownloadFromGPUBuffer(self.raw, &src_region, &dst_loc);
+
+        const rh = self.device.readbacks.insert(self.device.gpa, .{
+            .transfer_buffer = tb,
+            .byte_size = byte_size,
+            .status = .pending,
+            .submitted = false,
+        }) catch return types.Error.OutOfMemory;
+        self.cmd.pending_readbacks[self.cmd.pending_readback_count] = rh;
+        self.cmd.pending_readback_count += 1;
+        return rh;
     }
 
     pub fn end(self: *CopyPass) void {
@@ -679,6 +815,13 @@ fn formatDebugLabel(buf: *[128]u8, label: []const u8) [*:0]const u8 {
     return @ptrCast(buf);
 }
 
+const ClaimedWindowSlot = struct {
+    window: ?*c.Window = null,
+    depth_tex: ?*c.GPUTexture = null,
+    depth_width: u32 = 0,
+    depth_height: u32 = 0,
+};
+
 pub const Sdl3Device = struct {
     gpa: Allocator,
     raw: *c.GPUDevice,
@@ -688,9 +831,6 @@ pub const Sdl3Device = struct {
     depth_fmt: types.TextureFormat,
     depth_stencil_fmt: types.TextureFormat,
     debug_markers: bool = false,
-    depth_tex: ?*c.GPUTexture = null,
-    depth_width: u32 = 0,
-    depth_height: u32 = 0,
 
     staging_buffer: ?*c.GPUTransferBuffer = null,
     staging_capacity: u32 = 0,
@@ -701,6 +841,9 @@ pub const Sdl3Device = struct {
     shaders: core.HandlePool(types.ShaderHandle.tag_type, *c.GPUShader) = .{},
     pipelines: core.HandlePool(types.PipelineHandle.tag_type, PipelineEntry) = .{},
     compute_pipelines: core.HandlePool(types.ComputePipelineHandle.tag_type, *c.GPUComputePipeline) = .{},
+    readbacks: core.HandlePool(types.ReadbackHandle.tag_type, ReadbackEntry) = .{},
+    claimed_windows: [max_claimed_windows]ClaimedWindowSlot = @splat(.{}),
+    desired_present_mode: types.PresentMode = .vsync,
     counters: types.DrawCounters = .{},
 
     in_flight_fences: FenceQueue(*c.GPUFence, 8) = .{},
@@ -754,8 +897,10 @@ pub const Sdl3Device = struct {
             .depth_fmt = depth_fmt,
             .depth_stencil_fmt = depth_stencil_fmt,
             .debug_markers = config.debug_validation,
+            .desired_present_mode = config.present_mode,
         };
-        try self.ensureDepthTexture(win.pixel_width, win.pixel_height);
+        self.claimed_windows[0].window = win.handle;
+        try self.ensureDepthTextureForSlot(&self.claimed_windows[0], win.pixel_width, win.pixel_height);
         return self;
     }
 
@@ -767,6 +912,12 @@ pub const Sdl3Device = struct {
         }
         self.timing_stats.in_flight_frames = 0;
 
+        for (self.readbacks.slots.items) |*slot| {
+            if (slot.occupied) {
+                if (slot.value.fence) |f| f.release(self.gpa, self.raw);
+                if (slot.value.transfer_buffer) |tb| c.SDL_ReleaseGPUTransferBuffer(self.raw, tb);
+            }
+        }
         for (self.compute_pipelines.slots.items) |slot| {
             if (slot.occupied) c.SDL_ReleaseGPUComputePipeline(self.raw, slot.value);
         }
@@ -786,9 +937,9 @@ pub const Sdl3Device = struct {
             if (slot.occupied) c.SDL_ReleaseGPUBuffer(self.raw, slot.value.handle);
         }
 
-        if (self.depth_tex) |dt| c.SDL_ReleaseGPUTexture(self.raw, dt);
         if (self.staging_buffer) |sb| c.SDL_ReleaseGPUTransferBuffer(self.raw, sb);
 
+        self.readbacks.deinit(self.gpa);
         self.compute_pipelines.deinit(self.gpa);
         self.pipelines.deinit(self.gpa);
         self.shaders.deinit(self.gpa);
@@ -796,7 +947,11 @@ pub const Sdl3Device = struct {
         self.textures.deinit(self.gpa);
         self.buffers.deinit(self.gpa);
 
-        c.SDL_ReleaseWindowFromGPUDevice(self.raw, self.window);
+        for (&self.claimed_windows) |*slot| {
+            if (slot.depth_tex) |dt| c.SDL_ReleaseGPUTexture(self.raw, dt);
+            if (slot.window) |w| c.SDL_ReleaseWindowFromGPUDevice(self.raw, w);
+            slot.* = .{};
+        }
         c.SDL_DestroyGPUDevice(self.raw);
     }
 
@@ -806,6 +961,58 @@ pub const Sdl3Device = struct {
 
     pub fn swapchainFormat(self: *const Sdl3Device) types.TextureFormat {
         return self.swapchain_fmt;
+    }
+
+    pub fn swapchainFormatFor(self: *const Sdl3Device, win: *const platform.SdlWindow) types.TextureFormat {
+        const sc_sdl_fmt = c.SDL_GetGPUSwapchainTextureFormat(self.raw, win.handle);
+        return fromSdlTextureFormat(sc_sdl_fmt);
+    }
+
+    fn findClaimedSlot(self: *Sdl3Device, win: *c.Window) ?*ClaimedWindowSlot {
+        for (&self.claimed_windows) |*slot| {
+            if (slot.window == win) return slot;
+        }
+        return null;
+    }
+
+    pub fn claimWindow(self: *Sdl3Device, win: *platform.SdlWindow) types.Error!void {
+        if (self.findClaimedSlot(win.handle) != null) return;
+        for (&self.claimed_windows) |*slot| {
+            if (slot.window == null) {
+                if (!c.SDL_ClaimWindowForGPUDevice(self.raw, win.handle)) {
+                    sdl3.gpu.logLastError("SDL_ClaimWindowForGPUDevice");
+                    return types.Error.SwapchainClaimFailed;
+                }
+                const desired_present: c.GPUPresentMode = switch (self.desired_present_mode) {
+                    .vsync => .vsync,
+                    .mailbox => .mailbox,
+                    .immediate => .immediate,
+                };
+                if (desired_present != .vsync and c.SDL_WindowSupportsGPUPresentMode(self.raw, win.handle, desired_present)) {
+                    _ = c.SDL_SetGPUSwapchainParameters(self.raw, win.handle, .sdr, desired_present);
+                }
+                slot.* = .{ .window = win.handle };
+                return;
+            }
+        }
+        return types.Error.SwapchainClaimFailed;
+    }
+
+    pub fn releaseWindow(self: *Sdl3Device, win: *platform.SdlWindow) void {
+        if (self.findClaimedSlot(win.handle)) |slot| {
+            _ = c.SDL_WaitForGPUIdle(self.raw);
+            if (slot.depth_tex) |dt| c.SDL_ReleaseGPUTexture(self.raw, dt);
+            c.SDL_ReleaseWindowFromGPUDevice(self.raw, win.handle);
+            slot.* = .{};
+        }
+    }
+
+    pub fn claimedWindowCount(self: *const Sdl3Device) usize {
+        var n: usize = 0;
+        for (self.claimed_windows) |slot| {
+            if (slot.window != null) n += 1;
+        }
+        return n;
     }
 
     pub fn depthFormat(self: *const Sdl3Device) types.TextureFormat {
@@ -886,15 +1093,15 @@ pub const Sdl3Device = struct {
         return tb;
     }
 
-    fn ensureDepthTexture(self: *Sdl3Device, width: u32, height: u32) types.Error!void {
+    fn ensureDepthTextureForSlot(self: *Sdl3Device, slot: *ClaimedWindowSlot, width: u32, height: u32) types.Error!void {
         if (width == 0 or height == 0) return;
-        if (self.depth_tex != null and self.depth_width == width and self.depth_height == height) return;
+        if (slot.depth_tex != null and slot.depth_width == width and slot.depth_height == height) return;
 
-        if (self.depth_tex) |old| {
+        if (slot.depth_tex) |old| {
             c.SDL_ReleaseGPUTexture(self.raw, old);
-            self.depth_tex = null;
-            self.depth_width = 0;
-            self.depth_height = 0;
+            slot.depth_tex = null;
+            slot.depth_width = 0;
+            slot.depth_height = 0;
         }
 
         const info: c.GPUTextureCreateInfo = .{
@@ -911,9 +1118,9 @@ pub const Sdl3Device = struct {
             sdl3.gpu.logLastError("SDL_CreateGPUTexture(depth)");
             return types.Error.ResourceCreationFailed;
         };
-        self.depth_tex = tex;
-        self.depth_width = width;
-        self.depth_height = height;
+        slot.depth_tex = tex;
+        slot.depth_width = width;
+        slot.depth_height = height;
     }
 
     pub fn createBuffer(self: *Sdl3Device, desc: types.BufferDesc) types.Error!types.BufferHandle {
@@ -1261,6 +1468,11 @@ pub const Sdl3Device = struct {
     }
 
     pub fn acquireSwapchain(self: *Sdl3Device, cmd: *CommandBuffer, win: *platform.SdlWindow) types.Error!?SwapchainFrame {
+        return self.acquireSwapchainFor(cmd, win);
+    }
+
+    pub fn acquireSwapchainFor(self: *Sdl3Device, cmd: *CommandBuffer, win: *platform.SdlWindow) types.Error!?SwapchainFrame {
+        const slot = self.findClaimedSlot(win.handle) orelse return types.Error.SwapchainAcquireFailed;
         var sc_tex: ?*c.GPUTexture = null;
         var w: u32 = 0;
         var h: u32 = 0;
@@ -1269,12 +1481,11 @@ pub const Sdl3Device = struct {
             return types.Error.SwapchainAcquireFailed;
         }
         const tex = sc_tex orelse return null;
-        // Record swapchain acquisition immediately so `cancel()` respects SDL_GPU's rule
-        // against calling SDL_CancelGPUCommandBuffer after a swapchain texture is acquired.
         cmd.swapchain_texture = tex;
         if (w == 0 or h == 0) return null;
 
-        try self.ensureDepthTexture(w, h);
+        try self.ensureDepthTextureForSlot(slot, w, h);
+        cmd.swapchain_depth_tex = slot.depth_tex;
         cmd.swapchain_width = w;
         cmd.swapchain_height = h;
         return .{ .width = w, .height = h, .texture = tex };
@@ -1285,7 +1496,7 @@ pub const Sdl3Device = struct {
             sdl3.gpu.logLastError("SDL_BeginGPUCopyPass");
             return types.Error.PassFailed;
         };
-        return .{ .device = self, .raw = raw };
+        return .{ .device = self, .cmd = cmd, .raw = raw };
     }
 
     pub fn beginRenderPass(self: *Sdl3Device, cmd: *CommandBuffer, desc: types.RenderPassDesc) types.Error!RenderPass {
@@ -1332,7 +1543,7 @@ pub const Sdl3Device = struct {
         var depth_ptr: ?*const c.GPUDepthStencilTargetInfo = null;
         if (desc.depth_attachment) |da| {
             const depth_target: struct { handle: *c.GPUTexture, format: types.TextureFormat } = if (da.use_default_depth) .{
-                .handle = self.depth_tex orelse return types.Error.PassFailed,
+                .handle = cmd.swapchain_depth_tex orelse self.claimed_windows[0].depth_tex orelse return types.Error.PassFailed,
                 .format = self.depth_fmt,
             } else blk: {
                 const entry = self.textures.getConst(da.texture) orelse return types.Error.InvalidHandle;
@@ -1450,7 +1661,107 @@ pub const Sdl3Device = struct {
         );
     }
 
-    pub fn submit(_: *Sdl3Device, cmd: *CommandBuffer) types.Error!void {
+    fn failPendingReadbacks(self: *Sdl3Device, cmd: *CommandBuffer) void {
+        for (0..cmd.pending_readback_count) |i| {
+            const rh = cmd.pending_readbacks[i];
+            if (self.readbacks.get(rh)) |rb| {
+                rb.status = .failed;
+                if (rb.transfer_buffer) |tb| {
+                    c.SDL_ReleaseGPUTransferBuffer(self.raw, tb);
+                    rb.transfer_buffer = null;
+                }
+            }
+        }
+        cmd.pending_readback_count = 0;
+    }
+
+    fn attachReadbackFence(self: *Sdl3Device, cmd: *CommandBuffer, raw_fence: *c.GPUFence) types.Error!void {
+        if (cmd.pending_readback_count == 0) return;
+        const box = self.gpa.create(SharedFence) catch {
+            c.SDL_ReleaseGPUFence(self.raw, raw_fence);
+            self.failPendingReadbacks(cmd);
+            return types.Error.OutOfMemory;
+        };
+        box.* = .{ .raw = raw_fence, .ref_count = 0 };
+        for (0..cmd.pending_readback_count) |i| {
+            const rh = cmd.pending_readbacks[i];
+            if (self.readbacks.get(rh)) |rb| {
+                box.retain();
+                rb.fence = box;
+                rb.submitted = true;
+            }
+        }
+        if (box.ref_count == 0) {
+            c.SDL_ReleaseGPUFence(self.raw, raw_fence);
+            self.gpa.destroy(box);
+        }
+        cmd.pending_readback_count = 0;
+    }
+
+    pub fn pollReadback(self: *Sdl3Device, handle: types.ReadbackHandle) types.ReadbackStatus {
+        const rb = self.readbacks.get(handle) orelse return .failed;
+        if (rb.status != .pending) return rb.status;
+        if (!rb.submitted) return .pending;
+        if (rb.fence) |f| {
+            if (c.SDL_QueryGPUFence(self.raw, f.raw)) {
+                rb.status = .ready;
+            }
+        }
+        return rb.status;
+    }
+
+    pub fn waitReadback(self: *Sdl3Device, handle: types.ReadbackHandle) types.Error!void {
+        const rb = self.readbacks.get(handle) orelse return types.Error.InvalidHandle;
+        if (rb.status == .ready) return;
+        if (rb.status == .failed) return types.Error.ReadbackFailed;
+        const f = rb.fence orelse return types.Error.ReadbackFailed;
+        const fences = [_]*c.GPUFence{f.raw};
+        if (!c.SDL_WaitForGPUFences(self.raw, true, &fences, 1)) {
+            sdl3.gpu.logLastError("SDL_WaitForGPUFences(readback)");
+            rb.status = .failed;
+            return types.Error.ReadbackFailed;
+        }
+        rb.status = .ready;
+    }
+
+    pub fn readbackByteSize(self: *const Sdl3Device, handle: types.ReadbackHandle) ?usize {
+        const rb = self.readbacks.getConst(handle) orelse return null;
+        return rb.byte_size;
+    }
+
+    pub fn readbackData(self: *Sdl3Device, handle: types.ReadbackHandle, out_buf: []u8) types.Error![]u8 {
+        const status = self.pollReadback(handle);
+        if (status != .ready) return types.Error.ReadbackFailed;
+        const rb = self.readbacks.getConst(handle) orelse return types.Error.InvalidHandle;
+        if (out_buf.len < rb.byte_size) return types.Error.ReadbackFailed;
+        const tb = rb.transfer_buffer orelse return types.Error.ReadbackFailed;
+        const mapped = c.SDL_MapGPUTransferBuffer(self.raw, tb, false) orelse {
+            sdl3.gpu.logLastError("SDL_MapGPUTransferBuffer(readback)");
+            return types.Error.ReadbackFailed;
+        };
+        const src: [*]const u8 = @ptrCast(mapped);
+        @memcpy(out_buf[0..rb.byte_size], src[0..rb.byte_size]);
+        c.SDL_UnmapGPUTransferBuffer(self.raw, tb);
+        return out_buf[0..rb.byte_size];
+    }
+
+    pub fn destroyReadback(self: *Sdl3Device, handle: types.ReadbackHandle) void {
+        if (self.readbacks.remove(self.gpa, handle)) |rb| {
+            if (rb.fence) |f| f.release(self.gpa, self.raw);
+            if (rb.transfer_buffer) |tb| c.SDL_ReleaseGPUTransferBuffer(self.raw, tb);
+        }
+    }
+
+    pub fn submit(self: *Sdl3Device, cmd: *CommandBuffer) types.Error!void {
+        if (cmd.pending_readback_count > 0) {
+            const fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd.raw) orelse {
+                sdl3.gpu.logLastError("SDL_SubmitGPUCommandBufferAndAcquireFence");
+                self.failPendingReadbacks(cmd);
+                return types.Error.SubmitFailed;
+            };
+            try self.attachReadbackFence(cmd, fence);
+            return;
+        }
         if (!c.SDL_SubmitGPUCommandBuffer(cmd.raw)) {
             sdl3.gpu.logLastError("SDL_SubmitGPUCommandBuffer");
             return types.Error.SubmitFailed;
@@ -1477,8 +1788,16 @@ pub const Sdl3Device = struct {
         const submit_ts = core.compat.now(io);
         const fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd.raw) orelse {
             sdl3.gpu.logLastError("SDL_SubmitGPUCommandBufferAndAcquireFence");
+            self.failPendingReadbacks(cmd);
             return types.Error.SubmitFailed;
         };
+        if (cmd.pending_readback_count > 0) {
+            try self.attachReadbackFence(cmd, fence);
+            // Timing queue waits synchronously only if full; to prevent double-free
+            // of `fence` between SharedFence and in_flight_fences, skip pushing shared
+            // readback fences into in_flight_fences.
+            return;
+        }
         self.in_flight_fences.push(.{
             .fence = fence,
             .submit_ts = submit_ts,
@@ -1486,7 +1805,9 @@ pub const Sdl3Device = struct {
         self.timing_stats.in_flight_frames = @intCast(self.in_flight_fences.len());
     }
 
-    pub fn cancel(_: *Sdl3Device, cmd: *CommandBuffer) void {
+    pub fn cancel(self: *Sdl3Device, cmd: *CommandBuffer) void {
+        self.failPendingReadbacks(cmd);
+
         if (cmd.swapchain_texture != null) {
             // SDL_GPU forbids SDL_CancelGPUCommandBuffer after a swapchain texture has been
             // acquired; submitting cleanly releases both the command buffer and swapchain image.
@@ -1605,8 +1926,16 @@ fn toSdlTextureFormat(fmt: types.TextureFormat) c.GPUTextureFormat {
         .bgra8_srgb => .b8g8r8a8_unorm_srgb,
         .r16g16_float => .r16g16_float,
         .r32_float => .r32_float,
+        .r32_uint => .r32_uint,
         .rgba16_float => .r16g16b16a16_float,
         .rgba32_float => .r32g32b32a32_float,
+        .bc5_rg_unorm => .bc5_rg_unorm,
+        .bc7_rgba_unorm => .bc7_rgba_unorm,
+        .bc7_rgba_srgb => .bc7_rgba_unorm_srgb,
+        .astc_4x4_unorm => .astc_4x4_unorm,
+        .astc_4x4_srgb => .astc_4x4_unorm_srgb,
+        .astc_6x6_unorm => .astc_6x6_unorm,
+        .astc_8x8_unorm => .astc_8x8_unorm,
         .d16_unorm => .d16_unorm,
         .d24_unorm => .d24_unorm,
         .d32_float => .d32_float,
@@ -1624,8 +1953,16 @@ fn fromSdlTextureFormat(fmt: c.GPUTextureFormat) types.TextureFormat {
         .b8g8r8a8_unorm_srgb => .bgra8_srgb,
         .r16g16_float => .r16g16_float,
         .r32_float => .r32_float,
+        .r32_uint => .r32_uint,
         .r16g16b16a16_float => .rgba16_float,
         .r32g32b32a32_float => .rgba32_float,
+        .bc5_rg_unorm => .bc5_rg_unorm,
+        .bc7_rgba_unorm => .bc7_rgba_unorm,
+        .bc7_rgba_unorm_srgb => .bc7_rgba_srgb,
+        .astc_4x4_unorm => .astc_4x4_unorm,
+        .astc_4x4_unorm_srgb => .astc_4x4_srgb,
+        .astc_6x6_unorm => .astc_6x6_unorm,
+        .astc_8x8_unorm => .astc_8x8_unorm,
         .d16_unorm => .d16_unorm,
         .d24_unorm => .d24_unorm,
         .d32_float => .d32_float,

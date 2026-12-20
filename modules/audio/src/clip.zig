@@ -356,7 +356,10 @@ pub const AudioStreamSource = struct {
     scratch_stereo: []f32,
 
     pub fn openFile(gpa: Allocator, io: core.Io, path: []const u8, looping: bool) !*AudioStreamSource {
-        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        var file = if (std.fs.path.isAbsolute(path))
+            try std.Io.Dir.openFileAbsolute(io, path, .{})
+        else
+            try std.Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
 
         const info = try parseWavHeaderFromFile(file, io);
@@ -613,6 +616,17 @@ test "AudioStreamSource.openFile handles WAV files with metadata chunks exceedin
     var first_stereo: [2]f32 = undefined;
     try std.testing.expectEqual(@as(usize, 2), stream.ring.popSlice(&first_stereo));
     try std.testing.expectApproxEqAbs(clip.samples[0], first_stereo[0], 2e-4);
+
+    // Absolute path handling via std.Io.Dir.openFileAbsolute
+    const abs_path = try std.Io.Dir.cwd().realPathFileAlloc(io, path, std.testing.allocator);
+    defer std.testing.allocator.free(abs_path);
+    try std.testing.expect(std.fs.path.isAbsolute(abs_path));
+
+    var abs_stream = try AudioStreamSource.openFile(std.testing.allocator, io, abs_path, false);
+    defer abs_stream.deinit();
+    var abs_first: [2]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), abs_stream.ring.popSlice(&abs_first));
+    try std.testing.expectApproxEqAbs(clip.samples[0], abs_first[0], 2e-4);
 }
 
 test "generateSine/generateSquare and encodeWavPcm16 guard invalid durations, sample rates, and NaN" {

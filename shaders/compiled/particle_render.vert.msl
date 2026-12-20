@@ -1,0 +1,135 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 color;
+    float4 size_rot_aux;
+};
+
+struct type_StructuredBuffer_GpuParticle
+{
+    GpuParticle _m0[1];
+};
+
+struct type_StructuredBuffer_uint
+{
+    uint _m0[1];
+};
+
+struct type_ParticleRenderVertUniform
+{
+    float4x4 view_proj;
+    float4x4 view_mat;
+    float4 cam_right_mode;
+    float4 cam_up_stretch;
+    uint4 flipbook_dims;
+};
+
+constant spvUnsafeArray<float2, 6> _70 = spvUnsafeArray<float2, 6>({ float2(-0.5), float2(0.5, -0.5), float2(0.5), float2(-0.5), float2(0.5), float2(-0.5, 0.5) });
+constant spvUnsafeArray<float2, 6> _71 = spvUnsafeArray<float2, 6>({ float2(0.0, 1.0), float2(1.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 0.0), float2(0.0) });
+
+struct main0_out
+{
+    float2 out_var_TEXCOORD0 [[user(locn0)]];
+    float2 out_var_TEXCOORD1 [[user(locn1)]];
+    float4 out_var_TEXCOORD2 [[user(locn2)]];
+    float out_var_TEXCOORD3 [[user(locn3)]];
+    float4 gl_Position [[position]];
+};
+
+vertex main0_out main0(constant type_ParticleRenderVertUniform& ParticleRenderVertUniform [[buffer(0)]], const device type_StructuredBuffer_GpuParticle& particles [[buffer(1)]], const device type_StructuredBuffer_uint& alive_indices [[buffer(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint _84 = gl_VertexIndex % 6u;
+    float _90 = precise::max(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.x, 0.001000000047497451305389404296875);
+    float _92 = cos(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.y);
+    float _93 = sin(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.y);
+    float _98 = (_70[_84].x * _92) - (_70[_84].y * _93);
+    float _101 = (_70[_84].x * _93) + (_70[_84].y * _92);
+    uint _105 = as_type<uint>(ParticleRenderVertUniform.cam_right_mode.w);
+    float3 _167;
+    if (_105 == 2u)
+    {
+        _167 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + float3(_98 * _90, _101 * _90, 0.0);
+    }
+    else
+    {
+        float3 _162;
+        if (_105 == 1u)
+        {
+            float _127 = length(particles._m0[alive_indices._m0[gl_InstanceIndex]].vel_life.xyz);
+            float3 _137;
+            if (_127 > 9.9999997473787516355514526367188e-05)
+            {
+                _137 = particles._m0[alive_indices._m0[gl_InstanceIndex]].vel_life.xyz / float3(_127);
+            }
+            else
+            {
+                _137 = ParticleRenderVertUniform.cam_up_stretch.xyz;
+            }
+            float3 _145 = cross(_137, fast::normalize(cross(ParticleRenderVertUniform.cam_up_stretch.xyz, ParticleRenderVertUniform.cam_right_mode.xyz)));
+            _162 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + ((fast::normalize(select(_145, ParticleRenderVertUniform.cam_right_mode.xyz, bool3(dot(_145, _145) < 9.9999997473787516355514526367188e-06))) * (_70[_84].x * _90)) + (_137 * (_70[_84].y * (_90 + (_127 * precise::max(ParticleRenderVertUniform.cam_up_stretch.w, 0.0))))));
+        }
+        else
+        {
+            _162 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + ((ParticleRenderVertUniform.cam_right_mode.xyz * (_98 * _90)) + (ParticleRenderVertUniform.cam_up_stretch.xyz * (_101 * _90)));
+        }
+        _167 = _162;
+    }
+    uint _170 = max(ParticleRenderVertUniform.flipbook_dims.x, 1u);
+    uint _181 = min(uint(precise::max(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.w, 0.0)), (max(ParticleRenderVertUniform.flipbook_dims.z, 1u) - 1u));
+    float4 _199 = float4(_167, 1.0);
+    out.gl_Position = ParticleRenderVertUniform.view_proj * _199;
+    out.out_var_TEXCOORD0 = (float2(float(_181 % _170), float(_181 / _170)) + _71[_84]) * float2(1.0 / float(_170), 1.0 / float(max(ParticleRenderVertUniform.flipbook_dims.y, 1u)));
+    out.out_var_TEXCOORD1 = _71[_84];
+    out.out_var_TEXCOORD2 = particles._m0[alive_indices._m0[gl_InstanceIndex]].color;
+    out.out_var_TEXCOORD3 = -(ParticleRenderVertUniform.view_mat * _199).z;
+    return out;
+}
+

@@ -8,6 +8,9 @@ const handle_mod = @import("handle.zig");
 const dep_graph_mod = @import("dep_graph.zig");
 const loader_mod = @import("loader.zig");
 const hot_reload_mod = @import("hot_reload.zig");
+const database_mod = @import("database.zig");
+const vfs_mod = @import("vfs.zig");
+const formats_mod = @import("formats.zig");
 
 pub const AssetId = handle_mod.AssetId;
 pub const AssetTypeId = handle_mod.AssetTypeId;
@@ -24,7 +27,14 @@ pub const AssetWatcher = hot_reload_mod.AssetWatcher;
 
 pub const AssetServerConfig = struct {
     /// Number of background worker threads (0 runs jobs synchronously during `update`).
+    /// Ignored when `job_system` is provided (zero dedicated asset threads are spawned).
     worker_count: u32 = 2,
+    /// Optional shared work-stealing `JobSystem` to run asset loads/reloads on.
+    job_system: ?*core.JobSystem = null,
+    /// Optional Virtual File System (`Vfs`) backing loose dev directories or `.gpak` archives.
+    vfs: ?*const vfs_mod.Vfs = null,
+    /// Optional persistent `AssetUuid` database resolving UUIDs to current paths.
+    asset_db: ?*const database_mod.AssetDatabase = null,
     enable_hot_reload: bool = false,
     hot_reload_poll_interval_s: f64 = 0.25,
     max_file_bytes: usize = 64 * 1024 * 1024,
@@ -117,6 +127,9 @@ const SharedQueue = struct {
     gpa: Allocator,
     io: core.Io,
     max_file_bytes: usize,
+    job_system: ?*core.JobSystem = null,
+    vfs: ?*const vfs_mod.Vfs = null,
+    active_jobs: core.JobCounter = core.JobCounter.init(0),
     mutex: core.compat.Mutex = .init,
     cond: core.compat.Condition = .init,
     pending: std.ArrayList(QueuedJob) = .empty,
@@ -125,12 +138,14 @@ const SharedQueue = struct {
     next_seq: u64 = 1,
     stopping: bool = false,
 
-    fn init(gpa: Allocator, io: core.Io, max_file_bytes: usize) !*SharedQueue {
+    fn init(gpa: Allocator, io: core.Io, max_file_bytes: usize, job_system: ?*core.JobSystem, vfs: ?*const vfs_mod.Vfs) !*SharedQueue {
         const sq = try gpa.create(SharedQueue);
         sq.* = .{
             .gpa = gpa,
             .io = io,
             .max_file_bytes = max_file_bytes,
+            .job_system = job_system,
+            .vfs = vfs,
         };
         return sq;
     }
@@ -147,11 +162,52 @@ const SharedQueue = struct {
         self.gpa.destroy(self);
     }
 
+    fn mapPriority(p: LoadPriority) core.JobPriority {
+        return switch (p) {
+            .low => .low,
+            .normal => .normal,
+            .high, .immediate => .high,
+        };
+    }
+
     fn enqueue(self: *SharedQueue, job: QueuedJob) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.pending.append(self.gpa, job);
-        self.cond.signal(self.io);
+
+        try self.pending.ensureUnusedCapacity(self.gpa, 1);
+        if (self.job_system) |js| {
+            try js.submit(.{
+                .func = jobWorkerTask,
+                .ctx = self,
+                .counter = &self.active_jobs,
+                .priority = mapPriority(job.priority),
+            });
+        }
+        self.pending.appendAssumeCapacity(job);
+        if (self.job_system == null) {
+            self.cond.signal(self.io);
+        }
+    }
+
+    fn jobWorkerTask(raw: ?*anyopaque) void {
+        const self: *SharedQueue = @ptrCast(@alignCast(raw.?));
+        var job: QueuedJob = undefined;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.stopping) return;
+            job = self.popHighestPriorityLocked() orelse return;
+            self.in_flight += 1;
+        }
+
+        var done = self.runJob(job);
+
+        self.mutex.lockUncancelable(self.io);
+        self.in_flight -= 1;
+        self.completed.append(self.gpa, done) catch {
+            done.deinit(self.gpa);
+        };
+        self.mutex.unlock(self.io);
     }
 
     fn boostPriority(self: *SharedQueue, id: AssetId, priority: LoadPriority) void {
@@ -188,10 +244,16 @@ const SharedQueue = struct {
             .is_reload = job.is_reload,
         };
 
-        const raw_bytes = core.compat.readFileAlloc(self.io, self.gpa, job.path, self.max_file_bytes) catch |err| {
-            result.err = err;
-            return result;
-        };
+        const raw_bytes = if (self.vfs) |vfs|
+            vfs.readFileAlloc(self.gpa, job.path, self.max_file_bytes) catch |err| {
+                result.err = err;
+                return result;
+            }
+        else
+            core.compat.readFileAlloc(self.io, self.gpa, job.path, self.max_file_bytes) catch |err| {
+                result.err = err;
+                return result;
+            };
         defer self.gpa.free(raw_bytes);
 
         var deps: std.ArrayList([]u8) = .empty;
@@ -274,20 +336,23 @@ pub const AssetServer = struct {
     total_load_failures: u64 = 0,
 
     pub fn init(gpa: Allocator, io: core.Io, config: AssetServerConfig) !AssetServer {
-        const shared = try SharedQueue.init(gpa, io, config.max_file_bytes);
-        errdefer shared.deinit();
+        var transferred = false;
 
-        const workers = try gpa.alloc(core.compat.Thread, config.worker_count);
-        errdefer gpa.free(workers);
+        const shared = try SharedQueue.init(gpa, io, config.max_file_bytes, config.job_system, config.vfs);
+        errdefer if (!transferred) shared.deinit();
+
+        const effective_workers: usize = if (config.job_system != null) 0 else config.worker_count;
+        const workers = try gpa.alloc(core.compat.Thread, effective_workers);
+        errdefer if (!transferred) gpa.free(workers);
 
         var spawned: usize = 0;
-        errdefer {
+        errdefer if (!transferred) {
             shared.mutex.lockUncancelable(io);
             shared.stopping = true;
             shared.cond.broadcast(io);
             shared.mutex.unlock(io);
             for (workers[0..spawned]) |w| w.join();
-        }
+        };
 
         for (workers) |*w| {
             w.* = try core.compat.Thread.spawn(.{}, SharedQueue.workerMain, .{shared});
@@ -302,12 +367,15 @@ pub const AssetServer = struct {
             .workers = workers,
             .watcher = .{ .poll_interval_s = config.hot_reload_poll_interval_s },
         };
+        transferred = true;
         errdefer server.deinit();
 
-        // Register built-in loaders so BytesAsset, TextAsset, ManifestAsset work out-of-the-box.
+        // Register built-in loaders so BytesAsset, TextAsset, ManifestAsset, TextureAsset, FontAsset work out-of-the-box.
         try server.registerLoader(loader_mod.BytesAsset.loader());
         try server.registerLoader(loader_mod.TextAsset.loader());
         try server.registerLoader(loader_mod.ManifestAsset.loader());
+        try server.registerLoader(formats_mod.TextureAsset.loader());
+        try server.registerLoader(formats_mod.FontAsset.loader());
 
         return server;
     }
@@ -318,6 +386,9 @@ pub const AssetServer = struct {
         self.shared.cond.broadcast(self.io);
         self.shared.mutex.unlock(self.io);
 
+        if (self.shared.job_system) |js| {
+            js.wait(&self.shared.active_jobs);
+        }
         for (self.workers) |w| w.join();
         self.gpa.free(self.workers);
 
@@ -369,6 +440,16 @@ pub const AssetServer = struct {
                 return;
             }
         }
+    }
+
+    pub fn setAssetDatabase(self: *AssetServer, db: ?*const database_mod.AssetDatabase) void {
+        self.config.asset_db = db;
+    }
+
+    pub fn loadByUuid(self: *AssetServer, comptime T: type, uuid: database_mod.AssetUuid) !AssetHandle(T) {
+        const db = self.config.asset_db orelse return error.AssetDatabaseNotConfigured;
+        const path = db.resolvePath(uuid) orelse return error.AssetUuidNotFound;
+        return self.load(T, path);
     }
 
     pub fn load(self: *AssetServer, comptime T: type, path: []const u8) !AssetHandle(T) {
@@ -626,12 +707,6 @@ pub const AssetServer = struct {
         const job_path = try self.gpa.dupe(u8, slot.path);
         errdefer self.gpa.free(job_path);
 
-        if (slot.payload != null) {
-            slot.state = .reloading;
-        } else {
-            slot.state = .queued;
-        }
-
         const seq = self.shared.next_seq;
         self.shared.next_seq +%= 1;
         try self.shared.enqueue(.{
@@ -643,12 +718,22 @@ pub const AssetServer = struct {
             .loader = vtable,
             .is_reload = true,
         });
+
+        if (slot.payload != null) {
+            slot.state = .reloading;
+        } else {
+            slot.state = .queued;
+        }
     }
 
     /// Pumps synchronous jobs (if `worker_count == 0`), commits finished background
     /// loads, updates dependency readiness, and polls file watchers for hot reload.
     pub fn update(self: *AssetServer, dt_seconds: f64) !void {
-        if (self.workers.len == 0) {
+        if (self.shared.job_system) |js| {
+            if (js.workerCount() == 0) {
+                js.pump();
+            }
+        } else if (self.workers.len == 0) {
             try self.pumpSyncQueue();
         }
 
@@ -1101,4 +1186,248 @@ test "AssetServer.update preserves remaining completed jobs if commitCompletedJo
 
     srv.release(ha.raw());
     srv.release(hb.raw());
+}
+
+test "AssetServer streams assets and dependencies via shared JobSystem with zero leaks" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const path_a = ".zig-cache/tmp_job_asset_a.manifest";
+    const path_dep = ".zig-cache/tmp_job_asset_dep.txt";
+    defer std.Io.Dir.cwd().deleteFile(io, path_a) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path_dep) catch {};
+
+    try core.compat.writeFileAll(io, path_dep, "dep-payload");
+    try core.compat.writeFileAll(io, path_a, "name=job_test\ndep=.zig-cache/tmp_job_asset_dep.txt\n");
+
+    var tracker = core.TrackingAllocator.init(std.testing.allocator);
+    const gpa = tracker.allocator();
+
+    {
+        const worker_counts = [_]u32{ 0, 4 };
+        for (worker_counts) |wc| {
+            var jobs = try core.JobSystem.init(gpa, io, .{ .worker_count = wc });
+            defer jobs.deinit();
+
+            var srv = try AssetServer.init(gpa, io, .{
+                .worker_count = 8, // ignored when job_system is supplied
+                .job_system = &jobs,
+            });
+            defer srv.deinit();
+
+            try std.testing.expectEqual(@as(usize, 0), srv.workers.len);
+
+            const ha = try srv.load(loader_mod.ManifestAsset, path_a);
+            const hd = try srv.loadWithPriority(loader_mod.TextAsset, path_dep, .high);
+
+            try srv.waitAll(2_000_000_000);
+            try std.testing.expect(srv.isReady(ha.raw()));
+            try std.testing.expect(srv.isReady(hd.raw()));
+            try std.testing.expectEqualStrings("dep-payload", srv.get(loader_mod.TextAsset, hd).?.text);
+
+            srv.release(ha.raw());
+            srv.release(hd.raw());
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
+}
+
+test "AssetServer.init cleans up without UAF or double-free on any OOM failure" {
+    const io = std.testing.io;
+    const worker_counts = [_]u32{ 0, 2 };
+
+    for (worker_counts) |wc| {
+        var step: usize = 0;
+        var oom_count: usize = 0;
+        while (true) : (step += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+                .fail_index = step,
+            });
+            if (AssetServer.init(failing.allocator(), io, .{ .worker_count = wc })) |srv_const| {
+                var srv = srv_const;
+                srv.deinit();
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                oom_count += 1;
+            }
+        }
+        // worker_count == 0 skips allocating the empty workers slice.
+        const min_ooms: usize = if (wc == 0) 2 else 3;
+        try std.testing.expect(oom_count >= min_ooms);
+    }
+}
+
+test "AssetServer.forceReload preserves state and enqueue avoids UAF on JobSystem.submit OOM" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    const path_ready = ".zig-cache/tmp_js_oom_ready.txt";
+    const path_missing = ".zig-cache/tmp_js_oom_missing.txt";
+    const path_new = ".zig-cache/tmp_js_oom_new.txt";
+    const path_slow1 = ".zig-cache/tmp_js_oom_slow1.slow";
+    const path_slow2 = ".zig-cache/tmp_js_oom_slow2.slow";
+    defer std.Io.Dir.cwd().deleteFile(io, path_ready) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path_new) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path_slow1) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path_slow2) catch {};
+
+    try core.compat.writeFileAll(io, path_ready, "initial-ready");
+    try core.compat.writeFileAll(io, path_new, "new-file");
+    try core.compat.writeFileAll(io, path_slow1, "slow-1");
+    try core.compat.writeFileAll(io, path_slow2, "slow-2");
+
+    var tracker = core.TrackingAllocator.init(std.testing.allocator);
+    const gpa = tracker.allocator();
+
+    {
+        var js_failing = std.testing.FailingAllocator.init(gpa, .{
+            .fail_index = std.math.maxInt(usize),
+        });
+        var jobs = try core.JobSystem.init(js_failing.allocator(), io, .{
+            .worker_count = 2,
+            .initial_node_capacity = 64,
+        });
+        defer jobs.deinit();
+
+        var srv = try AssetServer.init(gpa, io, .{
+            .job_system = &jobs,
+        });
+        defer srv.deinit();
+
+        // Register a slow asset loader to keep one worker actively draining `shared.pending`.
+        const SlowState = struct {
+            io: core.Io,
+            entered: std.atomic.Value(u32) = .init(0),
+            release: std.atomic.Value(bool) = .init(false),
+            invocations: std.atomic.Value(u32) = .init(0),
+        };
+        const SlowAsset = struct {
+            data: []u8,
+            fn load(raw_ctx: ?*anyopaque, load_ctx: *LoadContext) !@This() {
+                const st: *SlowState = @ptrCast(@alignCast(raw_ctx.?));
+                const n = st.invocations.fetchAdd(1, .acq_rel);
+                if (n == 0) {
+                    _ = st.entered.fetchAdd(1, .release);
+                    while (!st.release.load(.acquire)) {
+                        core.compat.sleepNs(st.io, 100_000);
+                    }
+                }
+                return .{ .data = try load_ctx.gpa.dupe(u8, load_ctx.raw_bytes) };
+            }
+            fn deinit(a: Allocator, self: *@This()) void {
+                a.free(self.data);
+            }
+        };
+        var slow_state: SlowState = .{ .io = io };
+        try srv.registerTypedLoader(SlowAsset, &.{".slow"}, &slow_state, SlowAsset.load, SlowAsset.deinit);
+
+        const ready_h = try srv.load(loader_mod.TextAsset, path_ready);
+        const failed_h = try srv.load(loader_mod.TextAsset, path_missing);
+        try srv.waitAll(2_000_000_000);
+        try std.testing.expectEqual(AssetState.ready, srv.state(ready_h.raw()));
+        try std.testing.expectEqual(AssetState.failed, srv.state(failed_h.raw()));
+
+        const slots_before = srv.slots.count();
+        const paths_before = srv.path_map.count();
+
+        // Gate both worker threads so the 64 pre-allocated NodePool nodes remain occupied.
+        const Gate = struct {
+            io: core.Io,
+            entered: std.atomic.Value(u32) = .init(0),
+            release: std.atomic.Value(bool) = .init(false),
+
+            fn block(raw: ?*anyopaque) void {
+                const g: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = g.entered.fetchAdd(1, .acq_rel);
+                while (!g.release.load(.acquire)) {
+                    core.compat.sleepNs(g.io, 100_000);
+                }
+            }
+            fn noop(_: ?*anyopaque) void {}
+        };
+        var gate: Gate = .{ .io = io };
+        var dummy_counter = core.JobCounter.init(0);
+
+        for (0..2) |_| {
+            try jobs.submit(.{ .func = Gate.block, .ctx = &gate, .counter = &dummy_counter });
+        }
+        while (gate.entered.load(.acquire) < 2) {
+            core.compat.sleepNs(io, 100_000);
+        }
+        for (0..64) |_| {
+            try jobs.submit(.{ .func = Gate.noop, .ctx = null, .counter = &dummy_counter });
+        }
+
+        // Next js.submit must grow NodePool and fail with OOM via js_failing.
+        js_failing.fail_index = js_failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, srv.forceReload(ready_h.raw()));
+        try std.testing.expectEqual(AssetState.ready, srv.state(ready_h.raw()));
+
+        js_failing.fail_index = js_failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, srv.forceReload(failed_h.raw()));
+        try std.testing.expectEqual(AssetState.failed, srv.state(failed_h.raw()));
+
+        js_failing.fail_index = js_failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, srv.load(loader_mod.TextAsset, path_new));
+        try std.testing.expectEqual(slots_before, srv.slots.count());
+        try std.testing.expectEqual(paths_before, srv.path_map.count());
+        try std.testing.expectEqual(@as(usize, 0), srv.stats().pending_jobs);
+
+        // Release gate and wait for filler jobs.
+        js_failing.fail_index = std.math.maxInt(usize);
+        gate.release.store(true, .release);
+        jobs.wait(&dummy_counter);
+
+        // Now verify failed enqueue never leaks into `shared.pending` while a worker is actively
+        // running a slow load and another worker is gated.
+        var gate2: Gate = .{ .io = io };
+        var dummy_counter2 = core.JobCounter.init(0);
+        try jobs.submit(.{ .func = Gate.block, .ctx = &gate2, .counter = &dummy_counter2 });
+        while (gate2.entered.load(.acquire) < 1) {
+            core.compat.sleepNs(io, 100_000);
+        }
+
+        const slow1_h = try srv.load(SlowAsset, path_slow1);
+        while (slow_state.entered.load(.acquire) < 1) {
+            core.compat.sleepNs(io, 100_000);
+        }
+        const slow2_h = try srv.load(SlowAsset, path_slow2);
+        // 1 node is currently held by slow2's queued jobWorkerTask -> 63 more exhaust the 64-node pool.
+        for (0..63) |_| {
+            try jobs.submit(.{ .func = Gate.noop, .ctx = null, .counter = &dummy_counter2 });
+        }
+
+        js_failing.fail_index = js_failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, srv.forceReload(ready_h.raw()));
+        try std.testing.expectEqual(AssetState.ready, srv.state(ready_h.raw()));
+        try std.testing.expectEqual(@as(usize, 1), srv.stats().pending_jobs); // only slow2
+
+        // Release both workers and confirm all valid queued jobs complete cleanly with zero UAF.
+        js_failing.fail_index = std.math.maxInt(usize);
+        slow_state.release.store(true, .release);
+        gate2.release.store(true, .release);
+        jobs.wait(&dummy_counter2);
+        try srv.waitAll(2_000_000_000);
+        try std.testing.expectEqual(@as(u32, 2), slow_state.invocations.load(.acquire));
+        try std.testing.expectEqual(AssetState.ready, srv.state(slow1_h.raw()));
+        try std.testing.expectEqual(AssetState.ready, srv.state(slow2_h.raw()));
+
+        // Subsequent forceReload and load succeed once OOM clears.
+        try core.compat.writeFileAll(io, path_ready, "reloaded-ready");
+        try srv.forceReload(ready_h.raw());
+        const new_h = try srv.load(loader_mod.TextAsset, path_new);
+        try srv.waitAll(2_000_000_000);
+        try std.testing.expectEqual(AssetState.ready, srv.state(ready_h.raw()));
+        try std.testing.expectEqualStrings("reloaded-ready", srv.get(loader_mod.TextAsset, ready_h).?.text);
+        try std.testing.expectEqual(AssetState.ready, srv.state(new_h.raw()));
+        try std.testing.expectEqualStrings("new-file", srv.get(loader_mod.TextAsset, new_h).?.text);
+
+        srv.release(new_h.raw());
+        srv.release(slow2_h.raw());
+        srv.release(slow1_h.raw());
+        srv.release(failed_h.raw());
+        srv.release(ready_h.raw());
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
 }

@@ -155,11 +155,14 @@ pub const TransientTexturePool = struct {
         var i: usize = self.entries.items.len;
         while (i > 0) {
             i -= 1;
-            const entry = self.entries.items[i];
+            const entry = &self.entries.items[i];
             if (!entry.used_this_frame and (self.current_frame -| entry.last_used_frame) > self.max_idle_frames) {
                 device.destroyTexture(entry.handle);
                 _ = self.entries.swapRemove(i);
                 reclaimed += 1;
+            } else {
+                entry.used_this_frame = false;
+                entry.frame_lifetime_count = 0;
             }
         }
         self.last_stats.pool_reclaimed_textures = reclaimed;

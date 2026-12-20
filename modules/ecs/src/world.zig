@@ -5,16 +5,31 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const core = @import("gamique_core");
 const Entity = @import("entity.zig").Entity;
 const ComponentStore = @import("store.zig").ComponentStore;
 
-/// Unique compile-time type identity backed by a static byte address.
-pub inline fn typeId(comptime T: type) usize {
-    const Tag = struct {
-        var anchor: u8 = 0;
-        const _keep_type = T;
+/// Deterministic 64-bit FNV-1a hash used for stable type identity across reloads and binaries.
+pub fn fnv1a64(bytes: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    return if (h == 0) 1 else h;
+}
+
+/// Unique compile-time type identity backed by a stable 64-bit FNV-1a hash of
+/// `T.reflect_name` (when declared on a container) or `@typeName(T)`.
+pub inline fn typeId(comptime T: type) u64 {
+    return comptime blk: {
+        const info = @typeInfo(T);
+        const name: []const u8 = if ((info == .@"struct" or info == .@"enum" or info == .@"union") and @hasDecl(T, "reflect_name"))
+            T.reflect_name
+        else
+            @typeName(T);
+        break :blk fnv1a64(name);
     };
-    return @intFromPtr(&Tag.anchor);
 }
 
 const ErasedStore = struct {
@@ -29,7 +44,7 @@ pub const World = struct {
     alive: std.ArrayList(bool) = .empty,
     free_indices: std.ArrayList(u32) = .empty,
     live_entities: usize = 0,
-    stores: std.AutoHashMapUnmanaged(usize, ErasedStore) = .empty,
+    stores: std.AutoHashMapUnmanaged(u64, ErasedStore) = .empty,
 
     pub fn init(gpa: Allocator) World {
         return .{ .gpa = gpa };
@@ -94,6 +109,12 @@ pub const World = struct {
         return @ptrCast(@alignCast(erased.ptr));
     }
 
+    /// Returns existing read-only dense store for `T`, or `null` if no `T` has been added yet.
+    pub fn storeConst(self: *const World, comptime T: type) ?*const ComponentStore(T) {
+        const erased = self.stores.get(typeId(T)) orelse return null;
+        return @ptrCast(@alignCast(erased.ptr));
+    }
+
     /// Ensures a dense `ComponentStore(T)` exists and returns it.
     pub fn ensureStore(self: *World, comptime T: type) !*ComponentStore(T) {
         const id = typeId(T);
@@ -142,6 +163,12 @@ pub const World = struct {
         return s.get(entity);
     }
 
+    pub fn has(self: *const World, comptime T: type, entity: Entity) bool {
+        if (!self.isAlive(entity)) return false;
+        const s = self.storeConst(T) orelse return false;
+        return s.getConst(entity) != null;
+    }
+
     pub fn remove(self: *World, comptime T: type, entity: Entity) bool {
         if (!self.isAlive(entity)) return false;
         const s = self.store(T) orelse return false;
@@ -174,6 +201,145 @@ pub const World = struct {
         else
             .c;
         return .{ .a = sa, .b = sb, .c = sc, .driver = driver };
+    }
+
+    /// Parallel single-component iteration over disjoint dense entity slices via `JobSystem`.
+    pub fn parallelForEach1(
+        self: *World,
+        comptime A: type,
+        jobs: *core.JobSystem,
+        grain_size: usize,
+        ctx: anytype,
+        comptime func: fn (ctx: @TypeOf(ctx), entity: Entity, a: *A) void,
+    ) !void {
+        const sa = self.store(A) orelse return;
+        try sa.parallelForEach(jobs, grain_size, ctx, func);
+    }
+
+    /// Parallel two-component iteration driving from the smaller dense array.
+    pub fn parallelForEach2(
+        self: *World,
+        comptime A: type,
+        comptime B: type,
+        jobs: *core.JobSystem,
+        grain_size: usize,
+        ctx: anytype,
+        comptime func: fn (ctx: @TypeOf(ctx), entity: Entity, a: *A, b: *B) void,
+    ) !void {
+        const sa = self.store(A) orelse return;
+        const sb = self.store(B) orelse return;
+        const drive_a = sa.len() <= sb.len();
+        const n = if (drive_a) sa.len() else sb.len();
+        if (n == 0) return;
+
+        const SliceCtx = struct {
+            sa: *ComponentStore(A),
+            sb: *ComponentStore(B),
+            drive_a: bool,
+            user_ctx: @TypeOf(ctx),
+        };
+        var sctx: SliceCtx = .{ .sa = sa, .sb = sb, .drive_a = drive_a, .user_ctx = ctx };
+        try jobs.parallelFor(n, grain_size, &sctx, struct {
+            fn run(s: *SliceCtx, start: usize, end: usize) void {
+                if (s.drive_a) {
+                    const ents = s.sa.entities();
+                    const vals = s.sa.values();
+                    for (start..end) |i| {
+                        const e = ents[i];
+                        if (s.sb.get(e)) |vb| {
+                            func(s.user_ctx, e, &vals[i], vb);
+                        }
+                    }
+                } else {
+                    const ents = s.sb.entities();
+                    const vals = s.sb.values();
+                    for (start..end) |i| {
+                        const e = ents[i];
+                        if (s.sa.get(e)) |va| {
+                            func(s.user_ctx, e, va, &vals[i]);
+                        }
+                    }
+                }
+            }
+        }.run);
+    }
+
+    /// Parallel three-component iteration driving from the smallest dense array.
+    pub fn parallelForEach3(
+        self: *World,
+        comptime A: type,
+        comptime B: type,
+        comptime C: type,
+        jobs: *core.JobSystem,
+        grain_size: usize,
+        ctx: anytype,
+        comptime func: fn (ctx: @TypeOf(ctx), entity: Entity, a: *A, b: *B, c: *C) void,
+    ) !void {
+        const sa = self.store(A) orelse return;
+        const sb = self.store(B) orelse return;
+        const sc = self.store(C) orelse return;
+        const la = sa.len();
+        const lb = sb.len();
+        const lc = sc.len();
+        const driver: View3(A, B, C).Driver = if (la <= lb and la <= lc)
+            .a
+        else if (lb <= lc)
+            .b
+        else
+            .c;
+        const n = @min(la, @min(lb, lc));
+        if (n == 0) return;
+
+        const SliceCtx = struct {
+            sa: *ComponentStore(A),
+            sb: *ComponentStore(B),
+            sc: *ComponentStore(C),
+            driver: View3(A, B, C).Driver,
+            user_ctx: @TypeOf(ctx),
+        };
+        var sctx: SliceCtx = .{ .sa = sa, .sb = sb, .sc = sc, .driver = driver, .user_ctx = ctx };
+        try jobs.parallelFor(n, grain_size, &sctx, struct {
+            fn run(s: *SliceCtx, start: usize, end: usize) void {
+                switch (s.driver) {
+                    .a => {
+                        const ents = s.sa.entities();
+                        const vals = s.sa.values();
+                        for (start..end) |i| {
+                            const e = ents[i];
+                            if (s.sb.get(e)) |vb| {
+                                if (s.sc.get(e)) |vc| {
+                                    func(s.user_ctx, e, &vals[i], vb, vc);
+                                }
+                            }
+                        }
+                    },
+                    .b => {
+                        const ents = s.sb.entities();
+                        const vals = s.sb.values();
+                        for (start..end) |i| {
+                            const e = ents[i];
+                            if (s.sa.get(e)) |va| {
+                                if (s.sc.get(e)) |vc| {
+                                    func(s.user_ctx, e, va, &vals[i], vc);
+                                }
+                            }
+                        }
+                    },
+                    .c => {
+                        const ents = s.sc.entities();
+                        const vals = s.sc.values();
+                        for (start..end) |i| {
+                            const e = ents[i];
+                            if (s.sa.get(e)) |va| {
+                                if (s.sb.get(e)) |vb| {
+                                    func(s.user_ctx, e, va, vb, &vals[i]);
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }.run);
     }
 };
 
@@ -348,4 +514,114 @@ test "World set enforces entity validity and liveness at runtime across all opti
     try std.testing.expectApproxEqAbs(@as(f32, 50.0), world.get(Pos, new_ent).?.x, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 60.0), world.get(Pos, new_ent).?.y, 1e-6);
     try std.testing.expect(world.get(Pos, old_ent) == null);
+}
+
+test "World parallelForEach1/2/3 matches serial view iteration across sparse components" {
+    const Pos = struct { x: f32, y: f32 };
+    const Vel = struct { vx: f32, vy: f32 };
+    const Acc = struct { ax: f32, ay: f32 };
+
+    const worker_counts = [_]u32{ 0, 4 };
+    for (worker_counts) |wc| {
+        var jobs = try core.JobSystem.init(std.testing.allocator, std.testing.io, .{ .worker_count = wc });
+        defer jobs.deinit();
+
+        var w_serial = World.init(std.testing.allocator);
+        defer w_serial.deinit();
+        var w_parallel = World.init(std.testing.allocator);
+        defer w_parallel.deinit();
+
+        var ents_s: [1000]Entity = undefined;
+        var ents_p: [1000]Entity = undefined;
+        for (0..1000) |i| {
+            const es = try w_serial.spawn();
+            const ep = try w_parallel.spawn();
+            ents_s[i] = es;
+            ents_p[i] = ep;
+
+            const fi: f32 = @floatFromInt(i);
+            try w_serial.set(es, Pos{ .x = fi, .y = -fi });
+            try w_parallel.set(ep, Pos{ .x = fi, .y = -fi });
+
+            if (i % 2 == 0) {
+                try w_serial.set(es, Vel{ .vx = 1.5, .vy = 0.5 });
+                try w_parallel.set(ep, Vel{ .vx = 1.5, .vy = 0.5 });
+            }
+            if (i % 3 == 0) {
+                try w_serial.set(es, Acc{ .ax = 0.25, .ay = -0.125 });
+                try w_parallel.set(ep, Acc{ .ax = 0.25, .ay = -0.125 });
+            }
+        }
+
+        // 1-component pass
+        const sa1 = w_serial.store(Pos).?;
+        for (sa1.values()) |*p| {
+            p.x += 1.0;
+        }
+        try w_parallel.parallelForEach1(Pos, &jobs, 64, {}, struct {
+            fn step(_: void, _: Entity, p: *Pos) void {
+                p.x += 1.0;
+            }
+        }.step);
+
+        // 2-component pass
+        var v2 = w_serial.view2(Pos, Vel);
+        while (v2.next()) |item| {
+            item.a.x += item.b.vx;
+            item.a.y += item.b.vy;
+        }
+        try w_parallel.parallelForEach2(Pos, Vel, &jobs, 64, {}, struct {
+            fn step(_: void, _: Entity, p: *Pos, v: *Vel) void {
+                p.x += v.vx;
+                p.y += v.vy;
+            }
+        }.step);
+
+        // 3-component pass
+        var v3 = w_serial.view3(Pos, Vel, Acc);
+        while (v3.next()) |item| {
+            item.a.x += item.c.ax;
+            item.a.y += item.c.ay;
+        }
+        try w_parallel.parallelForEach3(Pos, Vel, Acc, &jobs, 64, {}, struct {
+            fn step(_: void, _: Entity, p: *Pos, _: *Vel, a: *Acc) void {
+                p.x += a.ax;
+                p.y += a.ay;
+            }
+        }.step);
+
+        for (0..1000) |i| {
+            const ps = w_serial.get(Pos, ents_s[i]).?;
+            const pp = w_parallel.get(Pos, ents_p[i]).?;
+            try std.testing.expectApproxEqAbs(ps.x, pp.x, 1e-5);
+            try std.testing.expectApproxEqAbs(ps.y, pp.y, 1e-5);
+        }
+    }
+}
+
+test "typeId uses deterministic FNV-1a hash and honors reflect_name override" {
+    const Alpha = struct { a: u32 };
+    const Beta = struct { b: u32 };
+    const NamedA = struct {
+        pub const reflect_name: []const u8 = "gamique.test.SharedName";
+        v: u32,
+    };
+    const NamedB = struct {
+        pub const reflect_name: []const u8 = "gamique.test.SharedName";
+        v: f32,
+    };
+
+    try std.testing.expect(typeId(Alpha) != 0);
+    try std.testing.expect(typeId(Alpha) != typeId(Beta));
+    try std.testing.expectEqual(fnv1a64("gamique.test.SharedName"), typeId(NamedA));
+    try std.testing.expectEqual(typeId(NamedA), typeId(NamedB));
+
+    var w = World.init(std.testing.allocator);
+    defer w.deinit();
+    const e = try w.spawn();
+    try std.testing.expect(!w.has(Alpha, e));
+    try w.set(e, Alpha{ .a = 7 });
+    try std.testing.expect(w.has(Alpha, e));
+    try std.testing.expect(w.storeConst(Alpha) != null);
+    try std.testing.expect(w.storeConst(Beta) == null);
 }

@@ -18,6 +18,10 @@ const debug_draw_mod = @import("gamique_debug_draw");
 const render2d = @import("gamique_render2d");
 const render3d = @import("gamique_render3d");
 
+pub const perf_hud = @import("perf_hud.zig");
+pub const PerfHud = perf_hud.PerfHud;
+pub const PerfHudConfig = perf_hud.PerfHudConfig;
+
 pub const CopyHook = struct {
     ctx: ?*anyopaque = null,
     run: *const fn (copy_pass: *rhi.CopyPass, ctx: ?*anyopaque) anyerror!void,
@@ -52,6 +56,12 @@ pub const AppConfig = struct {
     shader_compiled_dir: []const u8 = "shaders/compiled",
     shader_src_dir: ?[]const u8 = null,
     shadercross_exe: ?[]const u8 = null,
+    /// Worker count for `App.jobs` (`null` -> `recommendedWorkerCount()` on GPU backends, `0` on `NullDevice`).
+    job_worker_count: ?u32 = null,
+    enable_perf_hud: bool = false,
+    perf_hud: PerfHudConfig = .{},
+    perf_hud_toggle_key: ?platform.Key = .f3,
+    perf_hud_compact_key: ?platform.Key = .f4,
 };
 
 pub const FrameContext = struct {
@@ -135,16 +145,19 @@ const OwnedStageBytecode = struct {
     spirv: ?[]u8 = null,
     dxil: ?[]u8 = null,
     msl: ?[]u8 = null,
+    wgsl: ?[]u8 = null,
 
     fn takeFrom(reloaded: *rhi.ReloadedShader) OwnedStageBytecode {
         const owned: OwnedStageBytecode = .{
             .spirv = reloaded.owned_spirv,
             .dxil = reloaded.owned_dxil,
             .msl = reloaded.owned_msl,
+            .wgsl = reloaded.owned_wgsl,
         };
         reloaded.owned_spirv = null;
         reloaded.owned_dxil = null;
         reloaded.owned_msl = null;
+        reloaded.owned_wgsl = null;
         return owned;
     }
 
@@ -152,6 +165,7 @@ const OwnedStageBytecode = struct {
         if (self.spirv) |b| gpa.free(b);
         if (self.dxil) |b| gpa.free(b);
         if (self.msl) |b| gpa.free(b);
+        if (self.wgsl) |b| gpa.free(b);
         self.* = .{};
     }
 };
@@ -160,6 +174,9 @@ pub const App = struct {
     parent_gpa: Allocator,
     io: core.Io,
     tracker: *core.TrackingAllocator,
+    alloc_registry: *core.AllocatorRegistry,
+    ecs_allocator: Allocator,
+    hud_allocator: Allocator,
     frame_arena: *core.FrameArena,
     hot_reload_arena: std.heap.ArenaAllocator,
     hot_reload_bytecodes: [hot_reload_stage_count]OwnedStageBytecode = @splat(.{}),
@@ -177,7 +194,13 @@ pub const App = struct {
     shader_reloader: rhi.ShaderHotReloader,
     world: ecs.World,
     schedule: ecs.Schedule,
+    jobs: core.JobSystem,
     profiler: core.Profiler,
+    frame_history: core.FrameHistory = .{},
+    hud: ?PerfHud = null,
+    perf_hud_config: PerfHudConfig = .{},
+    perf_hud_toggle_key: ?platform.Key = .f3,
+    perf_hud_compact_key: ?platform.Key = .f4,
 
     clear_color: math.Color,
     bundle_2d: ?render2d.ShaderBundle,
@@ -202,9 +225,24 @@ pub const App = struct {
 
         const gpa = tracker.allocator();
 
+        const alloc_registry = try parent_gpa.create(core.AllocatorRegistry);
+        errdefer parent_gpa.destroy(alloc_registry);
+        alloc_registry.* = core.AllocatorRegistry.init();
+
+        const rhi_trk = try alloc_registry.register("rhi", gpa, 32 * 1024 * 1024);
+        const graph_trk = try alloc_registry.register("graph", gpa, 8 * 1024 * 1024);
+        const pp_trk = try alloc_registry.register("postprocess", gpa, 4 * 1024 * 1024);
+        const r2d_trk = try alloc_registry.register("render2d", gpa, 16 * 1024 * 1024);
+        const r3d_trk = try alloc_registry.register("render3d", gpa, 32 * 1024 * 1024);
+        const dbg_trk = try alloc_registry.register("debug_draw", gpa, 2 * 1024 * 1024);
+        const ecs_trk = try alloc_registry.register("ecs", gpa, 16 * 1024 * 1024);
+        const jobs_trk = try alloc_registry.register("jobs", gpa, 4 * 1024 * 1024);
+        const arena_trk = try alloc_registry.register("frame_arena", gpa, 16 * 1024 * 1024);
+        const hud_trk = try alloc_registry.register("hud", gpa, 4 * 1024 * 1024);
+
         const frame_arena = try parent_gpa.create(core.FrameArena);
         errdefer parent_gpa.destroy(frame_arena);
-        frame_arena.* = core.FrameArena.initWithLimit(gpa, 16 * 1024 * 1024);
+        frame_arena.* = core.FrameArena.initWithLimit(arena_trk.allocator(), 16 * 1024 * 1024);
         errdefer frame_arena.deinit();
 
         var win = try platform.Window.init(.{
@@ -215,29 +253,29 @@ pub const App = struct {
         });
         errdefer win.deinit();
 
-        var dev = try rhi.Device.init(gpa, &win, .{
+        var dev = try rhi.Device.init(rhi_trk.allocator(), &win, .{
             .debug_validation = config.gpu_validation,
             .present_mode = config.present_mode,
             .preferred_driver = config.preferred_driver,
         });
         errdefer dev.deinit();
 
-        var transient_pool = graph_mod.TransientTexturePool.init(gpa);
+        var transient_pool = graph_mod.TransientTexturePool.init(graph_trk.allocator());
         errdefer transient_pool.deinit(&dev);
 
-        var pp_stack = try postprocess_mod.PostProcessStack.init(gpa, &dev, config.postprocess, config.shaders_postprocess);
+        var pp_stack = try postprocess_mod.PostProcessStack.init(pp_trk.allocator(), &dev, config.postprocess, config.shaders_postprocess);
         errdefer pp_stack.deinit(&dev);
 
-        var r2d = try render2d.Render2D.init(gpa, &dev, config.shaders_2d);
+        var r2d = try render2d.Render2D.init(r2d_trk.allocator(), &dev, config.shaders_2d);
         errdefer r2d.deinit(&dev);
 
-        var text = try render2d.MsdfTextRenderer.init(gpa, &dev, config.shaders_msdf);
+        var text = try render2d.MsdfTextRenderer.init(r2d_trk.allocator(), &dev, config.shaders_msdf);
         errdefer text.deinit(&dev);
 
-        var debug_draw = try debug_draw_mod.DebugDraw.init(gpa, &dev, config.shaders_debug);
+        var debug_draw = try debug_draw_mod.DebugDraw.init(dbg_trk.allocator(), &dev, config.shaders_debug);
         errdefer debug_draw.deinit(&dev);
 
-        var r3d = try render3d.Render3D.init(gpa, &dev, config.shaders_3d);
+        var r3d = try render3d.Render3D.init(r3d_trk.allocator(), &dev, config.shaders_3d);
         errdefer r3d.deinit(&dev);
 
         var reloader = rhi.ShaderHotReloader.init(gpa, config.shadercross_exe);
@@ -246,6 +284,25 @@ pub const App = struct {
 
         var hot_reload_arena = std.heap.ArenaAllocator.init(gpa);
         errdefer hot_reload_arena.deinit();
+
+        const effective_job_workers: u32 = config.job_worker_count orelse
+            if (rhi.Device == rhi.backend_null.NullDevice) 0 else core.JobSystem.recommendedWorkerCount();
+        var jobs = try core.JobSystem.init(jobs_trk.allocator(), io, .{
+            .worker_count = effective_job_workers,
+        });
+        errdefer jobs.deinit();
+
+        var hud_opt: ?PerfHud = null;
+        if (config.enable_perf_hud) {
+            hud_opt = try PerfHud.init(
+                hud_trk.allocator(),
+                &dev,
+                config.shaders_2d,
+                config.shaders_msdf,
+                config.perf_hud,
+            );
+        }
+        errdefer if (hud_opt) |*h| h.deinit(&dev);
 
         if (config.enable_shader_hot_reload) {
             try registerDefaultWatchedShaders(
@@ -261,6 +318,9 @@ pub const App = struct {
             .parent_gpa = parent_gpa,
             .io = io,
             .tracker = tracker,
+            .alloc_registry = alloc_registry,
+            .ecs_allocator = ecs_trk.allocator(),
+            .hud_allocator = hud_trk.allocator(),
             .frame_arena = frame_arena,
             .hot_reload_arena = hot_reload_arena,
             .window = win,
@@ -274,9 +334,14 @@ pub const App = struct {
             .debug_draw = debug_draw,
             .r3d = r3d,
             .shader_reloader = reloader,
-            .world = ecs.World.init(gpa),
+            .world = ecs.World.init(ecs_trk.allocator()),
             .schedule = .{},
+            .jobs = jobs,
             .profiler = core.Profiler.init(),
+            .hud = hud_opt,
+            .perf_hud_config = config.perf_hud,
+            .perf_hud_toggle_key = config.perf_hud_toggle_key,
+            .perf_hud_compact_key = config.perf_hud_compact_key,
             .clear_color = config.clear_color,
             .bundle_2d = config.shaders_2d,
             .bundle_msdf = config.shaders_msdf,
@@ -289,7 +354,11 @@ pub const App = struct {
 
     pub fn deinit(self: *App) void {
         self.device.waitIdle();
-        self.schedule.deinit(self.tracker.allocator());
+        if (self.hud) |*h| {
+            h.deinit(&self.device);
+        }
+        self.jobs.deinit();
+        self.schedule.deinit(self.ecs_allocator);
         self.world.deinit();
         self.shader_reload_hooks.deinit(self.tracker.allocator());
         self.shader_reloader.deinit();
@@ -316,6 +385,7 @@ pub const App = struct {
         }
 
         self.parent_gpa.destroy(self.frame_arena);
+        self.parent_gpa.destroy(self.alloc_registry);
         self.parent_gpa.destroy(self.tracker);
     }
 
@@ -375,6 +445,7 @@ pub const App = struct {
             .spirv_path = try std.fmt.allocPrint(arena, "{s}/{s}.spv", .{ compiled_dir, stem }),
             .dxil_path = try std.fmt.allocPrint(arena, "{s}/{s}.dxil", .{ compiled_dir, stem }),
             .msl_path = try std.fmt.allocPrint(arena, "{s}/{s}.msl", .{ compiled_dir, stem }),
+            .wgsl_path = try std.fmt.allocPrint(arena, "{s}/{s}.wgsl", .{ compiled_dir, stem }),
             .json_path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ compiled_dir, stem }),
         });
     }
@@ -401,6 +472,53 @@ pub const App = struct {
         return self.tracker.snapshot();
     }
 
+    pub inline fn allocatorRegistry(self: *App) *core.AllocatorRegistry {
+        return self.alloc_registry;
+    }
+
+    pub fn registerSubsystemAllocator(
+        self: *App,
+        name: [:0]const u8,
+        budget_bytes: usize,
+    ) !*core.TrackingAllocator {
+        return self.alloc_registry.register(name, self.tracker.allocator(), budget_bytes);
+    }
+
+    pub inline fn frameHistory(self: *const App) *const core.FrameHistory {
+        return &self.frame_history;
+    }
+
+    pub fn setPerfHudVisible(self: *App, visible: bool) !void {
+        self.perf_hud_config.visible = visible;
+        if (visible and self.hud == null) {
+            self.hud = try PerfHud.init(
+                self.hud_allocator,
+                &self.device,
+                self.bundle_2d,
+                self.bundle_msdf,
+                self.perf_hud_config,
+            );
+        } else if (self.hud) |*h| {
+            h.config.visible = visible;
+        }
+    }
+
+    pub fn togglePerfHud(self: *App) void {
+        const next = !self.isPerfHudVisible();
+        self.setPerfHudVisible(next) catch |err| {
+            core.log.app.err("failed to toggle PerfHud: {t}", .{err});
+        };
+    }
+
+    pub inline fn isPerfHudVisible(self: *const App) bool {
+        if (self.hud) |h| return h.config.visible;
+        return false;
+    }
+
+    pub inline fn isPerfHudActive(self: *const App) bool {
+        return self.isPerfHudVisible();
+    }
+
     /// Manually triggers a shader hot-reload check across all watched shaders.
     pub fn reloadShadersNow(self: *App) void {
         self.runHotReloadCheck(true);
@@ -408,12 +526,64 @@ pub const App = struct {
 
     /// Starts the next frame; returns `null` when the user or OS requests exit.
     pub fn beginFrame(self: *App) ?FrameContext {
+        return self.beginFrameMulti(&.{}, &.{}, &.{});
+    }
+
+    /// Starts the next frame while polling the primary window alongside any secondary OS windows
+    /// in a single global event drain so no secondary-window events are discarded.
+    pub fn beginFrameMulti(
+        self: *App,
+        extra_windows: []*platform.Window,
+        extra_inputs: []*platform.InputState,
+        extra_results: []platform.PollResult,
+    ) ?FrameContext {
+        std.debug.assert(extra_windows.len == extra_inputs.len and extra_windows.len == extra_results.len);
         if (!self.running) return null;
 
         const frame_start = core.compat.now(self.io);
         self.profiler.beginFrame();
 
-        const poll = self.window.pollEvents(&self.input);
+        const poll: platform.PollResult = if (extra_windows.len == 0)
+            self.window.pollEvents(&self.input)
+        else blk: {
+            const total = 1 + extra_windows.len;
+            var stack_wins: [16]*platform.Window = undefined;
+            var stack_inps: [16]*platform.InputState = undefined;
+            var stack_res: [16]platform.PollResult = undefined;
+            const arena = self.frame_arena.allocator();
+            const all_wins: []*platform.Window = if (total <= stack_wins.len)
+                stack_wins[0..total]
+            else
+                arena.alloc(*platform.Window, total) catch {
+                    const r = self.window.pollEvents(&self.input);
+                    break :blk r;
+                };
+            const all_inps: []*platform.InputState = if (total <= stack_inps.len)
+                stack_inps[0..total]
+            else
+                arena.alloc(*platform.InputState, total) catch {
+                    const r = self.window.pollEvents(&self.input);
+                    break :blk r;
+                };
+            const all_res: []platform.PollResult = if (total <= stack_res.len)
+                stack_res[0..total]
+            else
+                arena.alloc(platform.PollResult, total) catch {
+                    const r = self.window.pollEvents(&self.input);
+                    break :blk r;
+                };
+            all_wins[0] = &self.window;
+            all_inps[0] = &self.input;
+            all_res[0] = .{};
+            for (extra_windows, extra_inputs, 1..) |w, inp, i| {
+                all_wins[i] = w;
+                all_inps[i] = inp;
+                all_res[i] = .{};
+            }
+            platform.pollEventsMulti(all_wins, all_inps, all_res);
+            @memcpy(extra_results, all_res[1..total]);
+            break :blk all_res[0];
+        };
         if (poll.quit_requested) {
             self.running = false;
             return null;
@@ -424,10 +594,27 @@ pub const App = struct {
             self.runHotReloadCheck(false);
         }
 
+        if (self.perf_hud_toggle_key) |tk| {
+            if (self.input.isKeyJustPressed(tk)) {
+                self.togglePerfHud();
+            }
+        }
+        if (self.perf_hud_compact_key) |ck| {
+            if (self.input.isKeyJustPressed(ck)) {
+                self.perf_hud_config.compact = !self.perf_hud_config.compact;
+                if (self.hud) |*h| {
+                    h.config.compact = self.perf_hud_config.compact;
+                }
+            }
+        }
+
         self.r2d.beginFrame();
         self.text.beginFrame();
         self.debug_draw.beginFrame();
         self.r3d.beginFrame();
+        if (self.hud) |*h| {
+            h.beginFrame();
+        }
 
         return .{
             .dt = dt,
@@ -480,6 +667,9 @@ pub const App = struct {
             .live_heap_bytes = mem.live_bytes,
             .peak_heap_bytes = mem.peak_bytes,
         };
+        self.frame_history.pushStats(self.last_stats);
+        self.profiler.endFrame();
+        core.Profiler.plot("frame_ms", self.last_stats.frameTimeMs());
 
         self.frame_arena.reset();
     }
@@ -504,6 +694,19 @@ pub const App = struct {
         // zooms, teleports, and mode changes are never culled against previous-frame bounds.
         self.r2d.setCullViewport(sc.width, sc.height);
 
+        const hud_active = self.isPerfHudActive();
+        if (hud_active) {
+            self.hud.?.build(
+                sc.width,
+                sc.height,
+                self.last_stats,
+                &self.frame_history,
+                &self.profiler,
+                self.alloc_registry,
+                self.jobs.stats(),
+            );
+        }
+
         var graph = graph_mod.RenderGraph.init(frame.arena);
 
         const UploadCtx = struct { app: *App };
@@ -521,6 +724,9 @@ pub const App = struct {
                     try ctx.app.r2d.upload(&ctx.app.device, copy_pass);
                     try ctx.app.text.upload(&ctx.app.device, copy_pass);
                     try ctx.app.debug_draw.upload(&ctx.app.device, copy_pass);
+                    if (ctx.app.isPerfHudActive()) {
+                        try ctx.app.hud.?.upload(&ctx.app.device, copy_pass);
+                    }
                 }
             }.run,
         });
@@ -635,7 +841,7 @@ pub const App = struct {
         }
 
         // Unified 2D Overlay / HUD / MSDF Text / Debug Draw Pass
-        if (self.r2d.queuedCount() > 0 or self.text.queuedCount() > 0 or self.debug_draw.vertexCount2D() > 0) {
+        if (self.r2d.queuedCount() > 0 or self.text.queuedCount() > 0 or self.debug_draw.vertexCount2D() > 0 or hud_active) {
             const color_load = try frame.arena.dupe(graph_mod.GraphColorAttachment, &.{.{
                 .target = .swapchain,
                 .load_op = .load,
@@ -656,6 +862,9 @@ pub const App = struct {
                         ctx.app.r2d.render(rp, ctx.w, ctx.h);
                         ctx.app.text.renderWithWorld(rp, screen_vp, world_vp, ctx.w, ctx.h);
                         ctx.app.debug_draw.render2D(rp, world_vp, ctx.w, ctx.h);
+                        if (ctx.app.isPerfHudActive()) {
+                            ctx.app.hud.?.render(rp, screen_vp, ctx.w, ctx.h);
+                        }
                     }
                 }.run,
             });
@@ -885,6 +1094,11 @@ pub const App = struct {
                     self.bundle_2d = b;
                     applied_stages += self.commitPendingStage(gpa, .sprite2d_vert, &pending_bytecodes);
                     applied_stages += self.commitPendingStage(gpa, .sprite2d_frag, &pending_bytecodes);
+                    if (self.hud) |*h| {
+                        h.setShaders(&self.device, b, null) catch |err| {
+                            core.log.app.err("failed to reload PerfHud 2D shaders: {t}", .{err});
+                        };
+                    }
                 } else |err| {
                     core.log.app.err("failed to reload 2D shaders: {t}", .{err});
                 }
@@ -896,6 +1110,11 @@ pub const App = struct {
                     self.bundle_msdf = b;
                     applied_stages += self.commitPendingStage(gpa, .msdf_text_vert, &pending_bytecodes);
                     applied_stages += self.commitPendingStage(gpa, .msdf_text_frag, &pending_bytecodes);
+                    if (self.hud) |*h| {
+                        h.setShaders(&self.device, null, b) catch |err| {
+                            core.log.app.err("failed to reload PerfHud MSDF shaders: {t}", .{err});
+                        };
+                    }
                 } else |err| {
                     core.log.app.err("failed to reload MSDF shaders: {t}", .{err});
                 }
@@ -1010,6 +1229,7 @@ fn registerDefaultWatchedShaders(
             .spirv_path = try std.fmt.allocPrint(arena, "{s}/{s}.spv", .{ compiled_dir, s.stem }),
             .dxil_path = try std.fmt.allocPrint(arena, "{s}/{s}.dxil", .{ compiled_dir, s.stem }),
             .msl_path = try std.fmt.allocPrint(arena, "{s}/{s}.msl", .{ compiled_dir, s.stem }),
+            .wgsl_path = try std.fmt.allocPrint(arena, "{s}/{s}.wgsl", .{ compiled_dir, s.stem }),
             .json_path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ compiled_dir, s.stem }),
         });
     }
@@ -1485,4 +1705,227 @@ test "App hot-reloads PBR compute/graphics shaders and custom compute hooks clea
     try std.testing.expectEqualStrings("spv-pbr_mesh.frag-v1", app.bundle_pbr.?.mesh_frag.spirv.?);
     try std.testing.expectEqual(@as(usize, 1), hook_state.called);
     try std.testing.expectEqual(@as(u32, 64), hook_state.last_thread_x);
+}
+
+test "App Milestone 0.6 wires PerfHud, JobSystem, AllocatorRegistry, and FrameHistory with zero leaks" {
+    var app = try App.init(std.testing.allocator, std.testing.io, .{
+        .title = "Milestone 0.6 Headless Test",
+        .width = 800,
+        .height = 600,
+        .shaders_2d = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs2d" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs2d" },
+        },
+        .shaders_msdf = .{
+            .vertex = .{ .stage = .vertex, .spirv = "vs_msdf" },
+            .fragment = .{ .stage = .fragment, .spirv = "fs_msdf" },
+        },
+        .postprocess = .{ .enabled = false },
+        .job_worker_count = 2,
+        .enable_perf_hud = true,
+    });
+    defer app.deinit();
+
+    try std.testing.expect(app.isPerfHudVisible());
+    try std.testing.expectEqual(@as(u32, 2), app.jobs.workerCount());
+
+    const game_trk = try app.registerSubsystemAllocator("gameplay", 4096);
+    const buf = try game_trk.allocator().alloc(u8, 512);
+    defer game_trk.allocator().free(buf);
+
+    for (0..4) |_| {
+        const frame = app.beginFrame().?;
+        // Parallel ECS job inside App frame
+        var counter = core.JobCounter.init(0);
+        try app.jobs.submit(.{
+            .func = struct {
+                fn noop(_: ?*anyopaque) void {}
+            }.noop,
+            .counter = &counter,
+        });
+        app.jobs.wait(&counter);
+        app.endFrame(frame);
+    }
+
+    try std.testing.expectEqual(@as(usize, 4), app.frameHistory().len());
+    try std.testing.expect(app.stats().draw_calls >= 2);
+    try std.testing.expect(app.jobs.stats().jobs_executed >= 4);
+
+    if (core.profiler.enabled) {
+        var zone_buf: [core.Profiler.max_zones]core.ZoneSample = undefined;
+        const prev_zones = app.profiler.prevSnapshot(&zone_buf);
+        var saw_upload = false;
+        var saw_render3d = false;
+        var saw_render2d = false;
+        for (prev_zones) |z| {
+            if (std.mem.eql(u8, z.name(), "upload.renderers")) saw_upload = true;
+            if (std.mem.eql(u8, z.name(), "pass.render3d")) saw_render3d = true;
+            if (std.mem.eql(u8, z.name(), "pass.render2d")) saw_render2d = true;
+        }
+        try std.testing.expect(saw_upload);
+        try std.testing.expect(saw_render3d);
+        try std.testing.expect(saw_render2d);
+    }
+
+    // Toggle HUD off and verify 2D pass is skipped when no other 2D draws are queued
+    app.togglePerfHud();
+    try std.testing.expect(!app.isPerfHudVisible());
+    const f5 = app.beginFrame().?;
+    app.endFrame(f5);
+    try std.testing.expectEqual(@as(u32, 0), app.stats().draw_calls);
+    try std.testing.expectEqual(@as(usize, 5), app.frameHistory().len());
+
+    // Reference perf_hud decls
+    _ = perf_hud;
+}
+
+test {
+    _ = perf_hud;
+}
+
+test "App shader hot-reload owns WGSL bytecode across default and PBR reloads without UAF or leaks" {
+    const io = std.testing.io;
+    const tmp_dir = ".zig-cache/tmp_app_wgsl_hot_reload_test";
+    std.Io.Dir.cwd().createDirPath(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const default_stems = [_][]const u8{
+        "sprite2d.vert",
+        "sprite2d.frag",
+        "msdf_text.vert",
+        "msdf_text.frag",
+        "debug_line.vert",
+        "debug_line.frag",
+        "mesh3d_basic.vert",
+        "mesh3d_basic.frag",
+        "fullscreen.vert",
+        "bloom_prefilter.frag",
+        "kawase_down.frag",
+        "kawase_up.frag",
+        "tonemap.frag",
+        "fxaa.frag",
+    };
+
+    var path_buf: [256]u8 = undefined;
+    var data_buf: [128]u8 = undefined;
+    const gfx_json =
+        \\{ "samplers": 1, "storage_textures": 0, "storage_buffers": 0, "uniform_buffers": 1 }
+    ;
+    const cs_json =
+        \\{ "samplers": 0, "readonly_storage_textures": 0, "readonly_storage_buffers": 1, "readwrite_storage_textures": 0, "readwrite_storage_buffers": 1, "uniform_buffers": 1, "threadcount_x": 64, "threadcount_y": 1, "threadcount_z": 1 }
+    ;
+
+    for (default_stems) |stem| {
+        const wgsl_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.wgsl", .{ tmp_dir, stem });
+        const wgsl_data = try std.fmt.bufPrint(&data_buf, "// wgsl-{s}-v1", .{stem});
+        try core.compat.writeFileAll(io, wgsl_path, wgsl_data);
+        const json_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.json", .{ tmp_dir, stem });
+        try core.compat.writeFileAll(io, json_path, gfx_json);
+    }
+
+    const pbr_stems = [_][]const u8{
+        "frustum_cull.comp",
+        "cluster_cull.comp",
+        "pbr_shadow.vert",
+        "pbr_shadow.frag",
+        "pbr_shadow_mask.vert",
+        "pbr_shadow_mask.frag",
+        "pbr_mesh.vert",
+        "pbr_mesh.frag",
+        "skybox.vert",
+        "skybox.frag",
+    };
+    for (pbr_stems) |stem| {
+        const wgsl_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.wgsl", .{ tmp_dir, stem });
+        const wgsl_data = try std.fmt.bufPrint(&data_buf, "// wgsl-{s}-v1", .{stem});
+        try core.compat.writeFileAll(io, wgsl_path, wgsl_data);
+        const json_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.json", .{ tmp_dir, stem });
+        const is_cs = std.mem.endsWith(u8, stem, ".comp");
+        try core.compat.writeFileAll(io, json_path, if (is_cs) cs_json else gfx_json);
+    }
+
+    var app = try App.init(std.testing.allocator, io, .{
+        .title = "WGSL Hot Reload Ownership Test",
+        .width = 320,
+        .height = 240,
+        .shaders_2d = .{
+            .vertex = .{ .stage = .vertex, .wgsl = "init-2d-vs" },
+            .fragment = .{ .stage = .fragment, .wgsl = "init-2d-fs" },
+        },
+        .postprocess = .{ .enabled = false },
+        .enable_shader_hot_reload = true,
+        .shader_compiled_dir = tmp_dir,
+    });
+    defer app.deinit();
+
+    const init_pbr: render3d.PbrShaderBundle = .{
+        .frustum_cull = .{ .wgsl = "init_cull", .threadcount_x = 64 },
+        .cluster_cull = .{ .wgsl = "init_cluster", .threadcount_x = 64 },
+        .shadow_vert = .{ .stage = .vertex, .wgsl = "init_svs" },
+        .shadow_frag = .{ .stage = .fragment, .wgsl = "init_sfs" },
+        .shadow_mask_vert = .{ .stage = .vertex, .wgsl = "init_smvs" },
+        .shadow_mask_frag = .{ .stage = .fragment, .wgsl = "init_smfs" },
+        .mesh_vert = .{ .stage = .vertex, .wgsl = "init_mvs" },
+        .mesh_frag = .{ .stage = .fragment, .wgsl = "init_mfs" },
+        .skybox_vert = .{ .stage = .vertex, .wgsl = "init_skvs" },
+        .skybox_frag = .{ .stage = .fragment, .wgsl = "init_skfs" },
+    };
+    var pbr = try render3d.PbrRenderer.init(app.allocator(), &app.device, init_pbr, .{});
+    defer pbr.deinit(&app.device);
+
+    app.bindPbrHotReload(&pbr, init_pbr);
+    try app.watchPbrShaders(tmp_dir, null);
+
+    // 1. Initial full reload: owned WGSL slices must survive past runHotReloadCheck return.
+    app.reloadShadersNow();
+    try std.testing.expectEqualStrings("// wgsl-sprite2d.vert-v1", app.bundle_2d.?.vertex.wgsl.?);
+    try std.testing.expectEqualStrings("// wgsl-sprite2d.frag-v1", app.bundle_2d.?.fragment.wgsl.?);
+    try std.testing.expectEqualStrings("// wgsl-frustum_cull.comp-v1", app.bundle_pbr.?.frustum_cull.wgsl.?);
+    try std.testing.expectEqualStrings("// wgsl-pbr_mesh.frag-v1", app.bundle_pbr.?.mesh_frag.wgsl.?);
+
+    // 2. Repeated partial WGSL reloads replace owned buffers cleanly with steady live_bytes.
+    const baseline_live = app.memoryStats().live_bytes;
+    const versions = [_][]const u8{ "v2", "v3", "v4" };
+    for (versions) |ver| {
+        const frag_src = try std.fmt.bufPrint(&data_buf, "// wgsl-sprite2d.frag-{s}", .{ver});
+        try core.compat.writeFileAll(io, tmp_dir ++ "/sprite2d.frag.wgsl", frag_src);
+        var cull_buf: [128]u8 = undefined;
+        const cull_src = try std.fmt.bufPrint(&cull_buf, "// wgsl-frustum_cull.comp-{s}", .{ver});
+        try core.compat.writeFileAll(io, tmp_dir ++ "/frustum_cull.comp.wgsl", cull_src);
+        for (app.shader_reloader.watched.items) |*w| {
+            if (std.mem.eql(u8, w.name, "sprite2d.frag") or std.mem.eql(u8, w.name, "frustum_cull.comp")) {
+                w.last_mtime = 0;
+            }
+        }
+        app.runHotReloadCheck(false);
+        try std.testing.expectEqualStrings("// wgsl-sprite2d.vert-v1", app.bundle_2d.?.vertex.wgsl.?);
+        try std.testing.expectEqualStrings(frag_src, app.bundle_2d.?.fragment.wgsl.?);
+        try std.testing.expectEqualStrings(cull_src, app.bundle_pbr.?.frustum_cull.wgsl.?);
+        try std.testing.expectEqualStrings("// wgsl-pbr_mesh.frag-v1", app.bundle_pbr.?.mesh_frag.wgsl.?);
+        try std.testing.expectEqual(baseline_live, app.memoryStats().live_bytes);
+    }
+}
+
+test "App.beginFrameMulti polls secondary window events without dropping" {
+    var app = try App.init(std.testing.allocator, std.testing.io, .{
+        .title = "Multi-Window Poll Test",
+        .width = 320,
+        .height = 240,
+        .postprocess = .{ .enabled = false },
+    });
+    defer app.deinit();
+
+    var sec_win = try platform.Window.init(.{ .width = 480, .height = 360 });
+    defer sec_win.deinit();
+    try app.device.claimWindow(&sec_win);
+    defer app.device.releaseWindow(&sec_win);
+
+    var sec_inp: platform.InputState = .{};
+    sec_win.quit_requested = true;
+    var sec_res = [_]platform.PollResult{.{}};
+    var extra_wins = [_]*platform.Window{&sec_win};
+    var extra_inps = [_]*platform.InputState{&sec_inp};
+    const frame = app.beginFrameMulti(&extra_wins, &extra_inps, &sec_res).?;
+    try std.testing.expect(sec_res[0].quit_requested);
+    app.endFrame(frame);
 }

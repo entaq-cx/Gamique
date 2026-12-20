@@ -9,6 +9,8 @@ const build_options = @import("gamique_options");
 pub const types = @import("types.zig");
 pub const backend_null = @import("backend_null.zig");
 pub const backend_sdl3 = @import("backend_sdl3.zig");
+pub const webgpu_c_api = @import("webgpu_c_api.zig");
+pub const backend_webgpu = @import("backend_webgpu.zig");
 pub const shader_reflection = @import("shader_reflection.zig");
 pub const shader_hot_reload = @import("shader_hot_reload.zig");
 
@@ -18,6 +20,10 @@ pub const ShaderHandle = types.ShaderHandle;
 pub const PipelineHandle = types.PipelineHandle;
 pub const ComputePipelineHandle = types.ComputePipelineHandle;
 pub const SamplerHandle = types.SamplerHandle;
+pub const ReadbackHandle = types.ReadbackHandle;
+pub const ReadbackStatus = types.ReadbackStatus;
+pub const TextureDownloadRegion = types.TextureDownloadRegion;
+pub const BufferDownloadRegion = types.BufferDownloadRegion;
 
 pub const PresentMode = types.PresentMode;
 pub const DeviceConfig = types.DeviceConfig;
@@ -85,11 +91,13 @@ pub const ShaderHotReloader = shader_hot_reload.ShaderHotReloader;
 
 const ActiveBackend = switch (build_options.rhi_backend) {
     .sdl3 => backend_sdl3,
+    .webgpu => backend_webgpu,
     .null => backend_null,
 };
 
 pub const Device = switch (build_options.rhi_backend) {
     .sdl3 => backend_sdl3.Sdl3Device,
+    .webgpu => backend_webgpu.WebGpuDevice,
     .null => backend_null.NullDevice,
 };
 
@@ -103,6 +111,8 @@ test {
     _ = types;
     _ = backend_null;
     _ = backend_sdl3;
+    _ = backend_webgpu;
+    _ = webgpu_c_api;
     _ = shader_reflection;
     _ = shader_hot_reload;
 }

@@ -2,8 +2,8 @@
 
 Gamique's roadmap delivers usable, testable increments at every milestone while enforcing two strict release gates:
 
-- **Gamique will reach version `0.1` (`0.1.0`) only when a complete game can be made with it** (rendering, input, asset loading, audio, and physics/gameplay loop). Pre-`0.1` bring-up builds carry `0.0.x-dev` version numbers (`0.0.5-dev` currently).
-- **Gamique will not tag `1.0.0` until Zig `1.0.0` ships.**
+- **Gamique will reach version `0.1` (`0.1.0`) only when a complete game can be made with it** (rendering, input, reflection/scenes, asset loading, audio, physics, UI, editor, and export pipeline). Pre-`0.1` bring-up builds carry `0.0.x-dev` version numbers (`0.0.9-dev` currently).
+- **Gamique will not tag `1.0.0` until Zig `1.0.0` ships and both complete 2D and 3D showcase reference games are built with it.**
 
 The numbered milestones below (`0.1`, `0.2`, ...) track internal development stages toward playable-game readiness (`0.1.0`) and beyond.
 
@@ -58,7 +58,7 @@ The numbered milestones below (`0.1`, `0.2`, ...) track internal development sta
 
 ---
 
-## Milestone `0.5.0` — Assets, Spatial Audio & Physics *(Current)*
+## Milestone `0.5.0` — Assets, Spatial Audio & Physics *(Completed)*
 
 - **`gamique_assets`**: Background threaded streaming (`AssetServer`), generation-safe typed `AssetHandle(T)`, cycle-checked `DependencyGraph`, reference counting, and dev hot-reload file watchers & hooks (`HotReloadHook`) with topological dependent propagation.
 - **`gamique_audio`**: Lock-free SPSC-queued DSP mixer (`Mixer` + `AudioEngine`) built over `SDL_AudioStream` (plus headless `NullAudioBackend`), supporting chunked streaming WAV playback (`AudioStreamSource`), SFX voices, per-bus effects (`BiquadFilter`, `StereoDelay`, `SoftLimiter`), and 2D/3D equal-power spatial panning, attenuation & Doppler shift.
@@ -67,18 +67,102 @@ The numbered milestones below (`0.1`, `0.2`, ...) track internal development sta
 
 ---
 
-## Milestone `0.6.0` — Job System, Deep Profiling & Multi-Platform Polish
+## Milestone `0.6.0` — Job System, Deep Profiling & Multi-Platform Polish *(Completed)*
 
-- Work-stealing multi-threaded job scheduler integrated with `gamique_ecs` parallel slices and asset streaming.
-- Optional Tracy profiler bridge plugged into `gamique_core/profiler.zig` with zero API change to game code.
-- Live in-engine frame-time graph & per-subsystem allocator budget HUD (optional debug overlay).
-- Full CI parity across Windows (D3D12/Vulkan), Linux (Vulkan), and macOS (Metal).
-- Exploratory spike for Web/WASM (`SDL3` Emscripten / WebGPU RHI backend).
+- **Work-Stealing Multi-Threaded Job System (`gamique_core/jobs.zig`, `gamique_ecs`, `gamique_assets`)**: Lock-free Chase-Lev `WorkStealingDeque`, cooperative `wait()`, `parallelFor()`, and synchronous `worker_count == 0` / WASM support, integrated with `World.parallelForEach1/2/3`, `Schedule.runStageWithJobs` parallel system groups, and `AssetServerConfig.job_system`.
+- **Optional Tracy Profiler Bridge (`gamique_core/tracy.zig`, `-Dtracy=true`)**: Hand-curated C-ABI `TracyC` bridge plugged transparently into `Profiler` (static/dynamic zones, frame marks, plots, messages, worker thread names), `TrackingAllocator` (named memory tracking), `RenderGraph` passes, and `Schedule` systems with zero API change to game code.
+- **Live Frame-Time Graph & Allocator Budget HUD (`gamique_app/perf_hud.zig`, `AllocatorRegistry`, `FrameHistory`)**: 120-frame percentile ring buffer (`p95`/`p99`/`1% low FPS`), fixed-capacity per-subsystem `AllocatorRegistry` budgets, and zero-steady-state-alloc `PerfHud` overlay (`F3` toggle, `F4` compact mode, showcased in `zig build run-06-live`).
+- **Multi-Platform CI Parity**: Cross-OS `detectSdl3Prefix()` / `linkSdl3()` in `build.zig`, `scripts/fetch_deps.sh` for Linux/macOS, `zig build check-platforms` cross-compiling Windows/Linux/macOS/WASM32, and `.github/workflows/ci.yml` matrix across Windows (D3D12/Vulkan), Linux (Vulkan), and macOS (Metal).
+- **Exploratory Web / WASM Spike (`-Drhi=webgpu`, `zig build wasm-spike`)**: Hand-curated `webgpu_c_api.zig`, `WebGpuDevice` RHI backend (`WGSL` format support), `WebWindow` + `MainLoopRunner`, live `wasm32-freestanding` ECS + WebGPU HTML5 canvas spike (`examples/wasm_spike/`), and technical report (`docs/web-wasm-spike.md`).
 
 ---
 
-## Milestone `1.0.0` — Stable Release *(Gated on Zig `1.0.0`)*
+## Milestone `0.7.0` — Reflection, Scene Graph, Serialization & Enhanced Input *(Completed)*
 
-- **Hard Prerequisite**: Zig `1.0.0` officially released and adopted across all Gamique modules.
-- Frozen public APIs across all core and rendering modules with strict SemVer guarantees.
-- Complete API reference, migration guides, performance cookbook, and showcase 2D & 3D reference games.
+- **Comptime Reflection & Type Registry (`gamique_reflect`)**: Pure-Zig `@typeInfo` metadata generation (`FieldDesc`, ranges, tooltips, categories, asset/entity refs, version tags) and stable FNV-1a `TypeHash` runtime registration—replacing process-local pointer-address `typeId(T)` across serialization, editor inspection, Undo/Redo diffs, and hot-reloadable game DLLs.
+- **Scene Graph, Transform Hierarchy & Prefabs (`gamique_scene`)**:
+  - Intrusive O(1) sibling-list hierarchy (`Parent`, `HierarchyLink`) with parallel depth-sorted `GlobalTransform2D/3D` propagation via `JobSystem`.
+  - Core scene components (`Uuid`, `Name`, `TagMask`, `LayerMask`, `Visibility`, `CameraComponent`, `MeshComponent`, `SpriteComponent`, `TilemapComponent`, `LightComponent`, `AudioSourceComponent`, `AudioListenerComponent`, `RigidBody2D/3D`, `Collider2D/3D`) and automatic ECS↔Render/Physics/Audio sync schedules.
+  - Nested `.gprefab` instantiation with sparse field-level `PropertyOverride` tracking and live propagation.
+  - Git-friendly deterministic text scene/prefab format (`.gscene`, `.gprefab`, `.gproj`), fast cooked binary format (`.gbin`), versioned `SaveGameArchive` with `XxHash64` checksums, and frame-buffered `EventQueue(T)` signals in `gamique_ecs`.
+- **Enhanced Input, Gamepads & Desktop OS Integration (`gamique_sdl3`, `gamique_platform`, `gamique_input`)**:
+  - SDL3 C-ABI expansion (verified by `abi_parity_test.zig`): UTF-8 text input & IME editing (`SDL_StartTextInput`, `TextInputEvent`, `TextEditingEvent`), clipboard, OS system cursors, relative mouse / capture mode, custom titlebar hit-testing, OS file drag-and-drop, native open/save/folder dialogs, and `SDL_Gamepad` + haptics.
+  - Priority-stacked `InputMappingContext` & `InputAction` (digital, axis1D, axis2D) with triggers (`pressed`, `released`, `hold`, `tap`, `chord`), modifiers (`deadzone`, `scale`, `invert`, `smooth`, `swizzle`), and persistent user keybinds.
+- **Multi-Window RHI & GPU Readback (`gamique_rhi`)**:
+  - Multi-window swapchain claiming on a single `rhi.Device` (`claimWindow`, `releaseWindow`, `acquireSwapchainFor`) to power floating OS editor windows and multi-monitor views.
+  - Async GPU texture and buffer downloads (`CopyPass.downloadTexture` / `downloadBuffer` via `GPUTransferBufferUsage.download` + fence polling) for viewport ID-buffer picking and thumbnail capture.
+
+---
+
+## Milestone `0.8.0` — Ground-Up Unified In-House UI Framework (`gamique_ui`) *(Completed)*
+
+See [UI Framework Architecture](ui-architecture.md) for the complete technical design.
+
+- **Hybrid Immediate-Declarative + Retained State Core**: Frame-arena flat `UiBox` tree rebuilt declaratively in Zig with zero steady-state heap allocations, paired with a `UiId`-keyed `RetainedStore` (focus, capture, scroll velocity, UTF-8/IME text editor state, animation interpolation, virtual list windows, and optional dirty-region draw caching).
+- **4-Stage Linear Flexbox & Constraint Solver**: Bottom-up intrinsic widths → top-down grow/percent & text line-wrapping → bottom-up intrinsic heights → top-down final rects, scrolling, and clipped scissor hierarchy.
+- **Unified GPU UI Renderer**: Instanced analytical SDF rounded-rect shader (`ui_rect.vert/frag.hlsl` supporting per-corner radii, borders, soft drop shadows, gradients, 9-slice, and arbitrary offscreen `rhi.TextureHandle` viewport embeds), anti-aliased polyline/Bezier spline shader (`ui_curve.vert/frag.hlsl`), HiDPI dynamic TrueType/OpenType glyph atlas + existing `MsdfFont` integration, and scissor-aware batching.
+- **Theme Tokens, Widget Library & In-Game `UiCanvas`**: Hot-swappable design tokens, full Tier-1 primitive/editor widgets (`DragFloat`, `TextInput`, `VirtualList`, `TreeView`, `Table`, `ColorPicker`, `CurveEditor`, `MenuBar`, `Modal`), plus Tier-2 in-game HUD/Menu `UiCanvas` with DPI scaling modes, safe areas, directional Gamepad/Keyboard focus navigation, and world-space diegetic UI.
+
+---
+
+## Milestone `0.9.0` — Animation, Particles, Navigation & Production Assets *(Completed)*
+
+- **Animation System (`gamique_anim`)**:
+  - 3D Skeletal `AnimationGraph` state machine with typed parameters, smooth cross-fades, 1D/2D Blend Spaces, bone masks / additive layering, animation notify events, root-motion extraction, and 2-bone / FABRIK Inverse Kinematics.
+  - 2D Sprite-sheet clip animation (`SpriteClip` with variable frame timings and events) and 2D hierarchical bone/cutout tracks.
+  - Generic `Timeline` / cubic Bezier `AnimationCurve` system animating any `gamique_reflect` component property.
+- **Unified 2D & 3D Particle / VFX System (`gamique_particles`)**:
+  - Dual CPU/JobSystem + **GPU Compute Particle Simulator** (`particle_emit.comp`, `particle_sim.comp`, `particle_render.vert/frag`) running inside `RenderGraph` with indirect instanced draws.
+  - Modular emitter shapes, gravity/drag/curl-noise fields, color/size-over-lifetime LUTs, texture flipbooks, soft depth-fade, and ribbon/trail renderers.
+- **AI Navigation & Pathfinding (`gamique_nav`)**:
+  - 2D Tilemap/grid A*, Jump Point Search, and multi-agent Flow Fields integrated directly with `render2d.Tilemap`.
+  - 3D voxel-heightfield NavMesh builder, polygon A* + funnel path smoothing, dynamic obstacle carving, off-mesh links, and RVO/ORCA local crowd avoidance.
+- **Production Asset Pipeline & Gameplay Utilities (`gamique_assets`, `gamique_audio`, `gamique_scene`)**:
+  - Persistent `AssetUuid` database with `.gmeta` import sidecars so moving/renaming files never breaks scene or prefab references.
+  - Expanded format coverage: Ogg Vorbis & FLAC audio decoding, JPEG/HDR/KTX2 (BC7/BC5/ASTC) textures, TTF/OTF fonts.
+  - Virtual File System (`Vfs`) mounting loose directories in dev (hot-reloadable) and compressed indexed `.gpak` archives in release builds.
+  - Reusable 2D & 3D Gameplay Camera controllers (smooth follow, deadzone, bounds, trauma screen shake, FPS/TPS collision spring-arm, camera blend stack).
+
+---
+
+## Milestone `0.10.0` — Gamique Engine Editor (`gamique_editor`) *(Planned)*
+
+See [Engine Editor Architecture](editor-architecture.md) for the complete architecture and workspace layout specification.
+
+- **Docking Workspace & Multi-OS-Window Shell (`DockManager`)**: Unreal `FTabManager`-inspired binary split tree + tab stacks, interactive docking compass, collapsible `Ctrl+Space` Content Drawer, native floating OS windows via multi-window `rhi.Device`, layout presets, and `.zon` persistence.
+- **Core Editor Panels**: Scene Outliner (`VirtualList` + drag-drop reparenting + prefab badges), tabbed Scene & Game Viewports (embedded offscreen `RenderGraph`, 2D/3D/HD-2D toggle, PBR/Cluster/Shadow debug views), Reflection-driven Details/Inspector (multi-object editing, custom drawers, prefab override revert/apply), Asset Browser (UUID search + async GPU thumbnails), Console (`core.log` sink), and embedded Profiler / Allocator Budget / `RenderGraph` DAG Inspector.
+- **Interactive Authoring & Undo/Redo**: Transactional `CommandHistory` with continuous drag coalescing, screen-size-invariant 2D/3D Translate/Rotate/Scale & component Gizmos, GPU `r32_uint` ID-buffer click/marquee picking, and selection silhouette outline pass.
+- **Play-In-Editor (PIE) & Native Zig Hot-Reload (`GameModuleHost`)**: Isolated cloned PIE world (Play / Pause / Step / Eject / Stop) plus background-compiled hot-reloadable Zig game DLL/SO/dylib swapping with state preservation and static linking in shipping builds.
+- **Built-In Document Editors**: Prefab Isolation Stage, live PBR Material Editor, 2D Tilemap & Shadow-Occluder Painter, Animation Timeline / Curve Editor, and WYSIWYG `UiCanvas` Visual Editor.
+
+---
+
+## Milestone `0.11.0` — CLI Tooling, Packaging & `0.1.0` Playable-Game Gate *(Planned)*
+
+- **Project CLI & Export Pipeline (`tools/gamique_cli`)**:
+  - `gamique new <name> --template=2d|3d|hd2d` project generator.
+  - `gamique cook` offline asset cooker (shaders, compressed textures, `.gscene` → `.gbin`, `.gpak` archive packing).
+  - `gamique export --target=windows|linux|macos --optimize=fast`: strips `gamique_editor`, statically links the Zig game module, and bundles runtime binaries/icons—also invokable via one-click export inside `gamique_editor`.
+- **Playable-Game Verification (`0.1.0` Release Gate)**:
+  - Author, play-test via PIE/hot-reload, and export a complete playable game end-to-end using Gamique + `gamique_editor` with zero memory leaks (`TrackingAllocator`), verified across Windows, Linux, and macOS.
+  - Satisfying this gate transitions Gamique from `0.0.x-dev` to **`0.1.0`**.
+
+---
+
+## Post-`0.1.0` Horizon (`0.2.0`+ → Pre-`1.0.0`) *(Planned)*
+
+- **Complete 2D & 3D Showcase Reference Games**: Full-featured, shippable 2D and 3D reference games (covering Tilemaps/2D lighting/Box2D/2D anim/A* and PBR/IBL/CSM/Jolt/Skeletal Anim+IK/NavMesh/GPU particles/Game UI/Save-Load) authored in `gamique_editor`—both required before declaring `1.0.0`.
+- **Networking & Multiplayer (`gamique_net`)**: Modular reliable/unreliable UDP transport, entity snapshot delta replication, client-side prediction, and rollback hooks.
+- **Optional Scripting Plugins**: First-class optional Layer-2 scripting modules (e.g., Luau or WASM component plugins) bound via `gamique_reflect` without bloating pure-Zig games.
+- **Visual Node Graph Editors**: Built on `gamique_ui`'s curve/canvas engine (Shader Graph, Animation Graph, Behavior Tree, Dialogue Graph).
+- **Expanded Platforms & Advanced Rendering**: Production Web/WASM target (expanding M0.6's `WebGpuDevice` spike), Mobile (Android/iOS), GTAO/SSAO, Decals, Volumetric Fog, Terrain/Foliage, and Lightmap baking.
+
+---
+
+## Milestone `1.0.0` — Stable Release *(Gated on Zig `1.0.0` + 2D & 3D Showcases)*
+
+- **Hard Prerequisites**:
+  - Zig `1.0.0` officially released and adopted across all Gamique modules.
+  - **Both complete 2D and 3D showcase reference games** built end-to-end with Gamique and `gamique_editor` and exported cleanly across desktop targets.
+- Frozen public APIs across all core, rendering, gameplay, and UI modules with strict SemVer guarantees.
+- Complete API reference, migration guides, and performance cookbook.

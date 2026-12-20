@@ -77,7 +77,6 @@ const ShapeState = struct {
 
 const JointState = struct {
     desc: types.JointDesc,
-    ref_angle: f32 = 0.0,
 };
 
 const PairKey = struct {
@@ -265,11 +264,9 @@ pub const BuiltinWorld = struct {
     pub fn createJoint(self: *BuiltinWorld, desc: types.JointDesc) !types.JointHandle {
         const ba_h = jointBodyA(desc);
         const bb_h = jointBodyB(desc);
-        const ba = self.bodies.getConst(ba_h) orelse return error.InvalidHandle;
-        const bb = self.bodies.getConst(bb_h) orelse return error.InvalidHandle;
+        if (!self.bodies.isValid(ba_h) or !self.bodies.isValid(bb_h)) return error.InvalidHandle;
         return try self.joints.insert(self.gpa, .{
             .desc = desc,
-            .ref_angle = bb.rotation - ba.rotation,
         });
     }
 
@@ -570,20 +567,33 @@ pub const BuiltinWorld = struct {
                         ba.linear_velocity = ba.linear_velocity.add(rv.scale(ba.inv_mass));
                         bb.linear_velocity = bb.linear_velocity.sub(rv.scale(bb.inv_mass));
                     }
-                    if (r.enable_motor) {
+                    const wi_sum = ba.inv_inertia + bb.inv_inertia;
+                    if (r.enable_motor and wi_sum > 0.0) {
                         const target_w = r.motor_speed;
                         const dw = std.math.clamp(target_w - (bb.angular_velocity - ba.angular_velocity), -r.max_motor_torque * dt, r.max_motor_torque * dt);
-                        if (bb.inv_inertia > 0.0) bb.angular_velocity += dw * 0.5;
-                        if (ba.inv_inertia > 0.0) ba.angular_velocity -= dw * 0.5;
+                        bb.angular_velocity += dw * (bb.inv_inertia / wi_sum);
+                        ba.angular_velocity -= dw * (ba.inv_inertia / wi_sum);
                     }
-                    if (r.enable_limit) {
-                        const ang = bb.rotation - ba.rotation;
+                    if (r.enable_limit and wi_sum > 0.0) {
+                        const ang = wrapAngle(bb.rotation - ba.rotation);
                         if (ang < r.lower_angle) {
                             const corr = r.lower_angle - ang;
-                            if (bb.inv_inertia > 0.0) bb.rotation += corr * 0.5;
+                            bb.rotation += corr * (bb.inv_inertia / wi_sum) * 0.8;
+                            ba.rotation -= corr * (ba.inv_inertia / wi_sum) * 0.8;
+                            const rel_w = bb.angular_velocity - ba.angular_velocity;
+                            if (rel_w < 0.0) {
+                                bb.angular_velocity -= rel_w * (bb.inv_inertia / wi_sum);
+                                ba.angular_velocity += rel_w * (ba.inv_inertia / wi_sum);
+                            }
                         } else if (ang > r.upper_angle) {
                             const corr = ang - r.upper_angle;
-                            if (bb.inv_inertia > 0.0) bb.rotation -= corr * 0.5;
+                            bb.rotation -= corr * (bb.inv_inertia / wi_sum) * 0.8;
+                            ba.rotation += corr * (ba.inv_inertia / wi_sum) * 0.8;
+                            const rel_w = bb.angular_velocity - ba.angular_velocity;
+                            if (rel_w > 0.0) {
+                                bb.angular_velocity -= rel_w * (bb.inv_inertia / wi_sum);
+                                ba.angular_velocity += rel_w * (ba.inv_inertia / wi_sum);
+                            }
                         }
                     }
                 },
@@ -600,7 +610,7 @@ pub const BuiltinWorld = struct {
                     }
                     const wi_sum = ba.inv_inertia + bb.inv_inertia;
                     if (wi_sum > 0.0) {
-                        const a_err = (bb.rotation - ba.rotation) - (j.ref_angle + w.reference_angle);
+                        const a_err = wrapAngle((bb.rotation - ba.rotation) - w.reference_angle);
                         ba.rotation += a_err * (ba.inv_inertia / wi_sum) * 0.9;
                         bb.rotation -= a_err * (bb.inv_inertia / wi_sum) * 0.9;
                         const av_err = bb.angular_velocity - ba.angular_velocity;
@@ -850,6 +860,10 @@ fn filterPasses(a: types.Filter, b: types.Filter) bool {
         return a.group_index > 0;
     }
     return (a.mask_bits & b.category_bits) != 0 and (b.mask_bits & a.category_bits) != 0;
+}
+
+inline fn wrapAngle(angle: f32) f32 {
+    return std.math.atan2(@sin(angle), @cos(angle));
 }
 
 inline fn worldPoint(b: BodyState, local: Vec2) Vec2 {

@@ -51,6 +51,8 @@ pub const DebugDraw = struct {
     verts_2d: std.ArrayList(DebugVertex) = .empty,
     verts_3d: std.ArrayList(DebugVertex) = .empty,
 
+    pub const max_grid_lines_per_axis: usize = 4096;
+
     pub const vertex_attributes = [_]rhi.VertexAttribute{
         .{ .location = 0, .buffer_slot = 0, .format = .float3, .offset = @offsetOf(DebugVertex, "pos") },
         .{ .location = 1, .buffer_slot = 0, .format = .float4, .offset = @offsetOf(DebugVertex, "color") },
@@ -399,14 +401,30 @@ pub const DebugDraw = struct {
     }
 
     pub fn grid2D(self: *DebugDraw, rect: math.Rect, cell_size: f32, color: math.Color) void {
-        if (cell_size <= 1e-3) return;
-        var x = rect.x;
-        while (x <= rect.x + rect.w + 1e-4) : (x += cell_size) {
-            self.line2D(math.Vec2.init(x, rect.y), math.Vec2.init(x, rect.y + rect.h), color);
+        if (!std.math.isFinite(cell_size) or cell_size <= 1e-3) return;
+        if (!std.math.isFinite(rect.x) or !std.math.isFinite(rect.y) or
+            !std.math.isFinite(rect.w) or !std.math.isFinite(rect.h)) return;
+        if (rect.w < 0.0 or rect.h < 0.0) return;
+        const end_x = rect.x + rect.w;
+        const end_y = rect.y + rect.h;
+        if (!std.math.isFinite(end_x) or !std.math.isFinite(end_y)) return;
+
+        const cell_f64: f64 = @floatCast(cell_size);
+        const nx_f = @floor((@as(f64, @floatCast(rect.w)) + 1e-4) / cell_f64) + 1.0;
+        const ny_f = @floor((@as(f64, @floatCast(rect.h)) + 1e-4) / cell_f64) + 1.0;
+        const max_f64: f64 = @floatFromInt(max_grid_lines_per_axis);
+        const nx: usize = if (nx_f >= max_f64) max_grid_lines_per_axis else @intFromFloat(@max(nx_f, 0.0));
+        const ny: usize = if (ny_f >= max_f64) max_grid_lines_per_axis else @intFromFloat(@max(ny_f, 0.0));
+
+        const base_x: f64 = @floatCast(rect.x);
+        const base_y: f64 = @floatCast(rect.y);
+        for (0..nx) |i| {
+            const x: f32 = @floatCast(base_x + @as(f64, @floatFromInt(i)) * cell_f64);
+            self.line2D(math.Vec2.init(x, rect.y), math.Vec2.init(x, end_y), color);
         }
-        var y = rect.y;
-        while (y <= rect.y + rect.h + 1e-4) : (y += cell_size) {
-            self.line2D(math.Vec2.init(rect.x, y), math.Vec2.init(rect.x + rect.w, y), color);
+        for (0..ny) |i| {
+            const y: f32 = @floatCast(base_y + @as(f64, @floatFromInt(i)) * cell_f64);
+            self.line2D(math.Vec2.init(rect.x, y), math.Vec2.init(end_x, y), color);
         }
     }
 
@@ -772,4 +790,47 @@ test "DebugDraw configure2DTarget rebuilds pipeline safely and line2D/line3D kee
             try std.testing.expectEqual(@as(usize, 0), oom_dd.vertexCount3D() % 2);
         }
     }
+}
+
+test "DebugDraw.grid2D guards non-finite, negative, overflowing, sub-ULP, and huge rects" {
+    var dd: DebugDraw = .{ .gpa = std.testing.allocator };
+    defer {
+        dd.verts_2d.deinit(dd.gpa);
+        dd.verts_3d.deinit(dd.gpa);
+    }
+
+    // Normal grid: 3 vertical + 2 horizontal lines = 10 vertices.
+    dd.grid2D(math.Rect.init(0, 0, 100, 50), 50.0, math.Color.white);
+    try std.testing.expectEqual(@as(usize, 10), dd.vertexCount2D());
+
+    // Non-finite, negative, and overflowing inputs emit 0 vertices.
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const bad_cases = [_]struct { r: math.Rect, cell: f32 }{
+        .{ .r = math.Rect.init(0, 0, 10, 10), .cell = nan },
+        .{ .r = math.Rect.init(0, 0, 10, 10), .cell = inf },
+        .{ .r = math.Rect.init(0, 0, 10, 10), .cell = 0.0 },
+        .{ .r = math.Rect.init(nan, 0, 10, 10), .cell = 1.0 },
+        .{ .r = math.Rect.init(0, inf, 10, 10), .cell = 1.0 },
+        .{ .r = math.Rect.init(0, 0, -inf, 10), .cell = 1.0 },
+        .{ .r = math.Rect.init(0, 0, 10, nan), .cell = 1.0 },
+        .{ .r = math.Rect.init(0, 0, -1, 10), .cell = 1.0 },
+        .{ .r = math.Rect.init(0, 0, 10, -1), .cell = 1.0 },
+        .{ .r = math.Rect.init(3.0e38, 0, 3.0e38, 10), .cell = 1.0 },
+    };
+    for (bad_cases) |c| {
+        dd.beginFrame();
+        dd.grid2D(c.r, c.cell, math.Color.white);
+        try std.testing.expectEqual(@as(usize, 0), dd.vertexCount2D());
+    }
+
+    // Sub-ULP large origin terminates cleanly with (11 + 11) * 2 = 44 vertices.
+    dd.beginFrame();
+    dd.grid2D(math.Rect.init(1.0e10, 1.0e10, 10.0, 10.0), 1.0, math.Color.white);
+    try std.testing.expectEqual(@as(usize, 44), dd.vertexCount2D());
+
+    // Huge finite rect caps at max_grid_lines_per_axis per axis.
+    dd.beginFrame();
+    dd.grid2D(math.Rect.init(0, 0, 1.0e30, 1.0e30), 1.0, math.Color.white);
+    try std.testing.expectEqual(2 * DebugDraw.max_grid_lines_per_axis * 2, dd.vertexCount2D());
 }

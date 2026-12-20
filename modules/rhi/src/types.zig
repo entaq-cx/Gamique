@@ -10,6 +10,7 @@ const ShaderTag = struct {};
 const PipelineTag = struct {};
 const ComputePipelineTag = struct {};
 const SamplerTag = struct {};
+const ReadbackTag = struct {};
 
 pub const BufferHandle = core.Handle(BufferTag);
 pub const TextureHandle = core.Handle(TextureTag);
@@ -17,6 +18,27 @@ pub const ShaderHandle = core.Handle(ShaderTag);
 pub const PipelineHandle = core.Handle(PipelineTag);
 pub const ComputePipelineHandle = core.Handle(ComputePipelineTag);
 pub const SamplerHandle = core.Handle(SamplerTag);
+pub const ReadbackHandle = core.Handle(ReadbackTag);
+
+pub const ReadbackStatus = enum(u8) {
+    pending = 0,
+    ready = 1,
+    failed = 2,
+};
+
+pub const TextureDownloadRegion = struct {
+    mip_level: u32 = 0,
+    layer: u32 = 0,
+    x: u32 = 0,
+    y: u32 = 0,
+    width: u32,
+    height: u32,
+};
+
+pub const BufferDownloadRegion = struct {
+    offset: u32 = 0,
+    size: u32,
+};
 
 pub const PresentMode = enum {
     vsync,
@@ -40,6 +62,7 @@ pub const ComputePipelineDesc = struct {
     spirv: ?[]const u8 = null,
     dxil: ?[]const u8 = null,
     msl: ?[]const u8 = null,
+    wgsl: ?[]const u8 = null,
     num_samplers: u32 = 0,
     num_readonly_storage_textures: u32 = 0,
     num_readonly_storage_buffers: u32 = 0,
@@ -101,6 +124,7 @@ pub const ShaderFormat = enum {
     spirv,
     dxil,
     msl,
+    wgsl,
 };
 
 /// Bitmask of shader bytecode formats supported by an active GPU backend or host platform.
@@ -108,12 +132,17 @@ pub const ShaderFormatMask = struct {
     spirv: bool = false,
     dxil: bool = false,
     msl: bool = false,
+    wgsl: bool = false,
 
-    pub const all: ShaderFormatMask = .{ .spirv = true, .dxil = true, .msl = true };
+    pub const all: ShaderFormatMask = .{ .spirv = true, .dxil = true, .msl = true, .wgsl = true };
 
     /// Returns the shader bytecode formats relevant to the current host OS.
     pub fn hostDefault() ShaderFormatMask {
-        return switch (@import("builtin").os.tag) {
+        const b = @import("builtin");
+        if (b.cpu.arch.isWasm() or b.os.tag == .emscripten or b.os.tag == .freestanding) {
+            return .{ .wgsl = true };
+        }
+        return switch (b.os.tag) {
             .windows => .{ .spirv = true, .dxil = true, .msl = false },
             .macos, .ios, .tvos, .visionos => .{ .spirv = false, .dxil = false, .msl = true },
             else => .{ .spirv = true, .dxil = false, .msl = false },
@@ -121,7 +150,7 @@ pub const ShaderFormatMask = struct {
     }
 
     pub inline fn any(self: ShaderFormatMask) bool {
-        return self.spirv or self.dxil or self.msl;
+        return self.spirv or self.dxil or self.msl or self.wgsl;
     }
 
     pub inline fn intersect(a: ShaderFormatMask, b: ShaderFormatMask) ShaderFormatMask {
@@ -129,11 +158,12 @@ pub const ShaderFormatMask = struct {
             .spirv = a.spirv and b.spirv,
             .dxil = a.dxil and b.dxil,
             .msl = a.msl and b.msl,
+            .wgsl = a.wgsl and b.wgsl,
         };
     }
 };
 
-/// Cross-platform shader bytecode bundle (produced AOT by `SDL_shadercross`).
+/// Cross-platform shader bytecode bundle (produced AOT by `SDL_shadercross` or WGSL for WebGPU).
 /// The RHI automatically selects whichever bytecode matches the active GPU driver.
 pub const ShaderDesc = struct {
     stage: ShaderStage,
@@ -141,6 +171,7 @@ pub const ShaderDesc = struct {
     spirv: ?[]const u8 = null,
     dxil: ?[]const u8 = null,
     msl: ?[]const u8 = null,
+    wgsl: ?[]const u8 = null,
     num_samplers: u32 = 0,
     num_storage_textures: u32 = 0,
     num_storage_buffers: u32 = 0,
@@ -185,8 +216,16 @@ pub const TextureFormat = enum {
     bgra8_srgb,
     r16g16_float,
     r32_float,
+    r32_uint,
     rgba16_float,
     rgba32_float,
+    bc5_rg_unorm,
+    bc7_rgba_unorm,
+    bc7_rgba_srgb,
+    astc_4x4_unorm,
+    astc_4x4_srgb,
+    astc_6x6_unorm,
+    astc_8x8_unorm,
     d16_unorm,
     d24_unorm,
     d32_float,
@@ -209,19 +248,101 @@ pub const TextureFormat = enum {
 
     pub fn isSrgb(self: TextureFormat) bool {
         return switch (self) {
-            .rgba8_srgb, .bgra8_srgb => true,
+            .rgba8_srgb, .bgra8_srgb, .bc7_rgba_srgb, .astc_4x4_srgb => true,
             else => false,
+        };
+    }
+
+    pub fn isCompressed(self: TextureFormat) bool {
+        return switch (self) {
+            .bc5_rg_unorm,
+            .bc7_rgba_unorm,
+            .bc7_rgba_srgb,
+            .astc_4x4_unorm,
+            .astc_4x4_srgb,
+            .astc_6x6_unorm,
+            .astc_8x8_unorm,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn blockWidth(self: TextureFormat) u32 {
+        return switch (self) {
+            .bc5_rg_unorm, .bc7_rgba_unorm, .bc7_rgba_srgb, .astc_4x4_unorm, .astc_4x4_srgb => 4,
+            .astc_6x6_unorm => 6,
+            .astc_8x8_unorm => 8,
+            else => 1,
+        };
+    }
+
+    pub fn blockHeight(self: TextureFormat) u32 {
+        return switch (self) {
+            .bc5_rg_unorm, .bc7_rgba_unorm, .bc7_rgba_srgb, .astc_4x4_unorm, .astc_4x4_srgb => 4,
+            .astc_6x6_unorm => 6,
+            .astc_8x8_unorm => 8,
+            else => 1,
+        };
+    }
+
+    pub fn bytesPerBlock(self: TextureFormat) ?u32 {
+        return switch (self) {
+            .bc5_rg_unorm,
+            .bc7_rgba_unorm,
+            .bc7_rgba_srgb,
+            .astc_4x4_unorm,
+            .astc_4x4_srgb,
+            .astc_6x6_unorm,
+            .astc_8x8_unorm,
+            => 16,
+            else => self.bytesPerPixel(),
         };
     }
 
     pub fn bytesPerPixel(self: TextureFormat) ?u32 {
         return switch (self) {
             .r8_unorm => 1,
-            .rgba8_unorm, .rgba8_srgb, .bgra8_unorm, .bgra8_srgb, .r16g16_float, .r32_float => 4,
+            .rgba8_unorm, .rgba8_srgb, .bgra8_unorm, .bgra8_srgb, .r16g16_float, .r32_float, .r32_uint => 4,
             .rgba16_float => 8,
             .rgba32_float => 16,
-            .d16_unorm, .d24_unorm, .d32_float, .d24_unorm_s8_uint, .d32_float_s8_uint => null,
+            .bc5_rg_unorm,
+            .bc7_rgba_unorm,
+            .bc7_rgba_srgb,
+            .astc_4x4_unorm,
+            .astc_4x4_srgb,
+            .astc_6x6_unorm,
+            .astc_8x8_unorm,
+            .d16_unorm,
+            .d24_unorm,
+            .d32_float,
+            .d24_unorm_s8_uint,
+            .d32_float_s8_uint,
+            => null,
         };
+    }
+
+    pub fn rowByteSize(self: TextureFormat, width: u32) ?u32 {
+        const bpb = self.bytesPerBlock() orelse return null;
+        if (self.isCompressed()) {
+            const bw = self.blockWidth();
+            const blocks_x = (width + (bw - 1)) / bw;
+            return std.math.mul(u32, blocks_x, bpb) catch null;
+        }
+        return std.math.mul(u32, width, bpb) catch null;
+    }
+
+    pub fn surfaceByteSize(self: TextureFormat, width: u32, height: u32) ?u32 {
+        const bpb = self.bytesPerBlock() orelse return null;
+        if (self.isCompressed()) {
+            const bw = self.blockWidth();
+            const bh = self.blockHeight();
+            const blocks_x = (width + (bw - 1)) / bw;
+            const blocks_y = (height + (bh - 1)) / bh;
+            const total_blocks = std.math.mul(u32, blocks_x, blocks_y) catch return null;
+            return std.math.mul(u32, total_blocks, bpb) catch null;
+        }
+        const texels = std.math.mul(u32, width, height) catch return null;
+        return std.math.mul(u32, texels, bpb) catch null;
     }
 };
 
@@ -530,6 +651,7 @@ pub const Error = error{
     CommandBufferFailed,
     ResourceCreationFailed,
     UploadFailed,
+    ReadbackFailed,
     PassFailed,
     SubmitFailed,
     OutOfMemory,
@@ -563,14 +685,17 @@ pub fn validateTextureUploadLayered(
 ) Error!u32 {
     if (region.layer >= tex_layer_count) return Error.UploadFailed;
     if (region.mip_level >= tex_mip_levels) return Error.UploadFailed;
-    const bpp = tex_format.bytesPerPixel() orelse return Error.UploadFailed;
+    if (tex_format.isCompressed()) {
+        const bw = tex_format.blockWidth();
+        const bh = tex_format.blockHeight();
+        if ((region.x % bw) != 0 or (region.y % bh) != 0) return Error.UploadFailed;
+    }
     const mip_w = mipExtent(tex_width, region.mip_level);
     const mip_h = mipExtent(tex_height, region.mip_level);
     const end_x = std.math.add(u32, region.x, region.width) catch return Error.UploadFailed;
     const end_y = std.math.add(u32, region.y, region.height) catch return Error.UploadFailed;
     if (end_x > mip_w or end_y > mip_h) return Error.UploadFailed;
-    const texels = std.math.mul(u32, region.width, region.height) catch return Error.UploadFailed;
-    const expected_bytes = std.math.mul(u32, texels, bpp) catch return Error.UploadFailed;
+    const expected_bytes = tex_format.surfaceByteSize(region.width, region.height) orelse return Error.UploadFailed;
     if (pixels_len < expected_bytes) return Error.UploadFailed;
     return expected_bytes;
 }
@@ -586,6 +711,38 @@ pub fn validateTextureUpload(
     pixels_len: usize,
 ) Error!u32 {
     return validateTextureUploadLayered(tex_width, tex_height, 1, tex_mip_levels, tex_format, region, pixels_len);
+}
+
+/// Validates a buffer download range against `buffer_size` without `u32` overflow.
+pub fn validateBufferDownload(buffer_size: u32, region: BufferDownloadRegion) Error!u32 {
+    const end = std.math.add(u32, region.offset, region.size) catch return Error.ReadbackFailed;
+    if (end > buffer_size) return Error.ReadbackFailed;
+    return region.size;
+}
+
+/// Validates a 2D/layered texture download subresource region against mip-level dimensions,
+/// layer count, and pixel format without `u32` overflow.
+pub fn validateTextureDownloadLayered(
+    tex_width: u32,
+    tex_height: u32,
+    tex_layer_count: u32,
+    tex_mip_levels: u32,
+    tex_format: TextureFormat,
+    region: TextureDownloadRegion,
+) Error!u32 {
+    if (region.layer >= tex_layer_count) return Error.ReadbackFailed;
+    if (region.mip_level >= tex_mip_levels) return Error.ReadbackFailed;
+    if (tex_format.isCompressed()) {
+        const bw = tex_format.blockWidth();
+        const bh = tex_format.blockHeight();
+        if ((region.x % bw) != 0 or (region.y % bh) != 0) return Error.ReadbackFailed;
+    }
+    const mip_w = mipExtent(tex_width, region.mip_level);
+    const mip_h = mipExtent(tex_height, region.mip_level);
+    const end_x = std.math.add(u32, region.x, region.width) catch return Error.ReadbackFailed;
+    const end_y = std.math.add(u32, region.y, region.height) catch return Error.ReadbackFailed;
+    if (end_x > mip_w or end_y > mip_h) return Error.ReadbackFailed;
+    return tex_format.surfaceByteSize(region.width, region.height) orelse Error.ReadbackFailed;
 }
 
 /// Resolves pipeline color target descriptions from either explicit `color_targets`

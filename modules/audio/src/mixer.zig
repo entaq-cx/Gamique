@@ -395,6 +395,11 @@ pub const Mixer = struct {
         return @max(gain, 0.0);
     }
 
+    fn sanitizeLimiterThreshold(threshold: f32) f32 {
+        if (!std.math.isFinite(threshold)) return 0.95;
+        return std.math.clamp(threshold, 0.05, 1.0);
+    }
+
     fn drainCommands(self: *Mixer) void {
         var last_seq: u64 = self.processed_cmd_seq.load(.monotonic);
         while (self.commands.pop()) |cmd| {
@@ -523,24 +528,27 @@ pub const Mixer = struct {
                 },
                 .set_bus_params => |bp| {
                     const b = &self.buses[@intFromEnum(bp.bus)];
-                    b.params = bp.params;
+                    var sanitized = bp.params;
+                    sanitized.gain = sanitizeGain(sanitized.gain);
+                    sanitized.limiter_threshold = sanitizeLimiterThreshold(sanitized.limiter_threshold);
+                    b.params = sanitized;
                     b.filter.configure(
-                        bp.params.filter_kind,
+                        sanitized.filter_kind,
                         self.output_sample_rate,
-                        bp.params.filter_cutoff_hz,
-                        bp.params.filter_q,
-                        bp.params.filter_gain_db,
+                        sanitized.filter_cutoff_hz,
+                        sanitized.filter_q,
+                        sanitized.filter_gain_db,
                     );
                     b.delay.configure(
-                        bp.params.delay_enabled,
+                        sanitized.delay_enabled,
                         self.output_sample_rate,
-                        bp.params.delay_ms,
-                        bp.params.delay_feedback,
-                        bp.params.delay_wet,
+                        sanitized.delay_ms,
+                        sanitized.delay_feedback,
+                        sanitized.delay_wet,
                     );
                     b.limiter = .{
-                        .enabled = bp.params.limiter_enabled,
-                        .threshold = bp.params.limiter_threshold,
+                        .enabled = sanitized.limiter_enabled,
+                        .threshold = sanitized.limiter_threshold,
                     };
                 },
                 .stop_all => {
@@ -749,3 +757,56 @@ pub const Mixer = struct {
         }
     }
 };
+
+test "Mixer.set_bus_params sanitizes non-finite gain, shelf gain_db, and limiter threshold" {
+    var mixer = try Mixer.init(std.testing.allocator, default_sample_rate);
+    defer mixer.deinit();
+
+    const samples = [_]f32{ 0.5, 0.5, 0.5, 0.5, -0.5, -0.5, -0.5, -0.5 };
+    const vh = mixer.allocVoiceHandle();
+    _ = mixer.pushCommand(.{ .play_voice = .{
+        .handle = vh,
+        .desc = .{
+            .clip_id = 1,
+            .samples = &samples,
+            .frame_count = samples.len,
+            .sample_rate = default_sample_rate,
+            .channels = 1,
+            .bus = .sfx,
+            .gain = 1.0,
+            .looping = true,
+        },
+    } });
+    _ = mixer.pushCommand(.{ .set_bus_params = .{
+        .bus = .sfx,
+        .params = .{
+            .gain = std.math.nan(f32),
+            .filter_kind = .low_shelf,
+            .filter_cutoff_hz = std.math.nan(f32),
+            .filter_q = std.math.inf(f32),
+            .filter_gain_db = std.math.inf(f32),
+            .limiter_enabled = true,
+            .limiter_threshold = std.math.nan(f32),
+        },
+    } });
+    _ = mixer.pushCommand(.{ .set_bus_params = .{
+        .bus = .master,
+        .params = .{
+            .gain = std.math.inf(f32),
+            .filter_kind = .high_shelf,
+            .filter_gain_db = std.math.nan(f32),
+            .limiter_enabled = true,
+            .limiter_threshold = -std.math.inf(f32),
+        },
+    } });
+
+    var out: [64]f32 = undefined;
+    mixer.mixBlock(&out);
+    for (out) |s| {
+        try std.testing.expect(std.math.isFinite(s));
+    }
+    try std.testing.expectEqual(@as(f32, 0.0), mixer.buses[@intFromEnum(dsp.BusId.sfx)].params.gain);
+    try std.testing.expectEqual(@as(f32, 0.0), mixer.buses[@intFromEnum(dsp.BusId.master)].params.gain);
+    try std.testing.expect(mixer.buses[@intFromEnum(dsp.BusId.sfx)].limiter.threshold >= 0.05);
+    try std.testing.expect(mixer.buses[@intFromEnum(dsp.BusId.master)].limiter.threshold >= 0.05);
+}

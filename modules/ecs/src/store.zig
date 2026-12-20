@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const core = @import("gamique_core");
 const Entity = @import("entity.zig").Entity;
 
 pub const empty_slot: u32 = std.math.maxInt(u32);
@@ -108,6 +109,60 @@ pub fn ComponentStore(comptime T: type) type {
             _ = self.dense_values.pop();
             self.sparse.items[entity.index] = empty_slot;
             return true;
+        }
+
+        /// Executes `func(ctx, entity, *T)` in parallel over disjoint dense slices via `JobSystem`.
+        pub fn parallelForEach(
+            self: *Self,
+            jobs: *core.JobSystem,
+            grain_size: usize,
+            ctx: anytype,
+            comptime func: fn (ctx: @TypeOf(ctx), entity: Entity, value: *T) void,
+        ) !void {
+            const ents = self.dense_entities.items;
+            const vals = self.dense_values.items;
+            if (ents.len == 0) return;
+
+            const SliceCtx = struct {
+                ents: []const Entity,
+                vals: []T,
+                user_ctx: @TypeOf(ctx),
+            };
+            var sctx: SliceCtx = .{ .ents = ents, .vals = vals, .user_ctx = ctx };
+            try jobs.parallelFor(ents.len, grain_size, &sctx, struct {
+                fn run(s: *SliceCtx, start: usize, end: usize) void {
+                    for (start..end) |i| {
+                        func(s.user_ctx, s.ents[i], &s.vals[i]);
+                    }
+                }
+            }.run);
+        }
+
+        /// Const variant of `parallelForEach`.
+        pub fn parallelForEachConst(
+            self: *const Self,
+            jobs: *core.JobSystem,
+            grain_size: usize,
+            ctx: anytype,
+            comptime func: fn (ctx: @TypeOf(ctx), entity: Entity, value: *const T) void,
+        ) !void {
+            const ents = self.dense_entities.items;
+            const vals = self.dense_values.items;
+            if (ents.len == 0) return;
+
+            const SliceCtx = struct {
+                ents: []const Entity,
+                vals: []const T,
+                user_ctx: @TypeOf(ctx),
+            };
+            var sctx: SliceCtx = .{ .ents = ents, .vals = vals, .user_ctx = ctx };
+            try jobs.parallelFor(ents.len, grain_size, &sctx, struct {
+                fn run(s: *SliceCtx, start: usize, end: usize) void {
+                    for (start..end) |i| {
+                        func(s.user_ctx, s.ents[i], &s.vals[i]);
+                    }
+                }
+            }.run);
         }
     };
 }

@@ -288,6 +288,7 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
         if (auto_orbit) cam_angle += 0.25 * dt;
 
         profiler.beginFrame();
+        defer profiler.endFrame();
         dev.pollGpuTimings(io);
         dev.resetFrameCounters();
 

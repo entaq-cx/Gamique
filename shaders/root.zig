@@ -8,9 +8,12 @@ const postprocess = @import("gamique_postprocess");
 const debug_draw = @import("gamique_debug_draw");
 const render2d = @import("gamique_render2d");
 const render3d = @import("gamique_render3d");
+const particles = @import("gamique_particles");
+const ui = @import("gamique_ui");
 pub const reflection = @import("gamique_shader_reflection");
 
 comptime {
+    @setEvalBranchQuota(4000);
     reflection.assertVertexLayout(reflection.sprite2d_vert, &render2d.Render2D.vertex_attributes);
     reflection.assertVertexLayout(reflection.msdf_text_vert, &render2d.MsdfTextRenderer.vertex_attributes);
     reflection.assertVertexLayout(reflection.debug_line_vert, &debug_draw.DebugDraw.vertex_attributes);
@@ -91,6 +94,33 @@ comptime {
     });
     reflection.assertBindings(reflection.skybox_vert, 1, 0);
     reflection.assertBindings(reflection.skybox_frag, 1, 1);
+
+    reflection.assertVertexLayout(reflection.ui_rect_vert, &ui.UiRenderer.rect_vertex_attributes);
+    reflection.assertVertexLayout(reflection.ui_curve_vert, &ui.UiRenderer.curve_vertex_attributes);
+    reflection.assertBindings(reflection.ui_rect_vert, 1, 0);
+    reflection.assertBindings(reflection.ui_rect_frag, 0, 1);
+    reflection.assertBindings(reflection.ui_curve_vert, 1, 0);
+    reflection.assertBindings(reflection.ui_curve_frag, 0, 0);
+
+    reflection.assertComputeBindings(reflection.particle_emit_comp, .{
+        .readwrite_storage_buffers = 2,
+        .uniform_buffers = 1,
+        .threadcount_x = 64,
+    });
+    reflection.assertComputeBindings(reflection.particle_sim_comp, .{
+        .readonly_storage_buffers = 1,
+        .readwrite_storage_buffers = 3,
+        .uniform_buffers = 1,
+        .threadcount_x = 64,
+    });
+    reflection.assertResourceBindings(reflection.particle_render_vert, .{
+        .uniform_buffers = 1,
+        .storage_buffers = 2,
+    });
+    reflection.assertResourceBindings(reflection.particle_render_frag, .{
+        .uniform_buffers = 1,
+        .samplers = 2,
+    });
 }
 
 pub const sprite2d_bundle: render2d.ShaderBundle = .{
@@ -303,6 +333,70 @@ pub const ibl_compute_bundle: render3d.ibl.IblComputeShaders = .{
     ),
 };
 
+pub const ui_bundle: ui.UiShaderBundle = .{
+    .rect_vert = reflection.toShaderDesc(
+        reflection.ui_rect_vert,
+        .vertex,
+        @embedFile("compiled/ui_rect.vert.spv"),
+        @embedFile("compiled/ui_rect.vert.dxil"),
+        @embedFile("compiled/ui_rect.vert.msl"),
+    ),
+    .rect_frag = reflection.toShaderDesc(
+        reflection.ui_rect_frag,
+        .fragment,
+        @embedFile("compiled/ui_rect.frag.spv"),
+        @embedFile("compiled/ui_rect.frag.dxil"),
+        @embedFile("compiled/ui_rect.frag.msl"),
+    ),
+    .curve_vert = reflection.toShaderDesc(
+        reflection.ui_curve_vert,
+        .vertex,
+        @embedFile("compiled/ui_curve.vert.spv"),
+        @embedFile("compiled/ui_curve.vert.dxil"),
+        @embedFile("compiled/ui_curve.vert.msl"),
+    ),
+    .curve_frag = reflection.toShaderDesc(
+        reflection.ui_curve_frag,
+        .fragment,
+        @embedFile("compiled/ui_curve.frag.spv"),
+        @embedFile("compiled/ui_curve.frag.dxil"),
+        @embedFile("compiled/ui_curve.frag.msl"),
+    ),
+    .msdf_vert = msdf_text_bundle.vertex,
+    .msdf_frag = msdf_text_bundle.fragment,
+};
+
+pub const particles_bundle: particles.ParticleShaderBundle = .{
+    .emit_comp = reflection.toComputePipelineDesc(
+        reflection.particle_emit_comp,
+        @embedFile("compiled/particle_emit.comp.spv"),
+        @embedFile("compiled/particle_emit.comp.dxil"),
+        @embedFile("compiled/particle_emit.comp.msl"),
+        "particles.emit",
+    ),
+    .sim_comp = reflection.toComputePipelineDesc(
+        reflection.particle_sim_comp,
+        @embedFile("compiled/particle_sim.comp.spv"),
+        @embedFile("compiled/particle_sim.comp.dxil"),
+        @embedFile("compiled/particle_sim.comp.msl"),
+        "particles.sim",
+    ),
+    .render_vert = reflection.toShaderDesc(
+        reflection.particle_render_vert,
+        .vertex,
+        @embedFile("compiled/particle_render.vert.spv"),
+        @embedFile("compiled/particle_render.vert.dxil"),
+        @embedFile("compiled/particle_render.vert.msl"),
+    ),
+    .render_frag = reflection.toShaderDesc(
+        reflection.particle_render_frag,
+        .fragment,
+        @embedFile("compiled/particle_render.frag.spv"),
+        @embedFile("compiled/particle_render.frag.dxil"),
+        @embedFile("compiled/particle_render.frag.msl"),
+    ),
+};
+
 test "embedded shader bundles are non-empty and match comptime reflection" {
     const std = @import("std");
     const stages = .{
@@ -328,6 +422,12 @@ test "embedded shader bundles are non-empty and match comptime reflection" {
         .{ pbr_bundle.mesh_frag, reflection.pbr_mesh_frag },
         .{ pbr_bundle.skybox_vert, reflection.skybox_vert },
         .{ pbr_bundle.skybox_frag, reflection.skybox_frag },
+        .{ ui_bundle.rect_vert, reflection.ui_rect_vert },
+        .{ ui_bundle.rect_frag, reflection.ui_rect_frag },
+        .{ ui_bundle.curve_vert, reflection.ui_curve_vert },
+        .{ ui_bundle.curve_frag, reflection.ui_curve_frag },
+        .{ particles_bundle.render_vert, reflection.particle_render_vert },
+        .{ particles_bundle.render_frag, reflection.particle_render_frag },
     };
 
     inline for (stages) |pair| {
@@ -348,6 +448,8 @@ test "embedded shader bundles are non-empty and match comptime reflection" {
         .{ ibl_compute_bundle.brdf_lut, reflection.ibl_brdf_lut_comp },
         .{ ibl_compute_bundle.irradiance, reflection.ibl_irradiance_comp },
         .{ ibl_compute_bundle.prefilter, reflection.ibl_prefilter_comp },
+        .{ particles_bundle.emit_comp, reflection.particle_emit_comp },
+        .{ particles_bundle.sim_comp, reflection.particle_sim_comp },
     };
     inline for (compute_stages) |pair| {
         const desc = pair[0];

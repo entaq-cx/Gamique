@@ -7,6 +7,7 @@ const math = @import("gamique_math");
 
 pub const ring_buffer = @import("ring_buffer.zig");
 pub const clip = @import("clip.zig");
+pub const codecs = @import("codecs.zig");
 pub const spatial = @import("spatial.zig");
 pub const dsp = @import("dsp.zig");
 pub const mixer = @import("mixer.zig");
@@ -16,6 +17,11 @@ pub const engine = @import("engine.zig");
 
 pub const AudioClip = clip.AudioClip;
 pub const AudioStreamSource = clip.AudioStreamSource;
+pub const decodeAudio = codecs.decodeAudio;
+pub const decodeFlac = codecs.decodeFlac;
+pub const encodeFlacVerbatim16 = codecs.encodeFlacVerbatim16;
+pub const decodeOggVorbis = codecs.decodeOggVorbis;
+pub const buildTestOggVorbis = codecs.buildTestOggVorbis;
 pub const AttenuationModel = spatial.AttenuationModel;
 pub const SpatialMode = spatial.SpatialMode;
 pub const ListenerState = spatial.ListenerState;
@@ -36,6 +42,7 @@ pub const AudioEngine = engine.AudioEngine;
 test {
     _ = ring_buffer;
     _ = clip;
+    _ = codecs;
     _ = spatial;
     _ = dsp;
     _ = mixer;
@@ -469,4 +476,53 @@ test "AudioEngine.setVoiceSpatial2D preserves attenuation config and Mixer.init 
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "AudioEngine.init passes clamped mixer sample rate to audio backend" {
+    var audio = try AudioEngine.init(std.testing.allocator, std.testing.io, .{ .sample_rate = 1000 });
+    defer audio.deinit();
+
+    try std.testing.expectEqual(@as(u32, 8000), audio.mixer.output_sample_rate);
+    try std.testing.expectEqual(@as(u32, 8000), audio.backend.sample_rate);
+}
+
+test "FLAC and Ogg Vorbis decoders decode valid streams and auto-detect via decodeAudio" {
+    const gpa = std.testing.allocator;
+
+    // 1. FLAC round-trip (VERBATIM 16-bit stereo sine wave)
+    var src_tone = try clip.generateSine(gpa, 440.0, 0.02, 48_000, 0.5);
+    defer src_tone.deinit(gpa);
+    const flac_bytes = try encodeFlacVerbatim16(gpa, src_tone.samples, src_tone.sample_rate, 1);
+    defer gpa.free(flac_bytes);
+
+    var decoded_flac = try decodeAudio(gpa, flac_bytes);
+    defer decoded_flac.deinit(gpa);
+    try std.testing.expectEqual(src_tone.sample_rate, decoded_flac.sample_rate);
+    try std.testing.expectEqual(src_tone.frame_count, decoded_flac.frame_count);
+    for (src_tone.samples, decoded_flac.samples) |a, b| {
+        try std.testing.expectApproxEqAbs(a, b, 0.001);
+    }
+
+    // Tampered FLAC CRC-16 must fail
+    var bad_flac = try gpa.dupe(u8, flac_bytes);
+    defer gpa.free(bad_flac);
+    bad_flac[bad_flac.len - 1] ^= 0xFF;
+    try std.testing.expectError(error.CorruptFlacChecksum, decodeFlac(gpa, bad_flac));
+
+    // 2. Ogg Vorbis I synthetic stream decode + overlap-add synthesis
+    const ogg_bytes = try buildTestOggVorbis(gpa, 44_100, 1, 4);
+    defer gpa.free(ogg_bytes);
+    var decoded_ogg = try decodeAudio(gpa, ogg_bytes);
+    defer decoded_ogg.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 44_100), decoded_ogg.sample_rate);
+    try std.testing.expectEqual(@as(u8, 1), decoded_ogg.channels);
+    try std.testing.expect(decoded_ogg.frame_count >= 96);
+
+    // 3. AudioEngine.loadClipFromMemory accepts FLAC directly
+    var audio = try AudioEngine.init(gpa, std.testing.io, .{ .sample_rate = 48_000 });
+    defer audio.deinit();
+    const ch = try audio.loadClipFromMemory(flac_bytes);
+    _ = try audio.playSfx(ch, .{});
+    var mix_out: [128 * 2]f32 = undefined;
+    audio.renderFrames(&mix_out);
 }

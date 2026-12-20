@@ -8,6 +8,9 @@ pub const handle = @import("handle.zig");
 pub const dep_graph = @import("dep_graph.zig");
 pub const loader = @import("loader.zig");
 pub const hot_reload = @import("hot_reload.zig");
+pub const database = @import("database.zig");
+pub const vfs = @import("vfs.zig");
+pub const formats = @import("formats.zig");
 pub const server = @import("server.zig");
 
 pub const AssetId = handle.AssetId;
@@ -29,11 +32,41 @@ pub const AssetServerConfig = server.AssetServerConfig;
 pub const AssetStats = server.AssetStats;
 pub const AssetServer = server.AssetServer;
 
+pub const AssetUuid = database.AssetUuid;
+pub const ImporterKind = database.ImporterKind;
+pub const AssetMeta = database.AssetMeta;
+pub const AssetRecord = database.AssetRecord;
+pub const AssetDatabase = database.AssetDatabase;
+
+pub const lz4Compress = vfs.lz4Compress;
+pub const lz4Decompress = vfs.lz4Decompress;
+pub const PakEntry = vfs.PakEntry;
+pub const PakWriter = vfs.PakWriter;
+pub const PakArchive = vfs.PakArchive;
+pub const Vfs = vfs.Vfs;
+
+pub const PixelFormat = formats.PixelFormat;
+pub const MipLevelData = formats.MipLevelData;
+pub const TextureAsset = formats.TextureAsset;
+pub const FontAsset = formats.FontAsset;
+pub const decodeHdr = formats.decodeHdr;
+pub const encodeHdr = formats.encodeHdr;
+pub const decodeKtx2 = formats.decodeKtx2;
+pub const encodeKtx2 = formats.encodeKtx2;
+pub const decodeJpeg = formats.decodeJpeg;
+pub const encodeSolidGrayscaleJpeg8x8 = formats.encodeSolidGrayscaleJpeg8x8;
+pub const decodePngAsset = formats.decodePngAsset;
+pub const decodeTexture = formats.decodeTexture;
+pub const parseFontAsset = formats.parseFontAsset;
+
 test {
     _ = handle;
     _ = dep_graph;
     _ = loader;
     _ = hot_reload;
+    _ = database;
+    _ = vfs;
+    _ = formats;
     _ = server;
 }
 
@@ -315,4 +348,124 @@ test "AssetServer preserves valid payload and emits failed hook when hot-reload 
 
     srv.release(ha.raw());
     srv.release(hb.raw());
+}
+
+test "AssetDatabase preserves AssetUuid across moves and .gmeta sidecars" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const test_dir = ".zig-cache/tmp_asset_db_09";
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+    std.Io.Dir.cwd().createDir(io, test_dir, .default_dir) catch {};
+    const f_path = test_dir ++ "/hero.txt";
+    const m_path = test_dir ++ "/hero.txt.gmeta";
+    defer std.Io.Dir.cwd().deleteFile(io, f_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, m_path) catch {};
+
+    try core.compat.writeFileAll(io, f_path, "hero-data-v1");
+
+    var db = AssetDatabase.init(gpa);
+    defer db.deinit();
+    const scanned = try db.scanDirectory(io, test_dir);
+    try std.testing.expect(scanned >= 1);
+
+    const uid = db.uuidForPath(f_path).?;
+    try std.testing.expect(!uid.isNil());
+    try std.testing.expect(try db.moveAsset(f_path, test_dir ++ "/moved/hero_renamed.txt"));
+    try std.testing.expectEqualStrings(test_dir ++ "/moved/hero_renamed.txt", db.resolvePath(uid).?);
+
+    // AssetServer loads by UUID seamlessly
+    var srv = try AssetServer.init(gpa, io, .{ .worker_count = 0, .asset_db = &db });
+    defer srv.deinit();
+    // Move back to actual disk path for load
+    try std.testing.expect(try db.moveAsset(test_dir ++ "/moved/hero_renamed.txt", f_path));
+    const h = try srv.loadByUuid(TextAsset, uid);
+    try srv.waitAll(1_000_000_000);
+    try std.testing.expectEqualStrings("hero-data-v1", srv.get(TextAsset, h).?.text);
+    srv.release(h.raw());
+}
+
+test "LZ4, .gpak archive, and Vfs mount priority work cleanly with integrity checks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const unit = "Gamique-VFS-LZ4-Test-Payload!";
+    var repeated_list: std.ArrayList(u8) = .empty;
+    defer repeated_list.deinit(gpa);
+    for (0..32) |_| try repeated_list.appendSlice(gpa, unit);
+    const repeated = repeated_list.items;
+    const comp = try lz4Compress(gpa, repeated);
+    defer gpa.free(comp);
+    try std.testing.expect(comp.len < repeated.len);
+    const decomp = try lz4Decompress(gpa, comp, repeated.len);
+    defer gpa.free(decomp);
+    try std.testing.expectEqualStrings(repeated, decomp);
+
+    var writer = PakWriter.init(gpa);
+    defer writer.deinit();
+    try writer.addFile("textures/banner.txt", repeated, true);
+    try writer.addFile("small.txt", "tiny", false);
+    const pak_bytes = try writer.finishBytes(gpa);
+    defer gpa.free(pak_bytes);
+
+    var pak = try PakArchive.openMemory(gpa, pak_bytes, false);
+    defer pak.deinit();
+
+    var my_vfs = Vfs.init(gpa, io);
+    defer my_vfs.deinit();
+    try my_vfs.mountPakRef("assets", &pak, 10);
+
+    var srv = try AssetServer.init(gpa, io, .{ .worker_count = 0, .vfs = &my_vfs });
+    defer srv.deinit();
+    const h = try srv.load(TextAsset, "assets/textures/banner.txt");
+    try srv.waitAll(1_000_000_000);
+    try std.testing.expectEqualStrings(repeated, srv.get(TextAsset, h).?.text);
+    srv.release(h.raw());
+
+    // Tampered table checksum must fail
+    var bad_pak = try gpa.dupe(u8, pak_bytes);
+    defer gpa.free(bad_pak);
+    bad_pak[bad_pak.len - 1] ^= 0xFF;
+    try std.testing.expectError(error.CorruptPakChecksum, PakArchive.openMemory(gpa, bad_pak, false));
+}
+
+test "Production texture formats (HDR, KTX2 BC7/ASTC, Baseline JPEG) round-trip cleanly" {
+    const gpa = std.testing.allocator;
+
+    // 1. Radiance HDR round-trip
+    const hdr_px = [_]f32{
+        2.0, 0.5, 0.25, 1.0,
+        0.0, 4.0, 1.0,  1.0,
+        0.1, 0.1, 0.1,  1.0,
+        8.0, 8.0, 8.0,  1.0,
+    };
+    const hdr_bytes = try encodeHdr(gpa, 2, 2, &hdr_px);
+    defer gpa.free(hdr_bytes);
+    var hdr_tex = try decodeTexture(gpa, hdr_bytes);
+    defer TextureAsset.deinit(gpa, &hdr_tex);
+    try std.testing.expectEqual(PixelFormat.rgba32_float, hdr_tex.format);
+    const out_f32: [*]const f32 = @ptrCast(@alignCast(hdr_tex.mips[0].data.ptr));
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out_f32[0], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), out_f32[5], 0.05);
+
+    // 2. KTX2 BC7_SRGB mip chain round-trip
+    const mip0: [64]u8 = @splat(0x77);
+    const mip1: [16]u8 = @splat(0x33);
+    const ktx_bytes = try encodeKtx2(gpa, 8, 8, .bc7_rgba_srgb, &.{ &mip0, &mip1 });
+    defer gpa.free(ktx_bytes);
+    var ktx_tex = try decodeTexture(gpa, ktx_bytes);
+    defer TextureAsset.deinit(gpa, &ktx_tex);
+    try std.testing.expectEqual(PixelFormat.bc7_rgba_srgb, ktx_tex.format);
+    try std.testing.expectEqual(@as(usize, 2), ktx_tex.mipCount());
+    try std.testing.expectEqualSlices(u8, &mip0, ktx_tex.mips[0].data);
+    try std.testing.expectEqualSlices(u8, &mip1, ktx_tex.mips[1].data);
+
+    // 3. Baseline JPEG round-trip
+    const jpg_bytes = try encodeSolidGrayscaleJpeg8x8(gpa, 200);
+    defer gpa.free(jpg_bytes);
+    var jpg_tex = try decodeTexture(gpa, jpg_bytes);
+    defer TextureAsset.deinit(gpa, &jpg_tex);
+    try std.testing.expectEqual(@as(u32, 8), jpg_tex.width);
+    try std.testing.expectEqual(@as(u32, 8), jpg_tex.height);
+    const got_luma: i32 = jpg_tex.mips[0].data[0];
+    try std.testing.expect(@abs(got_luma - 200) <= 3);
 }

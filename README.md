@@ -12,7 +12,7 @@ Gamique is designed around three core principles:
 
 ## Status
 
-- **Current Version**: `0.0.5-dev` (Milestone `0.5` — Assets, Spatial Audio & Physics)
+- **Current Version**: `0.0.9-dev` (Milestone `0.9` — Animation, Particles, Navigation & Production Assets)
 - **Versioning Gate**: Gamique will reach `0.1.0` when a complete game can be made with it, and `1.0.0` when Zig reaches `1.0.0`.
 - **Target Zig Version**: `0.17.1`
 - **Target SDL3 Version**: `3.4.x` (tested with `3.4.22`)
@@ -61,7 +61,20 @@ zig build run-2d-suite
 zig build run-04-pbr
 zig build run-05-demo
 zig build run-05-live
+zig build run-06-live
+zig build run-07-scene
+zig build run-07-live
+zig build run-08-ui
+zig build run-09-demo
+zig build run-09-live
 ```
+
+Optional runtime controls for `sandbox_06_live`:
+- `F3`: Toggle live frame-time graph & per-subsystem allocator budget HUD (`PerfHud`)
+- `F4`: Toggle compact / full HUD layout
+- `P`: Toggle parallel (`JobSystem`) vs serial ECS update
+- `J`: Submit a burst of stealable jobs
+- `Escape`: Quit
 
 Optional runtime controls for `sandbox_2d_3d`:
 - `WASD` / `Arrows`: Move camera
@@ -101,24 +114,29 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 
 | Flag | Values / Default | Purpose |
 | :--- | :--- | :--- |
-| `-Drhi=<backend>` | `sdl3` (default for apps) / `null` (default for `test`) | Comptime-selected RHI backend (zero hot-loop vtable overhead) |
+| `-Drhi=<backend>` | `sdl3` (default for apps) / `webgpu` / `null` (default for `test`) | Comptime-selected RHI backend (`Sdl3Device`, exploratory `WebGpuDevice` — requires WGSL shaders via an external SPIR-V-to-WGSL step, since `zig build shaders` emits `.spv`/`.dxil`/`.msl`/`.json` only — or `NullDevice`) |
 | `-Daudio=<backend>` | `sdl3` / `null` (default: matches `-Drhi`) | Comptime-selected `SDL_AudioStream` or headless `NullAudioBackend` |
 | `-Dphysics2d=<mode>` | `auto` (default) / `builtin` / `box2d` | Selects Box2D v3.2.0 when `third_party/box2d-*` is present, else pure-Zig `BuiltinWorld` |
 | `-Dphysics3d=<mode>` | `auto` (default) / `builtin` / `jolt` | Selects Jolt Physics v5.7.0 when `third_party/JoltPhysics-*` is present, else pure-Zig `BuiltinWorld` |
 | `-Dprofile=<bool>` | `true` (Debug) / `false` (Release) | Enables built-in zero-overhead CPU profiling zones & frame stats |
-| `-Dsdl3-prefix=<path>` | auto-detects `third_party/SDL3-*` | Custom SDL3 prefix containing `include/`, `lib/`, and `bin/` |
+| `-Dtracy=<bool>` | `false` (default) / `true` | Enables optional Tracy C-API profiler bridge (`public/tracy/TracyC.h`) |
+| `-Dsdl3-prefix=<path>` | auto-detects `third_party/SDL3-*` or system prefix | Custom SDL3 prefix containing `include/`, `lib/`, and `bin/` |
 | `-Dshadercross=<path>` | auto-detects `third_party/SDL3_shadercross/...` or `PATH` | Path to `shadercross` CLI executable |
 | `-Dbox2d-prefix=<path>` | auto-detects `third_party/box2d-*` | Custom Box2D v3 source root |
 | `-Djolt-prefix=<path>` | auto-detects `third_party/JoltPhysics-*` | Custom Jolt Physics source root |
+| `-Dtracy-prefix=<path>` | auto-detects `third_party/tracy-*` | Custom Tracy profiler source root |
 
 ---
 
 ## Documentation
 
 - [Architecture Overview](docs/architecture.md) — Module DAG, 3-layer API design, Render Graph, and shader pipeline
-- [Roadmap (`0.0.x` → `0.1` → `1.0`)](docs/roadmap.md) — Milestones from foundation and render graph to playable-game `0.1.0`, PBR, audio, physics, and `1.0.0`
-- [Versioning & Release Policy](docs/versioning-policy.md) — Why `0.1.0` waits for playable-game readiness and `1.0.0` waits for Zig `1.0.0`
+- [Roadmap (`0.0.x` → `0.1` → `1.0`)](docs/roadmap.md) — Milestones from foundation through complete-game systems, UI, Editor, `0.1.0`, and `1.0.0`
+- [UI Framework Architecture (`gamique_ui`)](docs/ui-architecture.md) — Ground-up hybrid immediate-declarative + retained-state UI framework powering both in-game UI and the Editor
+- [Engine Editor Architecture (`gamique_editor`)](docs/editor-architecture.md) — Docking workspace layout, multi-window tear-off, reflection inspector, gizmos, PIE, and Zig hot-reload
+- [Versioning & Release Policy](docs/versioning-policy.md) — Why `0.1.0` waits for playable-game readiness and `1.0.0` waits for Zig `1.0.0` + 2D & 3D showcases
 - [Optimization Guide](docs/optimization-guide.md) — How to profile, budget allocators, batch draws, and drop to bare metal
+- [Web / WASM Spike](docs/web-wasm-spike.md) — Exploratory `wasm32-freestanding` + `WebGpuDevice` architecture and roadmap notes
 
 ---
 
@@ -126,22 +144,29 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 
 | Module | Dependencies | Role |
 | :--- | :--- | :--- |
-| `gamique_core` (`modules/core`) | `std` | Zig `std` compat shim, `FrameArena`, `TrackingAllocator`, `HandlePool`, `Profiler`, logging |
+| `gamique_core` (`modules/core`) | `std` | Zig `std` compat shim, `FrameArena`, `TrackingAllocator`, `AllocatorRegistry`, `HandlePool`, `JobSystem`, `Profiler`/`FrameHistory`, Tracy bridge, logging |
 | `gamique_math` (`modules/math`) | `std` | SIMD `Vec2/3/4`, `Quat`, column-major RH `[0, 1]` `Mat4`, transforms, `Aabb`, `Frustum`, `Color` |
-| `gamique_ecs` (`modules/ecs`) | `core` | Optional sparse-set SoA `World`, generational `Entity`, zero-alloc views, explicit `Schedule` |
+| `gamique_ecs` (`modules/ecs`) | `core` | Optional sparse-set SoA `World` with FNV-1a `typeId`, generational `Entity`, zero-alloc views, explicit `Schedule`, `EventQueue`/`EventBus` |
+| `gamique_reflect` (`modules/reflect`) | `core`, `math` | Comptime `@typeInfo` metadata, stable FNV-1a `TypeHash`, runtime `TypeRegistry`, structural diffing, text formatting/parsing |
 | `gamique_sdl3` (`modules/sdl3`) | `core` | Hand-curated zero-`@cImport` `extern "c"` bindings for SDL `3.4.x` + `SDL_GPU` |
-| `gamique_platform` (`modules/platform`) | `core`, `sdl3` | Window lifecycle, snapshot `InputState`, fixed-timestep `FrameClock` (SDL3 & Mock backends) |
-| `gamique_rhi` (`modules/rhi`) | `core`, `math`, `platform`, `sdl3` | Swappable GPU RHI (`sdl3_gpu` & `null` headless backend for CI) |
+| `gamique_platform` (`modules/platform`) | `core`, `sdl3` | Window lifecycle, snapshot `InputState` (text/IME, drop, gamepads), OS cursors/clipboard/dialogs/hit-test, `FrameClock` (SDL3, Web & Mock) |
+| `gamique_input` (`modules/input`) | `core`, `math`, `platform` | Priority-stacked `InputMappingContext`, `Action`, triggers (`pressed`/`released`/`hold`/`tap`/`chord`), modifiers, persistent keybinds |
+| `gamique_ui` (`modules/ui`) | `core`, `math`, `platform`, `rhi`, `render2d` | Hybrid immediate-declarative + retained-state UI framework, 4-stage Flexbox solver, SDF rounded-rect/curve renderer, TTF/fallback/MSDF font engine, Tier-1 widgets, `UiCanvas` |
+| `gamique_rhi` (`modules/rhi`) | `core`, `math`, `platform`, `sdl3` | Swappable GPU RHI (`sdl3_gpu`, `webgpu` & `null`) with multi-window swapchains & async GPU readback |
 | `gamique_graph` (`modules/render_graph`) | `core`, `math`, `rhi`, `platform` *(tests)* | Frame-arena declarative Render Graph with pass DAG validation, transient pooling & aliasing |
 | `gamique_postprocess` (`modules/postprocess`) | `core` *(tests)*, `math`, `rhi`, `graph`, `platform` *(tests)* | HDR Bloom (Karis + Dual Kawase), ACES/AgX tonemapping, and FXAA stack |
 | `gamique_debug_draw` (`modules/debug_draw`) | `math`, `rhi`, `platform` *(tests)* | Shared 2D & 3D immediate-mode debug lines, boxes, spheres, grids, and frustums |
 | `gamique_render2d` (`modules/render2d`) | `core`, `math`, `rhi`, `platform` *(tests)* | Atlas packing, 100k+ sprite mega-batcher, chunked tilemaps, 2D lights/shadows, MSDF text, HD-2D cameras |
 | `gamique_render3d` (`modules/render3d`) | `core`, `math`, `rhi`, `graph`, `platform` *(tests)* | glTF 2.0/GLB + skinning, metallic-roughness PBR + IBL, Clustered Forward+ lighting, CSM + Shadow Atlas, GPU compute culling & indirect draws |
-| `gamique_assets` (`modules/assets`) | `core` | Threaded streaming `AssetServer`, generational handles, dependency graph, dev hot-reload hooks |
-| `gamique_audio` (`modules/audio`) | `core`, `math`, `sdl3` | Lock-free SPSC DSP mixer over `SDL_AudioStream`, streaming WAV, bus effects, 2D/3D spatialization |
+| `gamique_anim` (`modules/anim`) | `core`, `math`, `reflect`, `render2d`, `render3d` | 3D skeletal `AnimationGraph`, 1D/2D blend spaces, bone masks, additive layers, root motion, 2-bone & FABRIK IK, 2D sprite/cutout anim, reflected `Timeline` |
+| `gamique_particles` (`modules/particles`) | `core`, `math`, `rhi`, `graph`, `platform` | CPU/JobSystem + GPU compute particles (`particle_emit/sim/render`), curl noise, LUTs, flipbooks, soft depth-fade, `RibbonTrail` |
+| `gamique_nav` (`modules/nav`) | `core`, `math`, `render2d`, `render3d` | 2D Tilemap A*/JPS/FlowField, 3D voxel heightfield NavMesh, obstacle carving, off-mesh links, SSFA funnel, ORCA crowd avoidance |
+| `gamique_assets` (`modules/assets`) | `core` | Threaded streaming `AssetServer`, `AssetDatabase` (`.gmeta` UUIDs), `Vfs` + LZ4 `.gpak` archives, HDR/KTX2/JPEG/PNG/Font loaders, hot-reload hooks |
+| `gamique_audio` (`modules/audio`) | `core`, `math`, `sdl3` | Lock-free SPSC DSP mixer over `SDL_AudioStream`, WAV/FLAC/Ogg Vorbis decoders, streaming WAV, bus effects, 2D/3D spatialization |
 | `gamique_physics2d` (`modules/physics2d`) | `core`, `math` | Modular Box2D v3.2.0 C-ABI bridge (multi-threaded bodies, joints, raycasts, events) & pure-Zig fallback |
 | `gamique_physics3d` (`modules/physics3d`) | `core`, `math` | Modular Jolt Physics v5.7.0 C-ABI bridge (rigid bodies, `CharacterVirtual`, queries) & pure-Zig fallback |
-| `gamique_app` (`modules/app`) | core..render3d | Optional Layer-3 `App` runner with user-owned main loop & shader hot-reload |
-| `gamique_shaders` (`shaders/root.zig`) | `postprocess`, `debug_draw`, `render2d`, `render3d`, `gamique_shader_reflection` | Embedded cross-platform bytecode bundles with comptime reflection validation |
+| `gamique_scene` (`modules/scene`) | `core`, `math`, `ecs`, `reflect`, `assets`, `render2d`, `render3d`, `audio`, `physics2d`, `physics3d` | Intrusive hierarchy, parallel `TransformPropagator`, core scene components, nested `.gprefab`s + overrides, `.gscene`/`.gbin`/`SaveGameArchive`, ECS sync, 2D/3D camera controllers |
+| `gamique_app` (`modules/app`) | core..render3d | Optional Layer-3 `App` runner with user-owned main loop, `PerfHud`, `JobSystem`, `AllocatorRegistry` & shader hot-reload |
+| `gamique_shaders` (`shaders/root.zig`) | `postprocess`, `debug_draw`, `render2d`, `render3d`, `particles`, `ui`, `gamique_shader_reflection` | Embedded cross-platform bytecode bundles with comptime reflection validation |
 | `gamique_shader_reflection` (`tools/shader_reflect.zig`) | `rhi` | Build-time JSON reflection parser generating comptime-verified shader descriptors |
 | `gamique` (`src/gamique.zig`) | all above | Umbrella convenience facade |

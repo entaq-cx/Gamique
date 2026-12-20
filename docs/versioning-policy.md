@@ -7,11 +7,11 @@ Gamique separates **playable-game readiness** from **language stability** with t
 1. **`0.1.0` Gate (Playable-Game Readiness)**:
    - **Gamique will NOT tag `0.1.0` until a complete game can be made with it** (rendering, input, asset loading, audio, and physics/gameplay loop).
    - Early architectural and rendering bring-up milestones prior to full playable-game readiness use **`0.0.x-dev`** version tags (`0.0.1-dev`, `0.0.2-dev`, ...).
-2. **`1.0.0` Gate (Zig `1.0.0`)**:
+2. **`1.0.0` Gate (Zig `1.0.0` + 2D & 3D Showcase Games)**:
    - Gamique is written in **Zig**, a systems language still actively evolving toward `1.0.0`. Recent Zig releases illustrate why committing to premature engine API stability would be dishonest:
      - **Zig `0.16.0`** introduced explicit `std.Io` interfaces and non-global process initialization (`std.process.Init`).
      - **Zig `0.17.0`** removed `@cImport`, renamed standard library namespaces (e.g., `std.builtin` → `std.lang`), and split the build system into configurer and maker processes.
-   - **Gamique will NOT tag `1.0.0` until Zig `1.0.0` is officially released and stabilized.**
+   - **Gamique will NOT tag `1.0.0` until Zig `1.0.0` is officially released and both complete 2D and 3D showcase reference games have been built and exported with Gamique.**
 
 ---
 
@@ -31,6 +31,8 @@ Gamique separates **playable-game readiness** from **language stability** with t
 | `0.0.3-dev` | Milestone `0.3` (Modern 2D Suite) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Texture atlas, 100k+ radix mega-batcher, chunked tilemaps, MSDF text, 2D lights/shadows, HD-2D, DebugDraw |
 | `0.0.4-dev` | Milestone `0.4` (Modern 3D PBR & GPU-Driven) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Metallic-Roughness PBR, split-sum IBL, Clustered Forward+, 4-cascade CSM + shadow atlas, glTF 2.0 skinning, GPU culling/indirect |
 | `0.0.5-dev` | Milestone `0.5` (Assets, Audio & Physics) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Threaded `AssetServer`, lock-free `AudioEngine` over `SDL_AudioStream`, Box2D v3.2.0 & Jolt Physics v5.7.0 bridges |
+| `0.0.6-dev` | Milestone `0.6` (Jobs, Profiling & Multi-Platform) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Work-stealing `JobSystem`, Tracy C-API bridge, `PerfHud` + `AllocatorRegistry`, Win/Linux/macOS CI parity, WebGPU/WASM spike |
+| `0.0.7-dev` | Milestone `0.7` (Reflection, Scene Graph & Enhanced Input) | `0.17.1` | `3.4.0` (`3.4.22` tested) | `gamique_reflect`, `gamique_scene`, `gamique_input`, ECS `EventQueue`, SDL3 OS/gamepad/text/dialog ABI, multi-window RHI & async GPU readback |
 
 ---
 
@@ -55,5 +57,6 @@ Modularity is not just an ergonomic feature—it is our primary defense against 
 Once Zig `1.0.0` ships:
 
 1. Gamique updates `compat.zig` and `build.zig` to Zig `1.0.0`.
-2. Public APIs across all Tier-1 modules undergo a formal stabilization freeze and audit.
-3. Gamique `1.0.0` is tagged with strict SemVer (`MAJOR.MINOR.PATCH`) guarantees going forward.
+2. Both complete **2D and 3D showcase reference games** are verified end-to-end (authored in `gamique_editor` and exported across desktop targets).
+3. Public APIs across all Tier-1 modules undergo a formal stabilization freeze and audit.
+4. Gamique `1.0.0` is tagged with strict SemVer (`MAJOR.MINOR.PATCH`) guarantees going forward.

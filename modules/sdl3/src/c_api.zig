@@ -31,8 +31,11 @@ pub const PropertiesID = u32;
 pub const WindowID = u32;
 pub const KeyboardID = u32;
 pub const MouseID = u32;
+pub const JoystickID = u32;
 
 pub const Window = opaque {};
+pub const Cursor = opaque {};
+pub const Gamepad = opaque {};
 pub const GPUDevice = opaque {};
 pub const GPUBuffer = opaque {};
 pub const GPUTransferBuffer = opaque {};
@@ -101,6 +104,130 @@ pub const Rect = extern struct {
     h: c_int = 0,
 };
 
+pub const Point = extern struct {
+    x: c_int = 0,
+    y: c_int = 0,
+};
+
+pub const SystemCursor = enum(c_int) {
+    default = 0,
+    text = 1,
+    wait = 2,
+    crosshair = 3,
+    progress = 4,
+    nwse_resize = 5,
+    nesw_resize = 6,
+    ew_resize = 7,
+    ns_resize = 8,
+    move = 9,
+    not_allowed = 10,
+    pointer = 11,
+    nw_resize = 12,
+    n_resize = 13,
+    ne_resize = 14,
+    e_resize = 15,
+    se_resize = 16,
+    s_resize = 17,
+    sw_resize = 18,
+    w_resize = 19,
+    count = 20,
+};
+
+pub const HitTestResult = enum(c_int) {
+    normal = 0,
+    draggable = 1,
+    resize_topleft = 2,
+    resize_top = 3,
+    resize_topright = 4,
+    resize_right = 5,
+    resize_bottomright = 6,
+    resize_bottom = 7,
+    resize_bottomleft = 8,
+    resize_left = 9,
+};
+
+pub const HitTest = *const fn (
+    win: *Window,
+    area: *const Point,
+    data: ?*anyopaque,
+) callconv(.c) HitTestResult;
+
+pub const DialogFileFilter = extern struct {
+    name: [*:0]const u8,
+    pattern: [*:0]const u8,
+};
+
+pub const DialogFileCallback = *const fn (
+    userdata: ?*anyopaque,
+    filelist: ?[*:null]const ?[*:0]const u8,
+    filter: c_int,
+) callconv(.c) void;
+
+pub const FileDialogType = enum(c_int) {
+    openfile = 0,
+    savefile = 1,
+    openfolder = 2,
+};
+
+pub const GamepadType = enum(c_int) {
+    unknown = 0,
+    standard = 1,
+    xbox360 = 2,
+    xboxone = 3,
+    ps3 = 4,
+    ps4 = 5,
+    ps5 = 6,
+    nintendo_switch_pro = 7,
+    nintendo_switch_joycon_left = 8,
+    nintendo_switch_joycon_right = 9,
+    nintendo_switch_joycon_pair = 10,
+    gamecube = 11,
+    steam = 12,
+    count = 13,
+};
+
+pub const GamepadButton = enum(c_int) {
+    invalid = -1,
+    south = 0,
+    east = 1,
+    west = 2,
+    north = 3,
+    back = 4,
+    guide = 5,
+    start = 6,
+    left_stick = 7,
+    right_stick = 8,
+    left_shoulder = 9,
+    right_shoulder = 10,
+    dpad_up = 11,
+    dpad_down = 12,
+    dpad_left = 13,
+    dpad_right = 14,
+    misc1 = 15,
+    right_paddle1 = 16,
+    left_paddle1 = 17,
+    right_paddle2 = 18,
+    left_paddle2 = 19,
+    touchpad = 20,
+    misc2 = 21,
+    misc3 = 22,
+    misc4 = 23,
+    misc5 = 24,
+    misc6 = 25,
+    count = 26,
+};
+
+pub const GamepadAxis = enum(c_int) {
+    invalid = -1,
+    leftx = 0,
+    lefty = 1,
+    rightx = 2,
+    righty = 3,
+    left_trigger = 4,
+    right_trigger = 5,
+    count = 6,
+};
+
 // ---------------------------------------------------------------------------
 // Events (verified against SDL_events.h; sizeof(Event) == 128)
 // ---------------------------------------------------------------------------
@@ -121,10 +248,24 @@ pub const EventType = enum(u32) {
     window_display_scale_changed = 0x214,
     key_down = 0x300,
     key_up = 0x301,
+    text_editing = 0x302,
+    text_input = 0x303,
     mouse_motion = 0x400,
     mouse_button_down = 0x401,
     mouse_button_up = 0x402,
     mouse_wheel = 0x403,
+    gamepad_axis_motion = 0x650,
+    gamepad_button_down = 0x651,
+    gamepad_button_up = 0x652,
+    gamepad_added = 0x653,
+    gamepad_removed = 0x654,
+    gamepad_remapped = 0x655,
+    clipboard_update = 0x900,
+    drop_file = 0x1000,
+    drop_text = 0x1001,
+    drop_begin = 0x1002,
+    drop_complete = 0x1003,
+    drop_position = 0x1004,
     _,
 };
 
@@ -193,13 +334,79 @@ pub const MouseWheelEvent = extern struct {
     integer_y: i32,
 };
 
+pub const TextEditingEvent = extern struct {
+    type: u32,
+    reserved: u32,
+    timestamp: u64,
+    windowID: WindowID,
+    text: ?[*:0]const u8,
+    start: i32,
+    length: i32,
+};
+
+pub const TextInputEvent = extern struct {
+    type: u32,
+    reserved: u32,
+    timestamp: u64,
+    windowID: WindowID,
+    text: ?[*:0]const u8,
+};
+
+pub const GamepadAxisEvent = extern struct {
+    type: u32,
+    reserved: u32,
+    timestamp: u64,
+    which: JoystickID,
+    axis: u8,
+    padding1: u8,
+    padding2: u8,
+    padding3: u8,
+    value: i16,
+    padding4: u16,
+};
+
+pub const GamepadButtonEvent = extern struct {
+    type: u32,
+    reserved: u32,
+    timestamp: u64,
+    which: JoystickID,
+    button: u8,
+    down: bool,
+    padding1: u8,
+    padding2: u8,
+};
+
+pub const GamepadDeviceEvent = extern struct {
+    type: u32,
+    reserved: u32,
+    timestamp: u64,
+    which: JoystickID,
+};
+
+pub const DropEvent = extern struct {
+    type: u32,
+    reserved: u32,
+    timestamp: u64,
+    windowID: WindowID,
+    x: f32,
+    y: f32,
+    source: ?[*:0]const u8,
+    data: ?[*:0]const u8,
+};
+
 pub const Event = extern union {
     type: u32,
     window: WindowEvent,
     key: KeyboardEvent,
+    edit: TextEditingEvent,
+    text: TextInputEvent,
     motion: MouseMotionEvent,
     button: MouseButtonEvent,
     wheel: MouseWheelEvent,
+    gaxis: GamepadAxisEvent,
+    gbutton: GamepadButtonEvent,
+    gdevice: GamepadDeviceEvent,
+    drop: DropEvent,
     padding: [128]u8,
 };
 
@@ -251,19 +458,30 @@ pub const GPUTextureFormat = enum(c_int) {
     b5g5r5a1_unorm = 10,
     b4g4r4a4_unorm = 11,
     b8g8r8a8_unorm = 12,
-    // ... compressed & snorm & float formats follow SDL_gpu.h exact ordinals:
+    // Compressed unsigned normalized formats
+    bc5_rg_unorm = 17,
+    bc7_rgba_unorm = 18,
+    // ... snorm & float formats follow SDL_gpu.h exact ordinals:
     r16g16_float = 28,
     r16g16b16a16_float = 29,
     r32_float = 30,
     r32g32_float = 31,
     r32g32b32a32_float = 32,
+    r16_uint = 37,
+    r32_uint = 40,
     r8g8b8a8_unorm_srgb = 52,
     b8g8r8a8_unorm_srgb = 53,
+    bc7_rgba_unorm_srgb = 57,
     d16_unorm = 58,
     d24_unorm = 59,
     d32_float = 60,
     d24_unorm_s8_uint = 61,
     d32_float_s8_uint = 62,
+    // Compressed ASTC formats
+    astc_4x4_unorm = 63,
+    astc_6x6_unorm = 67,
+    astc_8x8_unorm = 70,
+    astc_4x4_unorm_srgb = 77,
     _,
 };
 
@@ -767,6 +985,7 @@ pub extern "c" fn SDL_InitSubSystem(flags: InitFlags) bool;
 pub extern "c" fn SDL_QuitSubSystem(flags: InitFlags) void;
 pub extern "c" fn SDL_WasInit(flags: InitFlags) InitFlags;
 pub extern "c" fn SDL_Quit() void;
+pub extern "c" fn SDL_free(mem: ?*anyopaque) void;
 pub extern "c" fn SDL_GetError() [*:0]const u8;
 pub extern "c" fn SDL_SetAppMetadata(appname: ?[*:0]const u8, appversion: ?[*:0]const u8, appidentifier: ?[*:0]const u8) bool;
 
@@ -778,7 +997,65 @@ pub extern "c" fn SDL_GetWindowSize(window: *Window, w: *c_int, h: *c_int) bool;
 pub extern "c" fn SDL_GetWindowSizeInPixels(window: *Window, w: *c_int, h: *c_int) bool;
 pub extern "c" fn SDL_GetWindowPixelDensity(window: *Window) f32;
 pub extern "c" fn SDL_GetWindowDisplayScale(window: *Window) f32;
+pub extern "c" fn SDL_SetWindowHitTest(window: *Window, callback: ?HitTest, callback_data: ?*anyopaque) bool;
 pub extern "c" fn SDL_PollEvent(event: *Event) bool;
+
+// Text input / IME
+pub extern "c" fn SDL_StartTextInput(window: *Window) bool;
+pub extern "c" fn SDL_StopTextInput(window: *Window) bool;
+pub extern "c" fn SDL_TextInputActive(window: *Window) bool;
+pub extern "c" fn SDL_SetTextInputArea(window: *Window, rect: ?*const Rect, cursor: c_int) bool;
+
+// Clipboard
+pub extern "c" fn SDL_SetClipboardText(text: [*:0]const u8) bool;
+pub extern "c" fn SDL_GetClipboardText() ?[*:0]u8;
+pub extern "c" fn SDL_HasClipboardText() bool;
+
+// Cursors & mouse capture / relative mode
+pub extern "c" fn SDL_CreateSystemCursor(id: SystemCursor) ?*Cursor;
+pub extern "c" fn SDL_SetCursor(cursor: ?*Cursor) bool;
+pub extern "c" fn SDL_DestroyCursor(cursor: *Cursor) void;
+pub extern "c" fn SDL_SetWindowRelativeMouseMode(window: *Window, enabled: bool) bool;
+pub extern "c" fn SDL_GetWindowRelativeMouseMode(window: *Window) bool;
+pub extern "c" fn SDL_CaptureMouse(enabled: bool) bool;
+
+// Native file dialogs
+pub extern "c" fn SDL_ShowOpenFileDialog(
+    callback: DialogFileCallback,
+    userdata: ?*anyopaque,
+    window: ?*Window,
+    filters: ?[*]const DialogFileFilter,
+    nfilters: c_int,
+    default_location: ?[*:0]const u8,
+    allow_many: bool,
+) void;
+pub extern "c" fn SDL_ShowSaveFileDialog(
+    callback: DialogFileCallback,
+    userdata: ?*anyopaque,
+    window: ?*Window,
+    filters: ?[*]const DialogFileFilter,
+    nfilters: c_int,
+    default_location: ?[*:0]const u8,
+) void;
+pub extern "c" fn SDL_ShowOpenFolderDialog(
+    callback: DialogFileCallback,
+    userdata: ?*anyopaque,
+    window: ?*Window,
+    default_location: ?[*:0]const u8,
+    allow_many: bool,
+) void;
+
+// Gamepads & haptics
+pub extern "c" fn SDL_GetGamepads(count: *c_int) ?[*]JoystickID;
+pub extern "c" fn SDL_IsGamepad(instance_id: JoystickID) bool;
+pub extern "c" fn SDL_OpenGamepad(instance_id: JoystickID) ?*Gamepad;
+pub extern "c" fn SDL_CloseGamepad(gamepad: *Gamepad) void;
+pub extern "c" fn SDL_GetGamepadID(gamepad: *Gamepad) JoystickID;
+pub extern "c" fn SDL_GetGamepadName(gamepad: *Gamepad) ?[*:0]const u8;
+pub extern "c" fn SDL_GetGamepadButton(gamepad: *Gamepad, button: GamepadButton) bool;
+pub extern "c" fn SDL_GetGamepadAxis(gamepad: *Gamepad, axis: GamepadAxis) i16;
+pub extern "c" fn SDL_RumbleGamepad(gamepad: *Gamepad, low_frequency_rumble: u16, high_frequency_rumble: u16, duration_ms: u32) bool;
+pub extern "c" fn SDL_RumbleGamepadTriggers(gamepad: *Gamepad, left_rumble: u16, right_rumble: u16, duration_ms: u32) bool;
 
 // SDL_GPU
 pub extern "c" fn SDL_CreateGPUDevice(format_flags: GPUShaderFormat, debug_mode: bool, name: ?[*:0]const u8) ?*GPUDevice;
@@ -838,6 +1115,8 @@ pub extern "c" fn SDL_ReleaseGPUFence(device: *GPUDevice, fence: *GPUFence) void
 pub extern "c" fn SDL_BeginGPUCopyPass(command_buffer: *GPUCommandBuffer) ?*GPUCopyPass;
 pub extern "c" fn SDL_UploadToGPUBuffer(copy_pass: *GPUCopyPass, source: *const GPUTransferBufferLocation, destination: *const GPUBufferRegion, cycle: bool) void;
 pub extern "c" fn SDL_UploadToGPUTexture(copy_pass: *GPUCopyPass, source: *const GPUTextureTransferInfo, destination: *const GPUTextureRegion, cycle: bool) void;
+pub extern "c" fn SDL_DownloadFromGPUTexture(copy_pass: *GPUCopyPass, source: *const GPUTextureRegion, destination: *const GPUTextureTransferInfo) void;
+pub extern "c" fn SDL_DownloadFromGPUBuffer(copy_pass: *GPUCopyPass, source: *const GPUBufferRegion, destination: *const GPUTransferBufferLocation) void;
 pub extern "c" fn SDL_EndGPUCopyPass(copy_pass: *GPUCopyPass) void;
 
 pub extern "c" fn SDL_BeginGPURenderPass(

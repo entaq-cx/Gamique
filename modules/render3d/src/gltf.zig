@@ -532,6 +532,7 @@ pub const SkeletonPose = struct {
     trs_overridden: []bool,
     world_matrices: []math.Mat4,
     joint_matrices: []math.Mat4,
+    visiting: []bool,
 
     pub fn init(gpa: Allocator, scene: *const GltfScene) !SkeletonPose {
         const n = scene.nodes.len;
@@ -545,6 +546,9 @@ pub const SkeletonPose = struct {
         errdefer gpa.free(ov);
         const wm = try gpa.alloc(math.Mat4, n);
         errdefer gpa.free(wm);
+        const vis = try gpa.alloc(bool, n);
+        errdefer gpa.free(vis);
+        @memset(vis, false);
 
         var max_j: usize = 0;
         for (scene.skins) |sk| max_j = @max(max_j, sk.joints.len);
@@ -560,6 +564,7 @@ pub const SkeletonPose = struct {
             .trs_overridden = ov,
             .world_matrices = wm,
             .joint_matrices = jm,
+            .visiting = vis,
         };
         pose.resetToBindPose(scene);
         return pose;
@@ -572,6 +577,7 @@ pub const SkeletonPose = struct {
         self.gpa.free(self.trs_overridden);
         self.gpa.free(self.world_matrices);
         self.gpa.free(self.joint_matrices);
+        self.gpa.free(self.visiting);
     }
 
     pub fn resetToBindPose(self: *SkeletonPose, scene: *const GltfScene) void {
@@ -623,13 +629,18 @@ pub const SkeletonPose = struct {
     }
 
     pub fn updateWorldTransforms(self: *SkeletonPose, scene: *const GltfScene) void {
+        @memset(self.visiting, false);
         for (scene.root_nodes) |root_idx| {
-            self.updateNodeRecursive(scene, root_idx, math.Mat4.identity);
+            self.updateNodeRecursive(scene, root_idx, math.Mat4.identity, 0);
         }
     }
 
-    fn updateNodeRecursive(self: *SkeletonPose, scene: *const GltfScene, node_idx: usize, parent_world: math.Mat4) void {
-        if (node_idx >= scene.nodes.len) return;
+    fn updateNodeRecursive(self: *SkeletonPose, scene: *const GltfScene, node_idx: usize, parent_world: math.Mat4, depth: usize) void {
+        if (node_idx >= scene.nodes.len or node_idx >= self.world_matrices.len) return;
+        if (depth >= scene.nodes.len or self.visiting[node_idx]) return;
+        self.visiting[node_idx] = true;
+        defer self.visiting[node_idx] = false;
+
         const node = scene.nodes[node_idx];
         const use_raw_matrix = node.has_matrix and !self.trs_overridden[node_idx] and
             vec3ApproxEql(self.translations[node_idx], node.translation) and
@@ -642,7 +653,7 @@ pub const SkeletonPose = struct {
         const world = parent_world.mul(local);
         self.world_matrices[node_idx] = world;
         for (node.children) |child_idx| {
-            self.updateNodeRecursive(scene, child_idx, world);
+            self.updateNodeRecursive(scene, child_idx, world, depth + 1);
         }
     }
 
@@ -1045,6 +1056,72 @@ fn readAccessorFloats(
     return out;
 }
 
+fn validateAccessor(
+    root: JsonGltf,
+    acc_idx: usize,
+    allowed_types: []const []const u8,
+    allowed_components: []const u32,
+) !JsonAccessor {
+    if (acc_idx >= root.accessors.len) return error.InvalidAccessorIndex;
+    const acc = root.accessors[acc_idx];
+    var type_ok = false;
+    for (allowed_types) |t| {
+        if (std.mem.eql(u8, acc.type, t)) {
+            type_ok = true;
+            break;
+        }
+    }
+    if (!type_ok) return error.UnsupportedAccessorType;
+
+    var comp_ok = false;
+    for (allowed_components) |ct| {
+        if (acc.componentType == ct) {
+            comp_ok = true;
+            break;
+        }
+    }
+    if (!comp_ok) return error.InvalidComponentType;
+    return acc;
+}
+
+fn validateNodeHierarchy(gpa: Allocator, nodes: []const GltfNode) !void {
+    if (nodes.len == 0) return;
+    const colors = try gpa.alloc(u8, nodes.len);
+    defer gpa.free(colors);
+    @memset(colors, 0); // 0 = unvisited, 1 = visiting, 2 = visited
+
+    const Frame = struct {
+        node: usize,
+        child_cursor: usize,
+    };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(gpa);
+
+    for (0..nodes.len) |start| {
+        if (colors[start] != 0) continue;
+        colors[start] = 1;
+        try stack.append(gpa, .{ .node = start, .child_cursor = 0 });
+
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const children = nodes[top.node].children;
+            if (top.child_cursor >= children.len) {
+                colors[top.node] = 2;
+                _ = stack.pop();
+                continue;
+            }
+            const child = children[top.child_cursor];
+            top.child_cursor += 1;
+            if (child >= nodes.len) continue;
+            if (colors[child] == 1) return error.CyclicNodeHierarchy;
+            if (colors[child] == 0) {
+                colors[child] = 1;
+                try stack.append(gpa, .{ .node = child, .child_cursor = 0 });
+            }
+        }
+    }
+}
+
 fn readAccessorU32(
     gpa: Allocator,
     root: JsonGltf,
@@ -1053,6 +1130,9 @@ fn readAccessorU32(
 ) ![]u32 {
     if (acc_idx >= root.accessors.len) return error.InvalidAccessorIndex;
     const acc = root.accessors[acc_idx];
+    if (acc.componentType != 5121 and acc.componentType != 5123 and acc.componentType != 5125) {
+        return error.InvalidComponentType;
+    }
     const num_comp = try typeComponents(acc.type);
     const comp_sz = try componentSize(acc.componentType);
     const elem_sz = num_comp * comp_sz;
@@ -1410,6 +1490,7 @@ fn parseGltfInternal(
         }
         scene.root_nodes = try roots.toOwnedSlice(gpa);
     }
+    try validateNodeHierarchy(gpa, scene.nodes);
 
     // 8. Skins
     scene.skins = try gpa.alloc(GltfSkin, root.skins.len);
@@ -1422,6 +1503,7 @@ fn parseGltfInternal(
         @memset(ibms, math.Mat4.identity);
 
         if (jsk.inverseBindMatrices) |ibm_acc| {
+            _ = try validateAccessor(root, ibm_acc, &.{"MAT4"}, &.{5126});
             const raw_f = try readAccessorFloats(gpa, root, buf_slices, ibm_acc);
             defer gpa.free(raw_f);
             const count = @min(joints.len, raw_f.len / 16);
@@ -1458,8 +1540,10 @@ fn parseGltfInternal(
 
         var max_time: f32 = 0.0;
         for (ja.samplers, 0..) |js, si| {
+            _ = try validateAccessor(root, js.input, &.{"SCALAR"}, &.{5126});
             const times = try readAccessorFloats(gpa, root, buf_slices, js.input);
             errdefer gpa.free(times);
+            _ = try validateAccessor(root, js.output, &.{ "SCALAR", "VEC3", "VEC4" }, &.{ 5126, 5120, 5121, 5122, 5123 });
             const vals = try readAccessorFloats(gpa, root, buf_slices, js.output);
             errdefer gpa.free(vals);
             if (times.len > 0) max_time = @max(max_time, times[times.len - 1]);
@@ -1491,6 +1575,19 @@ fn parseGltfInternal(
             else
                 continue;
             if (jc.sampler >= samplers.len) return error.InvalidAnimationSampler;
+            const out_acc = root.accessors[ja.samplers[jc.sampler].output];
+            switch (path) {
+                .translation, .scale => {
+                    if (!std.mem.eql(u8, out_acc.type, "VEC3") or out_acc.componentType != 5126) {
+                        return error.InvalidAnimationSampler;
+                    }
+                },
+                .rotation => {
+                    if (!std.mem.eql(u8, out_acc.type, "VEC4")) {
+                        return error.InvalidAnimationSampler;
+                    }
+                },
+            }
             const smp = samplers[jc.sampler];
             const stride: usize = switch (path) {
                 .translation, .scale => 3,
@@ -1538,6 +1635,7 @@ fn loadPrimitive(
         else => return error.UnsupportedPrimitiveMode,
     }
     const pos_acc = attrIndex(jp.attributes, "POSITION") orelse return error.MissingPositionAttribute;
+    _ = try validateAccessor(root, pos_acc, &.{"VEC3"}, &.{5126});
     const pos_f = try readAccessorFloats(gpa, root, buffers, pos_acc);
     defer gpa.free(pos_f);
     const vert_count = pos_f.len / 3;
@@ -1559,6 +1657,7 @@ fn loadPrimitive(
 
     var has_normals = false;
     if (attrIndex(jp.attributes, "NORMAL")) |n_acc| {
+        _ = try validateAccessor(root, n_acc, &.{"VEC3"}, &.{5126});
         const nf = try readAccessorFloats(gpa, root, buffers, n_acc);
         defer gpa.free(nf);
         const n_cnt = @min(vert_count, nf.len / 3);
@@ -1570,6 +1669,7 @@ fn loadPrimitive(
 
     var has_tangents = false;
     if (attrIndex(jp.attributes, "TANGENT")) |t_acc| {
+        _ = try validateAccessor(root, t_acc, &.{"VEC4"}, &.{5126});
         const tf = try readAccessorFloats(gpa, root, buffers, t_acc);
         defer gpa.free(tf);
         const t_cnt = @min(vert_count, tf.len / 4);
@@ -1580,6 +1680,7 @@ fn loadPrimitive(
     }
 
     if (attrIndex(jp.attributes, "TEXCOORD_0")) |uv_acc| {
+        _ = try validateAccessor(root, uv_acc, &.{"VEC2"}, &.{ 5126, 5121, 5123 });
         const uvf = try readAccessorFloats(gpa, root, buffers, uv_acc);
         defer gpa.free(uvf);
         const uv_cnt = @min(vert_count, uvf.len / 2);
@@ -1589,10 +1690,8 @@ fn loadPrimitive(
     }
 
     if (attrIndex(jp.attributes, "COLOR_0")) |col_acc| {
-        if (col_acc >= root.accessors.len) return error.InvalidAccessorIndex;
-        const acc = root.accessors[col_acc];
+        const acc = try validateAccessor(root, col_acc, &.{ "VEC3", "VEC4" }, &.{ 5126, 5121, 5123 });
         const comp = try typeComponents(acc.type);
-        if (comp < 3) return error.UnsupportedAccessorType;
         const cf = try readAccessorFloats(gpa, root, buffers, col_acc);
         defer gpa.free(cf);
         const c_cnt = @min(vert_count, cf.len / comp);
@@ -1607,6 +1706,7 @@ fn loadPrimitive(
     }
 
     if (attrIndex(jp.attributes, "JOINTS_0")) |j_acc| {
+        _ = try validateAccessor(root, j_acc, &.{"VEC4"}, &.{ 5121, 5123 });
         const ju = try readAccessorU32(gpa, root, buffers, j_acc);
         defer gpa.free(ju);
         const j_cnt = @min(vert_count, ju.len / 4);
@@ -1621,6 +1721,7 @@ fn loadPrimitive(
     }
 
     if (attrIndex(jp.attributes, "WEIGHTS_0")) |w_acc| {
+        _ = try validateAccessor(root, w_acc, &.{"VEC4"}, &.{ 5126, 5121, 5123 });
         const wf = try readAccessorFloats(gpa, root, buffers, w_acc);
         defer gpa.free(wf);
         const w_cnt = @min(vert_count, wf.len / 4);
@@ -1629,9 +1730,10 @@ fn loadPrimitive(
         }
     }
 
-    const raw_indices: []u32 = if (jp.indices) |idx_acc|
-        try readAccessorU32(gpa, root, buffers, idx_acc)
-    else blk: {
+    const raw_indices: []u32 = if (jp.indices) |idx_acc| blk: {
+        _ = try validateAccessor(root, idx_acc, &.{"SCALAR"}, &.{ 5121, 5123, 5125 });
+        break :blk try readAccessorU32(gpa, root, buffers, idx_acc);
+    } else blk: {
         const seq = try gpa.alloc(u32, vert_count);
         for (0..vert_count) |i| seq[i] = @intCast(i);
         break :blk seq;
@@ -2312,5 +2414,103 @@ test "glTF/PNG spec compliance: zero-dim PNG, KHR_materials_unlit, normalTexture
         );
         defer std.testing.allocator.free(pts_json);
         try std.testing.expectError(error.UnsupportedPrimitiveMode, loadGltf(std.testing.allocator, pts_json, null, null));
+    }
+}
+
+test "glTF rejects cyclic node hierarchies, guards SkeletonPose against cycles, and validates accessors" {
+    // 1. Cyclic node graphs (2-node cycle and self-loop) rejected at load time.
+    {
+        const cycle_json =
+            \\{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"A","children":[1]},{"name":"B","children":[0]}]}
+        ;
+        try std.testing.expectError(error.CyclicNodeHierarchy, loadGltf(std.testing.allocator, cycle_json, null, null));
+
+        const self_loop_json =
+            \\{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Self","children":[0]}]}
+        ;
+        try std.testing.expectError(error.CyclicNodeHierarchy, loadGltf(std.testing.allocator, self_loop_json, null, null));
+    }
+
+    // 2. Runtime cycle guard in SkeletonPose.updateWorldTransforms terminates safely.
+    {
+        var c0 = [_]usize{1};
+        var c1 = [_]usize{0};
+        var nodes = [_]GltfNode{
+            .{ .name = &.{}, .children = &c0 },
+            .{ .name = &.{}, .children = &c1 },
+        };
+        var roots = [_]usize{0};
+        const fake_scene: GltfScene = .{
+            .gpa = std.testing.allocator,
+            .nodes = &nodes,
+            .root_nodes = &roots,
+        };
+        var pose = try SkeletonPose.init(std.testing.allocator, &fake_scene);
+        defer pose.deinit();
+        pose.updateWorldTransforms(&fake_scene);
+    }
+
+    // 3. Invalid accessor types and component types rejected.
+    const raw_bytes: [96]u8 = @splat(0);
+    const b64 = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(raw_bytes.len));
+    defer std.testing.allocator.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, &raw_bytes);
+
+    const bad_cases = [_]struct { json_fmt: []const u8, err: anyerror }{
+        // POSITION with SCALAR
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}}}}]}}]}}",
+            .err = error.UnsupportedAccessorType,
+        },
+        // indices with FLOAT (5126)
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1}}]}}]}}",
+            .err = error.InvalidComponentType,
+        },
+        // indices with BYTE (5120)
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":0,\"componentType\":5120,\"count\":3,\"type\":\"SCALAR\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1}}]}}]}}",
+            .err = error.InvalidComponentType,
+        },
+        // indices with VEC3
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":0,\"componentType\":5123,\"count\":3,\"type\":\"VEC3\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0}},\"indices\":1}}]}}]}}",
+            .err = error.UnsupportedAccessorType,
+        },
+        // JOINTS_0 with UNSIGNED_INT (5125)
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":0,\"componentType\":5125,\"count\":3,\"type\":\"VEC4\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"JOINTS_0\":1}}}}]}}]}}",
+            .err = error.InvalidComponentType,
+        },
+        // NORMAL with VEC2
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1}}}}]}}]}}",
+            .err = error.UnsupportedAccessorType,
+        },
+        // COLOR_0 with MAT4
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}},{{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"MAT4\"}}],\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"COLOR_0\":1}}}}]}}]}}",
+            .err = error.UnsupportedAccessorType,
+        },
+        // Animation sampler output with MAT4
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\"}},{{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"MAT4\"}}],\"nodes\":[{{\"name\":\"N\"}}],\"animations\":[{{\"samplers\":[{{\"input\":0,\"output\":1}}]}}]}}",
+            .err = error.UnsupportedAccessorType,
+        },
+        // Animation sampler output with UNSIGNED_INT (5125)
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\"}},{{\"bufferView\":0,\"componentType\":5125,\"count\":1,\"type\":\"VEC3\"}}],\"nodes\":[{{\"name\":\"N\"}}],\"animations\":[{{\"samplers\":[{{\"input\":0,\"output\":1}}]}}]}}",
+            .err = error.InvalidComponentType,
+        },
+        // Animation channel targeting translation with VEC4 output (length satisfies stride 3, type mismatches)
+        .{
+            .json_fmt = "{{\"asset\":{{\"version\":\"2.0\"}},\"buffers\":[{{\"uri\":\"data:application/octet-stream;base64,{s}\",\"byteLength\":96}}],\"bufferViews\":[{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":96}}],\"accessors\":[{{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"}},{{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}}],\"nodes\":[{{\"name\":\"N\"}}],\"animations\":[{{\"samplers\":[{{\"input\":0,\"output\":1}}],\"channels\":[{{\"sampler\":0,\"target\":{{\"node\":0,\"path\":\"translation\"}}}}]}}]}}",
+            .err = error.InvalidAnimationSampler,
+        },
+    };
+    inline for (bad_cases) |case| {
+        const j = try std.fmt.allocPrint(std.testing.allocator, case.json_fmt, .{b64});
+        defer std.testing.allocator.free(j);
+        try std.testing.expectError(case.err, loadGltf(std.testing.allocator, j, null, null));
     }
 }

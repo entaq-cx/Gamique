@@ -22,6 +22,7 @@ pub const WatchedShader = struct {
     spirv_path: ?[]const u8 = null,
     dxil_path: ?[]const u8 = null,
     msl_path: ?[]const u8 = null,
+    wgsl_path: ?[]const u8 = null,
     json_path: ?[]const u8 = null,
     last_mtime: i96 = 0,
 };
@@ -34,11 +35,13 @@ pub const ReloadedShader = struct {
     owned_spirv: ?[]u8 = null,
     owned_dxil: ?[]u8 = null,
     owned_msl: ?[]u8 = null,
+    owned_wgsl: ?[]u8 = null,
 
     pub fn deinit(self: *ReloadedShader, gpa: Allocator) void {
         if (self.owned_spirv) |b| gpa.free(b);
         if (self.owned_dxil) |b| gpa.free(b);
         if (self.owned_msl) |b| gpa.free(b);
+        if (self.owned_wgsl) |b| gpa.free(b);
     }
 };
 
@@ -153,6 +156,8 @@ pub const ShaderHotReloader = struct {
         errdefer if (dxil) |b| self.gpa.free(b);
         var msl: ?[]u8 = null;
         errdefer if (msl) |b| self.gpa.free(b);
+        var wgsl: ?[]u8 = null;
+        errdefer if (wgsl) |b| self.gpa.free(b);
 
         if (load_formats.spirv) {
             if (entry.spirv_path) |p| {
@@ -169,8 +174,13 @@ pub const ShaderHotReloader = struct {
                 msl = readNonEmptyFile(io, self.gpa, p, max_bytes);
             }
         }
+        if (load_formats.wgsl) {
+            if (entry.wgsl_path) |p| {
+                wgsl = readNonEmptyFile(io, self.gpa, p, max_bytes);
+            }
+        }
 
-        if (spv == null and dxil == null and msl == null) {
+        if (spv == null and dxil == null and msl == null and wgsl == null) {
             return error.ShaderBytecodeMissing;
         }
 
@@ -225,6 +235,7 @@ pub const ShaderHotReloader = struct {
             .spirv = spv,
             .dxil = dxil,
             .msl = msl,
+            .wgsl = wgsl,
             .num_samplers = num_samplers,
             .num_readonly_storage_textures = num_ro_tex,
             .num_readonly_storage_buffers = num_ro_buf,
@@ -246,6 +257,7 @@ pub const ShaderHotReloader = struct {
                 .spirv = spv,
                 .dxil = dxil,
                 .msl = msl,
+                .wgsl = wgsl,
                 .num_samplers = num_samplers,
                 .num_storage_textures = num_storage_textures,
                 .num_storage_buffers = num_storage_buffers,
@@ -255,6 +267,7 @@ pub const ShaderHotReloader = struct {
             .owned_spirv = spv,
             .owned_dxil = dxil,
             .owned_msl = msl,
+            .owned_wgsl = wgsl,
         };
     }
 
@@ -263,6 +276,7 @@ pub const ShaderHotReloader = struct {
             .spirv = entry.spirv_path != null,
             .dxil = entry.dxil_path != null,
             .msl = entry.msl_path != null,
+            .wgsl = entry.wgsl_path != null,
         };
         const selected = types.ShaderFormatMask.intersect(available, target_formats);
         if (selected.any()) return selected;
@@ -300,6 +314,7 @@ pub const ShaderHotReloader = struct {
             .{ .fmt = "SPIRV", .path = entry.spirv_path, .enabled = wanted.spirv, .kind = .spirv },
             .{ .fmt = "DXIL", .path = entry.dxil_path, .enabled = wanted.dxil, .kind = .dxil },
             .{ .fmt = "MSL", .path = entry.msl_path, .enabled = wanted.msl, .kind = .msl },
+            .{ .fmt = "WGSL", .path = entry.wgsl_path, .enabled = wanted.wgsl, .kind = .wgsl },
         };
 
         var succeeded: types.ShaderFormatMask = .{};
@@ -341,6 +356,7 @@ pub const ShaderHotReloader = struct {
                 .spirv => succeeded.spirv = true,
                 .dxil => succeeded.dxil = true,
                 .msl => succeeded.msl = true,
+                .wgsl => succeeded.wgsl = true,
             }
         }
 
@@ -394,6 +410,7 @@ fn maxMtime(io: core.Io, entry: WatchedShader, include_hlsl: bool) i96 {
         entry.spirv_path,
         entry.dxil_path,
         entry.msl_path,
+        entry.wgsl_path,
         entry.json_path,
     };
     for (paths) |p_opt| {
@@ -731,4 +748,72 @@ test "ShaderHotReloader compiles compute HLSL and parses ComputePipelineDesc ref
     try std.testing.expectEqual(@as(u32, 2), cd.threadcount_y);
     try std.testing.expectEqual(@as(u32, 1), cd.threadcount_z);
     try std.testing.expectEqualStrings("frustum_cull.comp", cd.label);
+}
+
+test "ShaderHotReloader supports direct and HLSL-compiled WGSL shaders" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+
+    const hlsl_path = ".zig-cache/tmp_hot_reload_wgsl.hlsl";
+    const wgsl_path = ".zig-cache/tmp_hot_reload_wgsl.wgsl";
+    const wgsl_cs_path = ".zig-cache/tmp_hot_reload_wgsl_cs.wgsl";
+    defer std.Io.Dir.cwd().deleteFile(io, hlsl_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, wgsl_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, wgsl_cs_path) catch {};
+
+    try core.compat.writeFileAll(io, hlsl_path, "float4 main() : SV_Target0 { return 1; }");
+    try core.compat.writeFileAll(io, wgsl_path, "@fragment fn main() -> @location(0) vec4<f32> { return vec4(1.0); }");
+    try core.compat.writeFileAll(io, wgsl_cs_path, "@compute @workgroup_size(64) fn main() {}");
+
+    // 1. Direct WGSL reload for graphics and compute without shadercross
+    {
+        var reloader = ShaderHotReloader.init(std.testing.allocator, null);
+        defer reloader.deinit();
+
+        try reloader.watch(io, .{ .name = "wgsl_frag", .stage = .fragment, .wgsl_path = wgsl_path });
+        try reloader.watch(io, .{ .name = "wgsl_cs", .stage = .compute, .wgsl_path = wgsl_cs_path });
+
+        var rf = (try reloader.checkEntry(io, 0, true)).?;
+        defer rf.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("@fragment fn main() -> @location(0) vec4<f32> { return vec4(1.0); }", rf.desc.wgsl.?);
+        try std.testing.expect(rf.owned_wgsl != null);
+
+        var rc = (try reloader.checkEntry(io, 1, true)).?;
+        defer rc.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("@compute @workgroup_size(64) fn main() {}", rc.compute_desc.?.wgsl.?);
+        try std.testing.expect(rc.owned_wgsl != null);
+    }
+
+    // 2. HLSL -> WGSL compilation via mock runner
+    {
+        const MockState = struct { saw_wgsl: bool = false };
+        const mockRunner = struct {
+            fn run(raw_ctx: ?*anyopaque, gpa: Allocator, run_io: core.Io, argv: []const []const u8) !core.compat.RunOutput {
+                const st: *MockState = @ptrCast(@alignCast(raw_ctx.?));
+                if (std.mem.eql(u8, argv[5], "WGSL")) {
+                    st.saw_wgsl = true;
+                    try core.compat.writeFileAll(run_io, argv[11], "fresh-wgsl");
+                }
+                return .{ .exited_ok = true, .stdout = try gpa.dupe(u8, ""), .stderr = try gpa.dupe(u8, "") };
+            }
+        }.run;
+
+        var reloader = ShaderHotReloader.init(std.testing.allocator, "mock-shadercross");
+        defer reloader.deinit();
+        reloader.target_formats = .{ .wgsl = true };
+
+        try reloader.watch(io, .{
+            .name = "hlsl_to_wgsl",
+            .stage = .fragment,
+            .hlsl_path = hlsl_path,
+            .wgsl_path = wgsl_path,
+        });
+
+        var mock: MockState = .{};
+        var reloaded = (try reloader.checkEntryWithRunner(io, 0, true, mockRunner, &mock)).?;
+        defer reloaded.deinit(std.testing.allocator);
+
+        try std.testing.expect(mock.saw_wgsl);
+        try std.testing.expectEqualStrings("fresh-wgsl", reloaded.desc.wgsl.?);
+    }
 }

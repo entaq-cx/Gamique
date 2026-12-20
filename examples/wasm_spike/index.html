@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gamique 0.0.7-dev — WebGPU + WASM Spike</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0c1018; color: #e2e8f0; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+    canvas { width: min(90vw, 900px); height: min(75vh, 640px); border: 1px solid #263248; border-radius: 8px; background: #080b12; }
+    #hud { margin-bottom: 10px; font-size: 14px; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div id="hud">Initializing WebGPU + Gamique WASM...</div>
+  <canvas id="canvas" width="900" height="640"></canvas>
+  <script type="module">
+    const hud = document.getElementById("hud");
+    const canvas = document.getElementById("canvas");
+
+    if (!navigator.gpu) {
+      hud.textContent = "WebGPU is not supported in this browser.";
+      throw new Error("WebGPU unsupported");
+    }
+
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      hud.textContent = "No compatible WebGPU adapter found.";
+      throw new Error("WebGPU adapter unavailable");
+    }
+    const device = await adapter.requestDevice();
+    const ctx = canvas.getContext("webgpu");
+    if (!ctx) {
+      hud.textContent = "Failed to acquire WebGPU canvas context.";
+      throw new Error("WebGPU canvas context unavailable");
+    }
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device, format, alphaMode: "opaque" });
+
+    const wasmResp = await fetch("./gamique_wasm_spike.wasm");
+    if (!wasmResp.ok) {
+      hud.textContent = `Failed to fetch gamique_wasm_spike.wasm (HTTP ${wasmResp.status}).`;
+      throw new Error(`HTTP ${wasmResp.status} fetching gamique_wasm_spike.wasm`);
+    }
+    const wasm = WebAssembly.instantiateStreaming
+      ? await WebAssembly.instantiateStreaming(wasmResp.clone()).catch(async () => {
+          return await WebAssembly.instantiate(await wasmResp.arrayBuffer());
+        })
+      : await WebAssembly.instantiate(await wasmResp.arrayBuffer());
+    const ex = wasm.instance.exports;
+
+    const entityCount = 2048;
+    if (ex.gamique_wasm_init(entityCount) === 0) {
+      throw new Error("gamique_wasm_init failed");
+    }
+
+    const wgsl = `
+      struct Instance {
+        @location(1) pos_size_hue: vec4<f32>,
+      };
+      struct VSOut {
+        @builtin(position) pos: vec4<f32>,
+        @location(0) color: vec3<f32>,
+      };
+
+      fn hue2rgb(h: f32) -> vec3<f32> {
+        let p = abs(fract(vec3<f32>(h) + vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+        return clamp(p - 1.0, vec3<f32>(0.0), vec3<f32>(1.0));
+      }
+
+      @vertex
+      fn vs_main(@location(0) quad: vec2<f32>, inst: Instance) -> VSOut {
+        var out: VSOut;
+        out.pos = vec4<f32>(inst.pos_size_hue.xy + quad * inst.pos_size_hue.z, 0.0, 1.0);
+        out.color = hue2rgb(inst.pos_size_hue.w);
+        return out;
+      }
+
+      @fragment
+      fn fs_main(@location(0) color: vec3<f32>) -> @location(0) vec4<f32> {
+        return vec4<f32>(color, 1.0);
+      }
+    `;
+
+    const module = device.createShaderModule({ code: wgsl });
+    const pipeline = device.createRenderPipeline({
+      layout: "auto",
+      vertex: {
+        module,
+        entryPoint: "vs_main",
+        buffers: [
+          {
+            arrayStride: 8,
+            stepMode: "vertex",
+            attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }],
+          },
+          {
+            arrayStride: 16,
+            stepMode: "instance",
+            attributes: [{ shaderLocation: 1, offset: 0, format: "float32x4" }],
+          },
+        ],
+      },
+      fragment: {
+        module,
+        entryPoint: "fs_main",
+        targets: [{ format }],
+      },
+      primitive: { topology: "triangle-list" },
+    });
+
+    const quadVerts = new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]);
+    const vbQuad = device.createBuffer({ size: quadVerts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(vbQuad, 0, quadVerts);
+
+    const byteLen = ex.gamique_wasm_instance_byte_len();
+    const vbInst = device.createBuffer({ size: byteLen, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+
+    let last = performance.now();
+    let frames = 0;
+    let accum = 0;
+
+    function frame(now) {
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+      frames++;
+      accum += dt;
+
+      ex.gamique_wasm_step(dt);
+      const ptr = ex.gamique_wasm_instance_ptr();
+      const mem = new Uint8Array(ex.memory.buffer, ptr, byteLen);
+      device.queue.writeBuffer(vbInst, 0, mem);
+
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: ctx.getCurrentTexture().createView(),
+          loadOp: "clear",
+          clearValue: { r: 0.04, g: 0.06, b: 0.10, a: 1.0 },
+          storeOp: "store",
+        }],
+      });
+      pass.setPipeline(pipeline);
+      pass.setVertexBuffer(0, vbQuad);
+      pass.setVertexBuffer(1, vbInst);
+      pass.draw(6, ex.gamique_wasm_entity_count(), 0, 0);
+      pass.end();
+      device.queue.submit([enc.finish()]);
+
+      if (accum >= 0.5) {
+        hud.textContent = `Gamique 0.0.7-dev WebGPU+WASM | Entities: ${entityCount} | FPS: ${(frames / accum).toFixed(0)}`;
+        frames = 0;
+        accum = 0;
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>

@@ -4,9 +4,16 @@ const std = @import("std");
 const math = @import("gamique_math");
 
 pub const Camera3D = struct {
+    pub const Projection = enum(u8) {
+        perspective = 0,
+        orthographic = 1,
+    };
+
     position: math.Vec3 = math.Vec3.init(0.0, 2.0, 5.0),
     target: math.Vec3 = math.Vec3.zero,
     up: math.Vec3 = math.Vec3.up,
+    projection: Projection = .perspective,
+    ortho_half_height: f32 = 5.0,
     fov_y_degrees: f32 = 60.0,
     near: f32 = 0.1,
     far: f32 = 500.0,
@@ -17,6 +24,11 @@ pub const Camera3D = struct {
 
     pub fn projMatrix(self: Camera3D, aspect: f32) math.Mat4 {
         const safe_aspect = if (aspect <= 0.001) 1.0 else aspect;
+        if (self.projection == .orthographic) {
+            const hh = @max(self.ortho_half_height, 0.001);
+            const hw = hh * safe_aspect;
+            return math.Mat4.orthographicRH_ZO(-hw, hw, -hh, hh, self.near, self.far);
+        }
         return math.Mat4.perspectiveRH_ZO(
             math.radians(self.fov_y_degrees),
             safe_aspect,
@@ -48,7 +60,18 @@ pub const Camera3D = struct {
     /// Computes the 8 world-space frustum corners for a depth sub-range `[slice_near, slice_far]`.
     pub fn frustumCornersWorld(self: Camera3D, aspect: f32, slice_near: f32, slice_far: f32) [8]math.Vec3 {
         const safe_aspect = if (aspect <= 0.001) 1.0 else aspect;
-        const proj = math.Mat4.perspectiveRH_ZO(
+        const proj = if (self.projection == .orthographic) blk: {
+            const hh = @max(self.ortho_half_height, 0.001);
+            const hw = hh * safe_aspect;
+            break :blk math.Mat4.orthographicRH_ZO(
+                -hw,
+                hw,
+                -hh,
+                hh,
+                @max(slice_near, 1e-4),
+                @max(slice_far, slice_near + 1e-3),
+            );
+        } else math.Mat4.perspectiveRH_ZO(
             math.radians(self.fov_y_degrees),
             safe_aspect,
             @max(slice_near, 1e-4),

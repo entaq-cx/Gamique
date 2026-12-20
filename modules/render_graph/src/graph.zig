@@ -254,7 +254,7 @@ pub const RenderGraph = struct {
                                 return true;
                             }
                         }
-                        if (pass.writes.len == 0 and res == builtin_resources.swapchain) {
+                        if (res == builtin_resources.swapchain) {
                             for (pd.color_attachments) |ca| {
                                 if (ca.target == .swapchain) return true;
                                 if (ca.resolve_target) |rt| {
@@ -603,14 +603,22 @@ pub const RenderGraph = struct {
                 });
                 defer cp.end();
 
-                if (profiler != null and io != null and core.profiler.enabled) {
-                    const start = core.compat.now(io.?);
+                if (profiler != null and io != null and (core.profiler.enabled or core.tracy.enabled)) {
+                    const zone = profiler.?.beginZoneDynamicSrc(io.?, cpass.name, @src());
+                    defer zone.end(io.?);
                     if (cpass.execute_with_graph) |fn_graph| {
                         try fn_graph(self, &cp, cpass.ctx);
                     } else if (cpass.execute) |fn_plain| {
                         try fn_plain(&cp, cpass.ctx);
                     }
-                    profiler.?.recordSample(cpass.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+                } else if (comptime core.tracy.enabled) {
+                    const tz = core.tracy.beginZoneDynamic(cpass.name, @src(), 0);
+                    defer core.tracy.endZone(tz);
+                    if (cpass.execute_with_graph) |fn_graph| {
+                        try fn_graph(self, &cp, cpass.ctx);
+                    } else if (cpass.execute) |fn_plain| {
+                        try fn_plain(&cp, cpass.ctx);
+                    }
                 } else {
                     if (cpass.execute_with_graph) |fn_graph| {
                         try fn_graph(self, &cp, cpass.ctx);
@@ -710,14 +718,22 @@ pub const RenderGraph = struct {
                 var rp = try device.beginRenderPass(cmd, resolved_desc);
                 defer rp.end();
 
-                if (profiler != null and io != null and core.profiler.enabled) {
-                    const start = core.compat.now(io.?);
+                if (profiler != null and io != null and (core.profiler.enabled or core.tracy.enabled)) {
+                    const zone = profiler.?.beginZoneDynamicSrc(io.?, pass.name, @src());
+                    defer zone.end(io.?);
                     if (pass.execute_with_graph) |fn_graph| {
                         try fn_graph(self, &rp, pass.ctx);
                     } else if (pass.execute) |fn_plain| {
                         try fn_plain(&rp, pass.ctx);
                     }
-                    profiler.?.recordSample(pass.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+                } else if (comptime core.tracy.enabled) {
+                    const tz = core.tracy.beginZoneDynamic(pass.name, @src(), 0);
+                    defer core.tracy.endZone(tz);
+                    if (pass.execute_with_graph) |fn_graph| {
+                        try fn_graph(self, &rp, pass.ctx);
+                    } else if (pass.execute) |fn_plain| {
+                        try fn_plain(&rp, pass.ctx);
+                    }
                 } else {
                     if (pass.execute_with_graph) |fn_graph| {
                         try fn_graph(self, &rp, pass.ctx);
@@ -743,6 +759,7 @@ pub const RenderGraph = struct {
         if (!self.compiled) try self.compile();
 
         pool.beginFrame(frame_index);
+        errdefer pool.endFrame(device);
         for (self.transients.items) |*rec| {
             if (rec.used) {
                 rec.resolved_handle = try pool.acquire(device, rec.desc, .{
@@ -757,10 +774,14 @@ pub const RenderGraph = struct {
             defer copy_pass.end();
 
             for (self.uploads.items) |u| {
-                if (profiler != null and io != null and core.profiler.enabled) {
-                    const start = core.compat.now(io.?);
+                if (profiler != null and io != null and (core.profiler.enabled or core.tracy.enabled)) {
+                    const zone = profiler.?.beginZoneDynamicSrc(io.?, u.name, @src());
+                    defer zone.end(io.?);
                     try u.execute(&copy_pass, u.ctx);
-                    profiler.?.recordSample(u.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+                } else if (comptime core.tracy.enabled) {
+                    const tz = core.tracy.beginZoneDynamic(u.name, @src(), 0);
+                    defer core.tracy.endZone(tz);
+                    try u.execute(&copy_pass, u.ctx);
                 } else {
                     try u.execute(&copy_pass, u.ctx);
                 }
@@ -789,10 +810,14 @@ pub const RenderGraph = struct {
             defer copy_pass.end();
 
             for (self.uploads.items) |u| {
-                if (profiler != null and io != null and core.profiler.enabled) {
-                    const start = core.compat.now(io.?);
+                if (profiler != null and io != null and (core.profiler.enabled or core.tracy.enabled)) {
+                    const zone = profiler.?.beginZoneDynamicSrc(io.?, u.name, @src());
+                    defer zone.end(io.?);
                     try u.execute(&copy_pass, u.ctx);
-                    profiler.?.recordSample(u.name, core.compat.elapsedNs(start, core.compat.now(io.?)));
+                } else if (comptime core.tracy.enabled) {
+                    const tz = core.tracy.beginZoneDynamic(u.name, @src(), 0);
+                    defer core.tracy.endZone(tz);
+                    try u.execute(&copy_pass, u.ctx);
                 } else {
                     try u.execute(&copy_pass, u.ctx);
                 }
@@ -811,7 +836,8 @@ test "RenderGraph orders producer before consumer and detects cycles" {
 
     var graph = RenderGraph.init(arena_state.allocator());
     const shadow_map = graph.declareResource();
-    const dummy_att = [_]rhi.ColorAttachment{.{}};
+    const dummy_tex: rhi.TextureHandle = .{ .index = 1, .generation = 1 };
+    const dummy_att = [_]rhi.ColorAttachment{.{ .target = .{ .texture = dummy_tex } }};
     const noop = struct {
         fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
     }.run;
@@ -958,7 +984,8 @@ test "RenderGraph schedules out-of-order in-place read+write passes after produc
     var arena_state = core.FrameArena.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    const dummy_att = [_]rhi.ColorAttachment{.{}};
+    const dummy_tex: rhi.TextureHandle = .{ .index = 1, .generation = 1 };
+    const dummy_att = [_]rhi.ColorAttachment{.{ .target = .{ .texture = dummy_tex } }};
     const noop = struct {
         fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
     }.run;
@@ -1089,7 +1116,8 @@ test "RenderGraph topological sort tie-breaks by lowest declaration index via mi
     var arena_state = core.FrameArena.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    const dummy_att = [_]rhi.ColorAttachment{.{}};
+    const dummy_tex: rhi.TextureHandle = .{ .index = 1, .generation = 1 };
+    const dummy_att = [_]rhi.ColorAttachment{.{ .target = .{ .texture = dummy_tex } }};
     const noop = struct {
         fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
     }.run;
@@ -1264,4 +1292,119 @@ test "RenderGraph tracks legacy pass_desc default_depth and offscreen writes wit
     try g.compile();
     // Ready set starts as {1, 2} (Pass 0 blocked on Pass 2). Min-heap pops 1, then 2, then 0!
     try std.testing.expectEqualSlices(u16, &.{ 1, 2, 0 }, g.execution_order.items);
+}
+
+test "RenderGraph tracks legacy pass_desc swapchain writes even when explicit writes are present" {
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const noop = struct {
+        fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
+    }.run;
+
+    var g = RenderGraph.init(arena_state.allocator());
+    const aux_res = g.declareResource();
+    const dummy_tex: rhi.TextureHandle = .{ .index = 1, .generation = 1 };
+    const swap_load_att = [_]rhi.ColorAttachment{.{ .target = .swapchain, .load_op = .load, .store_op = .store }};
+    const swap_clear_att = [_]rhi.ColorAttachment{.{ .target = .swapchain, .load_op = .clear, .store_op = .store }};
+    const swap_resolve_att = [_]rhi.ColorAttachment{.{
+        .target = .{ .texture = dummy_tex },
+        .resolve_target = .swapchain,
+        .load_op = .clear,
+        .store_op = .resolve,
+    }};
+
+    // Pass 0 loads the swapchain (declared first) -> must run AFTER Pass 1 (clears swapchain + writes aux_res).
+    _ = try g.addGraphicsPass(.{
+        .name = "swap_overlay",
+        .pass_desc = .{ .color_attachments = &swap_load_att },
+        .execute = noop,
+    });
+    _ = try g.addGraphicsPass(.{
+        .name = "swap_clear_with_aux_write",
+        .pass_desc = .{ .color_attachments = &swap_clear_att },
+        .writes = &.{aux_res},
+        .execute = noop,
+    });
+    _ = try g.addGraphicsPass(.{
+        .name = "swap_resolve_with_aux_write",
+        .pass_desc = .{ .color_attachments = &swap_resolve_att },
+        .writes = &.{aux_res},
+        .execute = noop,
+    });
+
+    try std.testing.expect(RenderGraph.passWritesResource(g.passes.items[1], builtin_resources.swapchain));
+    try std.testing.expect(RenderGraph.passWritesResource(g.passes.items[2], builtin_resources.swapchain));
+
+    // Also verify compile ordering with just [overlay (0), clear+aux (1)] -> [1, 0].
+    arena_state.reset();
+    var g2 = RenderGraph.init(arena_state.allocator());
+    const aux2 = g2.declareResource();
+    _ = try g2.addGraphicsPass(.{
+        .name = "swap_overlay",
+        .pass_desc = .{ .color_attachments = &swap_load_att },
+        .execute = noop,
+    });
+    _ = try g2.addGraphicsPass(.{
+        .name = "swap_clear_with_aux_write",
+        .pass_desc = .{ .color_attachments = &swap_clear_att },
+        .writes = &.{aux2},
+        .execute = noop,
+    });
+    try g2.compile();
+    try std.testing.expectEqualSlices(u16, &.{ 1, 0 }, g2.execution_order.items);
+}
+
+test "RenderGraph.executeWithPool calls pool.endFrame even when a pass fails mid-frame" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var pool = pool_mod.TransientTexturePool.init(std.testing.allocator);
+    pool.max_idle_frames = 2;
+    defer pool.deinit(&dev);
+
+    // Seed an idle transient entry from frame 1.
+    pool.beginFrame(1);
+    _ = try pool.acquire(&dev, .{
+        .width = 64,
+        .height = 64,
+        .format = .rgba8_unorm,
+        .usage = .{ .color_target = true, .sampler = true },
+    }, .{ .first_use = 0, .last_use = 0 });
+    pool.endFrame(&dev);
+    try std.testing.expectEqual(@as(usize, 1), pool.entries.items.len);
+
+    // Execute a failing graph at frame 10 with a brand-new transient target.
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var g = RenderGraph.init(arena_state.allocator());
+    const rt = try g.createTransientTexture("rt", .{
+        .width = 320,
+        .height = 240,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true },
+    });
+    _ = try g.addGraphicsPass(.{
+        .name = "failing_pass",
+        .color_targets = &.{.{ .target = .{ .transient = rt } }},
+        .execute = struct {
+            fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {
+                return error.PassBoom;
+            }
+        }.run,
+    });
+
+    var cmd = try dev.beginCommandBuffer();
+    defer dev.cancel(&cmd);
+    try std.testing.expectError(error.PassBoom, g.executeWithPool(&dev, &cmd, &pool, 10, null, null));
+
+    // endFrame must have evicted the idle frame-1 entry and reset used_this_frame on the surviving entry.
+    try std.testing.expectEqual(@as(u32, 1), pool.stats().pool_reclaimed_textures);
+    try std.testing.expectEqual(@as(u32, 1), pool.stats().pool_total_textures);
+    try std.testing.expectEqual(@as(usize, 1), pool.entries.items.len);
+    try std.testing.expect(!pool.entries.items[0].used_this_frame);
+    try std.testing.expectEqual(@as(u8, 0), pool.entries.items[0].frame_lifetime_count);
 }

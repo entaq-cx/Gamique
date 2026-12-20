@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const RhiBackend = enum {
     sdl3,
+    webgpu,
     null,
 };
 
@@ -37,18 +38,25 @@ const ModuleGraph = struct {
     core: *std.Build.Module,
     math: *std.Build.Module,
     ecs: *std.Build.Module,
+    reflect: *std.Build.Module,
     sdl3: *std.Build.Module,
     platform: *std.Build.Module,
+    input: *std.Build.Module,
     rhi: *std.Build.Module,
     graph: *std.Build.Module,
     postprocess: *std.Build.Module,
     debug_draw: *std.Build.Module,
     render2d: *std.Build.Module,
     render3d: *std.Build.Module,
+    anim: *std.Build.Module,
+    particles: *std.Build.Module,
+    nav: *std.Build.Module,
+    ui: *std.Build.Module,
     assets: *std.Build.Module,
     audio: *std.Build.Module,
     physics2d: *std.Build.Module,
     physics3d: *std.Build.Module,
+    scene: *std.Build.Module,
     app: *std.Build.Module,
     gamique: *std.Build.Module,
     shaders: *std.Build.Module,
@@ -70,6 +78,7 @@ fn buildModuleGraph(
     physics2d_backend: Physics2DBackend,
     physics3d_backend: Physics3DBackend,
     enable_profile: bool,
+    enable_tracy: bool,
     export_public: bool,
 ) ModuleGraph {
     const opts = b.addOptions();
@@ -78,6 +87,7 @@ fn buildModuleGraph(
     opts.addOption(Physics2DBackend, "physics2d_backend", physics2d_backend);
     opts.addOption(Physics3DBackend, "physics3d_backend", physics3d_backend);
     opts.addOption(bool, "enable_profile", enable_profile);
+    opts.addOption(bool, "enable_tracy", enable_tracy);
     const options_mod = opts.createModule();
 
     const createOrExport = struct {
@@ -116,6 +126,16 @@ fn buildModuleGraph(
         },
     });
 
+    const reflect_mod = createOrExport(b, "gamique_reflect", export_public, .{
+        .root_source_file = b.path("modules/reflect/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+        },
+    });
+
     // Layer 1 — Platform & Swappable RHI
     const sdl3_mod = createOrExport(b, "gamique_sdl3", export_public, .{
         .root_source_file = b.path("modules/sdl3/src/root.zig"),
@@ -134,6 +154,17 @@ fn buildModuleGraph(
             .{ .name = "gamique_options", .module = options_mod },
             .{ .name = "gamique_core", .module = core_mod },
             .{ .name = "gamique_sdl3", .module = sdl3_mod },
+        },
+    });
+
+    const input_mod = createOrExport(b, "gamique_input", export_public, .{
+        .root_source_file = b.path("modules/input/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+            .{ .name = "gamique_platform", .module = platform_mod },
         },
     });
 
@@ -212,6 +243,57 @@ fn buildModuleGraph(
         },
     });
 
+    const anim_mod = createOrExport(b, "gamique_anim", export_public, .{
+        .root_source_file = b.path("modules/anim/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+            .{ .name = "gamique_reflect", .module = reflect_mod },
+            .{ .name = "gamique_render2d", .module = render2d_mod },
+            .{ .name = "gamique_render3d", .module = render3d_mod },
+        },
+    });
+
+    const particles_mod = createOrExport(b, "gamique_particles", export_public, .{
+        .root_source_file = b.path("modules/particles/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+            .{ .name = "gamique_rhi", .module = rhi_mod },
+            .{ .name = "gamique_graph", .module = graph_mod },
+            .{ .name = "gamique_platform", .module = platform_mod },
+        },
+    });
+
+    const nav_mod = createOrExport(b, "gamique_nav", export_public, .{
+        .root_source_file = b.path("modules/nav/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+            .{ .name = "gamique_render2d", .module = render2d_mod },
+            .{ .name = "gamique_render3d", .module = render3d_mod },
+        },
+    });
+
+    const ui_mod = createOrExport(b, "gamique_ui", export_public, .{
+        .root_source_file = b.path("modules/ui/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+            .{ .name = "gamique_platform", .module = platform_mod },
+            .{ .name = "gamique_rhi", .module = rhi_mod },
+            .{ .name = "gamique_render2d", .module = render2d_mod },
+        },
+    });
+
     const assets_mod = createOrExport(b, "gamique_assets", export_public, .{
         .root_source_file = b.path("modules/assets/src/root.zig"),
         .target = target,
@@ -255,6 +337,24 @@ fn buildModuleGraph(
         },
     });
 
+    const scene_mod = createOrExport(b, "gamique_scene", export_public, .{
+        .root_source_file = b.path("modules/scene/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+            .{ .name = "gamique_ecs", .module = ecs_mod },
+            .{ .name = "gamique_reflect", .module = reflect_mod },
+            .{ .name = "gamique_assets", .module = assets_mod },
+            .{ .name = "gamique_render2d", .module = render2d_mod },
+            .{ .name = "gamique_render3d", .module = render3d_mod },
+            .{ .name = "gamique_audio", .module = audio_mod },
+            .{ .name = "gamique_physics2d", .module = physics2d_mod },
+            .{ .name = "gamique_physics3d", .module = physics3d_mod },
+        },
+    });
+
     // Layer 3 — Optional App & Umbrella Facade
     const app_mod = createOrExport(b, "gamique_app", export_public, .{
         .root_source_file = b.path("modules/app/src/root.zig"),
@@ -282,18 +382,25 @@ fn buildModuleGraph(
             .{ .name = "gamique_core", .module = core_mod },
             .{ .name = "gamique_math", .module = math_mod },
             .{ .name = "gamique_ecs", .module = ecs_mod },
+            .{ .name = "gamique_reflect", .module = reflect_mod },
             .{ .name = "gamique_sdl3", .module = sdl3_mod },
             .{ .name = "gamique_platform", .module = platform_mod },
+            .{ .name = "gamique_input", .module = input_mod },
             .{ .name = "gamique_rhi", .module = rhi_mod },
             .{ .name = "gamique_graph", .module = graph_mod },
             .{ .name = "gamique_postprocess", .module = postprocess_mod },
             .{ .name = "gamique_debug_draw", .module = debug_draw_mod },
             .{ .name = "gamique_render2d", .module = render2d_mod },
             .{ .name = "gamique_render3d", .module = render3d_mod },
+            .{ .name = "gamique_anim", .module = anim_mod },
+            .{ .name = "gamique_particles", .module = particles_mod },
+            .{ .name = "gamique_nav", .module = nav_mod },
+            .{ .name = "gamique_ui", .module = ui_mod },
             .{ .name = "gamique_assets", .module = assets_mod },
             .{ .name = "gamique_audio", .module = audio_mod },
             .{ .name = "gamique_physics2d", .module = physics2d_mod },
             .{ .name = "gamique_physics3d", .module = physics3d_mod },
+            .{ .name = "gamique_scene", .module = scene_mod },
             .{ .name = "gamique_app", .module = app_mod },
         },
     });
@@ -338,11 +445,19 @@ fn buildModuleGraph(
         .{ .ident = "pbr_mesh_frag", .path = "shaders/compiled/pbr_mesh.frag.json" },
         .{ .ident = "skybox_vert", .path = "shaders/compiled/skybox.vert.json" },
         .{ .ident = "skybox_frag", .path = "shaders/compiled/skybox.frag.json" },
+        .{ .ident = "ui_rect_vert", .path = "shaders/compiled/ui_rect.vert.json" },
+        .{ .ident = "ui_rect_frag", .path = "shaders/compiled/ui_rect.frag.json" },
+        .{ .ident = "ui_curve_vert", .path = "shaders/compiled/ui_curve.vert.json" },
+        .{ .ident = "ui_curve_frag", .path = "shaders/compiled/ui_curve.frag.json" },
+        .{ .ident = "particle_emit_comp", .path = "shaders/compiled/particle_emit.comp.json" },
+        .{ .ident = "particle_sim_comp", .path = "shaders/compiled/particle_sim.comp.json" },
+        .{ .ident = "particle_render_vert", .path = "shaders/compiled/particle_render.vert.json" },
+        .{ .ident = "particle_render_frag", .path = "shaders/compiled/particle_render.frag.json" },
     };
     for (reflection_inputs) |ri| {
         reflect_run.addPrefixedFileArg(b.fmt("{s}=", .{ri.ident}), b.path(ri.path));
     }
-    const reflect_mod = b.createModule(.{
+    const shader_reflect_mod = b.createModule(.{
         .root_source_file = generated_reflect,
         .target = target,
         .optimize = optimize,
@@ -360,7 +475,9 @@ fn buildModuleGraph(
             .{ .name = "gamique_debug_draw", .module = debug_draw_mod },
             .{ .name = "gamique_render2d", .module = render2d_mod },
             .{ .name = "gamique_render3d", .module = render3d_mod },
-            .{ .name = "gamique_shader_reflection", .module = reflect_mod },
+            .{ .name = "gamique_particles", .module = particles_mod },
+            .{ .name = "gamique_ui", .module = ui_mod },
+            .{ .name = "gamique_shader_reflection", .module = shader_reflect_mod },
         },
     });
 
@@ -369,18 +486,25 @@ fn buildModuleGraph(
         .core = core_mod,
         .math = math_mod,
         .ecs = ecs_mod,
+        .reflect = reflect_mod,
         .sdl3 = sdl3_mod,
         .platform = platform_mod,
+        .input = input_mod,
         .rhi = rhi_mod,
         .graph = graph_mod,
         .postprocess = postprocess_mod,
         .debug_draw = debug_draw_mod,
         .render2d = render2d_mod,
         .render3d = render3d_mod,
+        .anim = anim_mod,
+        .particles = particles_mod,
+        .nav = nav_mod,
+        .ui = ui_mod,
         .assets = assets_mod,
         .audio = audio_mod,
         .physics2d = physics2d_mod,
         .physics3d = physics3d_mod,
+        .scene = scene_mod,
         .app = app_mod,
         .gamique = gamique_mod,
         .shaders = shaders_mod,
@@ -399,6 +523,15 @@ fn anyFileExists(b: *std.Build, p: []const u8) bool {
     else
         b.root.openFile(b.graph.io, p, .{}) catch return false;
     f.close(b.graph.io);
+    return true;
+}
+
+fn anyDirExists(b: *std.Build, p: []const u8) bool {
+    var d = if (std.fs.path.isAbsolute(p))
+        std.Io.Dir.openDirAbsolute(b.graph.io, p, .{}) catch return false
+    else
+        b.root.openDir(b.graph.io, p, .{}) catch return false;
+    d.close(b.graph.io);
     return true;
 }
 
@@ -477,50 +610,65 @@ fn detectSdl3Prefix(
     sdl3_prefix_opt: ?[]const u8,
 ) ?[]const u8 {
     if (sdl3_prefix_opt) |pfx| return pfx;
-    if (target.result.os.tag != .windows) return null;
 
-    const arch_subdir: ?[]const u8 = switch (target.result.cpu.arch) {
+    const arch_subdir: ?[]const u8 = if (target.result.os.tag == .windows) switch (target.result.cpu.arch) {
         .x86_64 => "x86_64-w64-mingw32",
         .x86 => "i686-w64-mingw32",
         .aarch64 => "aarch64-w64-mingw32",
         else => null,
-    };
+    } else null;
 
-    var tp_dir = b.root.openDir(b.graph.io, "third_party", .{ .iterate = true }) catch return null;
-    defer tp_dir.close(b.graph.io);
+    if (b.root.openDir(b.graph.io, "third_party", .{ .iterate = true })) |tp_dir_val| {
+        var tp_dir = tp_dir_val;
+        defer tp_dir.close(b.graph.io);
 
-    var best_dir_name: ?[]const u8 = null;
-    var best_prefix: ?[]const u8 = null;
+        var best_dir_name: ?[]const u8 = null;
+        var best_prefix: ?[]const u8 = null;
 
-    var it = tp_dir.iterate();
-    while (it.next(b.graph.io) catch null) |entry| {
-        if (entry.kind != .directory) continue;
-        if (!std.mem.startsWith(u8, entry.name, "SDL3-")) continue;
+        var it = tp_dir.iterate();
+        while (it.next(b.graph.io) catch null) |entry| {
+            if (entry.kind != .directory) continue;
+            if (!std.mem.startsWith(u8, entry.name, "SDL3-")) continue;
 
-        const dir_name = b.dupe(entry.name);
-        var candidate_prefix: ?[]const u8 = null;
-        if (arch_subdir) |arch_dir| {
-            const arch_pfx = b.pathJoin(&.{ "third_party", dir_name, arch_dir });
-            const arch_hdr = b.pathJoin(&.{ arch_pfx, "include", "SDL3", "SDL.h" });
-            if (rootFileExists(b, arch_hdr)) {
-                candidate_prefix = arch_pfx;
+            const dir_name = b.dupe(entry.name);
+            var candidate_prefix: ?[]const u8 = null;
+            if (arch_subdir) |arch_dir| {
+                const arch_pfx = b.pathJoin(&.{ "third_party", dir_name, arch_dir });
+                const arch_hdr = b.pathJoin(&.{ arch_pfx, "include", "SDL3", "SDL.h" });
+                if (rootFileExists(b, arch_hdr)) {
+                    candidate_prefix = arch_pfx;
+                }
+            }
+            if (candidate_prefix == null) {
+                const flat_pfx = b.pathJoin(&.{ "third_party", dir_name });
+                const flat_hdr = b.pathJoin(&.{ flat_pfx, "include", "SDL3", "SDL.h" });
+                if (rootFileExists(b, flat_hdr)) {
+                    candidate_prefix = flat_pfx;
+                }
+            }
+            if (candidate_prefix) |cand| {
+                if (best_dir_name == null or compareVersionedNames(dir_name, best_dir_name.?) == .gt) {
+                    best_dir_name = dir_name;
+                    best_prefix = cand;
+                }
             }
         }
-        if (candidate_prefix == null) {
-            const flat_pfx = b.pathJoin(&.{ "third_party", dir_name });
-            const flat_hdr = b.pathJoin(&.{ flat_pfx, "include", "SDL3", "SDL.h" });
-            if (rootFileExists(b, flat_hdr)) {
-                candidate_prefix = flat_pfx;
-            }
-        }
-        if (candidate_prefix) |cand| {
-            if (best_dir_name == null or compareVersionedNames(dir_name, best_dir_name.?) == .gt) {
-                best_dir_name = dir_name;
-                best_prefix = cand;
-            }
+        if (best_prefix != null) return best_prefix;
+    } else |_| {}
+
+    if (target.query.isNative()) {
+        const system_prefixes: []const []const u8 = switch (target.result.os.tag) {
+            .macos => &.{ "/opt/homebrew", "/usr/local" },
+            .linux => &.{ "/usr/local", "/usr" },
+            else => &.{},
+        };
+        for (system_prefixes) |sys_pfx| {
+            const hdr = b.pathJoin(&.{ sys_pfx, "include", "SDL3", "SDL.h" });
+            if (anyFileExists(b, hdr)) return sys_pfx;
         }
     }
-    return best_prefix;
+
+    return null;
 }
 
 fn detectShadercross(b: *std.Build) ?[]const u8 {
@@ -822,6 +970,48 @@ fn buildJoltLib(
     });
 }
 
+fn buildTracyLib(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    tracy_prefix: []const u8,
+) *std.Build.Step.Compile {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    mod.addIncludePath(makeLazyPath(b, b.pathJoin(&.{ tracy_prefix, "public" })));
+    mod.addCSourceFile(.{
+        .file = makeLazyPath(b, b.pathJoin(&.{ tracy_prefix, "public", "TracyClient.cpp" })),
+        .flags = &.{ "-std=c++17", "-DTRACY_ENABLE", "-fno-sanitize=undefined" },
+    });
+
+    if (target.result.os.tag == .windows) {
+        mod.linkSystemLibrary("ws2_32", .{});
+        mod.linkSystemLibrary("dbghelp", .{});
+        mod.linkSystemLibrary("advapi32", .{});
+        mod.linkSystemLibrary("user32", .{});
+    } else if (target.result.os.tag == .linux) {
+        mod.linkSystemLibrary("pthread", .{});
+        mod.linkSystemLibrary("dl", .{});
+    }
+
+    return b.addLibrary(.{
+        .name = "tracy",
+        .linkage = .static,
+        .root_module = mod,
+    });
+}
+
+fn linkTracy(mod: *std.Build.Module, tracy_lib: ?*std.Build.Step.Compile) void {
+    if (tracy_lib) |t_lib| {
+        mod.linkLibrary(t_lib);
+        mod.link_libcpp = true;
+    }
+}
+
 fn linkSdl3(
     b: *std.Build,
     exe: *std.Build.Step.Compile,
@@ -833,11 +1023,13 @@ fn linkSdl3(
 
     if (resolved_prefix) |pfx| {
         const lib_path = b.pathJoin(&.{ pfx, "lib" });
+        const lib64_path = b.pathJoin(&.{ pfx, "lib64" });
         const bin_path = b.pathJoin(&.{ pfx, "bin" });
         const inc_path = b.pathJoin(&.{ pfx, "include" });
-        exe.root_module.addLibraryPath(makeLazyPath(b, lib_path));
-        exe.root_module.addLibraryPath(makeLazyPath(b, bin_path));
-        exe.root_module.addIncludePath(makeLazyPath(b, inc_path));
+        if (anyDirExists(b, lib_path)) exe.root_module.addLibraryPath(makeLazyPath(b, lib_path));
+        if (anyDirExists(b, lib64_path)) exe.root_module.addLibraryPath(makeLazyPath(b, lib64_path));
+        if (anyDirExists(b, bin_path)) exe.root_module.addLibraryPath(makeLazyPath(b, bin_path));
+        if (anyDirExists(b, inc_path)) exe.root_module.addIncludePath(makeLazyPath(b, inc_path));
     }
 
     if (run_step) |rs| {
@@ -849,24 +1041,57 @@ fn linkSdl3(
     exe.root_module.linkSystemLibrary("SDL3", .{});
 }
 
+fn linkWebGpu(
+    b: *std.Build,
+    exe: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    resolved_prefix: ?[]const u8,
+    lib_name: ?[]const u8,
+) void {
+    exe.root_module.link_libc = true;
+    if (target.result.os.tag == .emscripten) return;
+
+    if (resolved_prefix) |pfx| {
+        const lib_path = b.pathJoin(&.{ pfx, "lib" });
+        const lib64_path = b.pathJoin(&.{ pfx, "lib64" });
+        const bin_path = b.pathJoin(&.{ pfx, "bin" });
+        const inc_path = b.pathJoin(&.{ pfx, "include" });
+        if (anyDirExists(b, lib_path)) exe.root_module.addLibraryPath(makeLazyPath(b, lib_path));
+        if (anyDirExists(b, lib64_path)) exe.root_module.addLibraryPath(makeLazyPath(b, lib64_path));
+        if (anyDirExists(b, bin_path)) exe.root_module.addLibraryPath(makeLazyPath(b, bin_path));
+        if (anyDirExists(b, inc_path)) exe.root_module.addIncludePath(makeLazyPath(b, inc_path));
+        exe.root_module.linkSystemLibrary(lib_name orelse "wgpu_native", .{});
+    }
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const rhi_backend = b.option(RhiBackend, "rhi", "RHI backend for app targets: sdl3 or null (default: sdl3)") orelse .sdl3;
+    const rhi_backend = b.option(RhiBackend, "rhi", "RHI backend for app targets: sdl3, webgpu (requires WGSL shaders; zig build shaders emits SPV/DXIL/MSL/JSON only), or null (default: sdl3)") orelse .sdl3;
     const audio_backend = b.option(AudioBackend, "audio", "Audio backend for app targets: sdl3 or null (default: matches -Drhi)") orelse
         (if (rhi_backend == .sdl3) AudioBackend.sdl3 else AudioBackend.null);
     const physics2d_opt = b.option(Physics2DOption, "physics2d", "2D physics backend: auto, builtin, or box2d (default: auto)") orelse .auto;
     const physics3d_opt = b.option(Physics3DOption, "physics3d", "3D physics backend: auto, builtin, or jolt (default: auto)") orelse .auto;
     const enable_profile = b.option(bool, "profile", "Enable built-in CPU profiling zones (default: true in debug)") orelse (optimize == .debug);
+    const enable_tracy = b.option(bool, "tracy", "Enable Tracy C-API profiler bridge (default: false)") orelse false;
     const sdl3_prefix = b.option([]const u8, "sdl3-prefix", "Path to SDL3 development prefix (containing lib/ and bin/)");
+    const webgpu_prefix_opt = b.option([]const u8, "webgpu-prefix", "Path to WebGPU native prefix (wgpu-native / Dawn containing lib/ and include/)");
+    const webgpu_lib_opt = b.option([]const u8, "webgpu-lib", "WebGPU library name to link with -Dwebgpu-prefix (default: wgpu_native)");
     const shadercross_path = b.option([]const u8, "shadercross", "Path to SDL_shadercross executable");
     const box2d_prefix_opt = b.option([]const u8, "box2d-prefix", "Path to Box2D v3 source root");
     const jolt_prefix_opt = b.option([]const u8, "jolt-prefix", "Path to JoltPhysics source root");
+    const tracy_prefix_opt = b.option([]const u8, "tracy-prefix", "Path to Tracy profiler source root (containing public/tracy/TracyC.h)");
 
     const resolved_sdl3_prefix = detectSdl3Prefix(b, target, sdl3_prefix);
+    const resolved_webgpu_prefix = webgpu_prefix_opt orelse
+        detectThirdPartyDir(b, "wgpu-", &.{ "include", "webgpu", "webgpu.h" }) orelse
+        detectThirdPartyDir(b, "dawn-", &.{ "include", "webgpu", "webgpu.h" });
+    const can_link_webgpu = (target.result.os.tag == .emscripten) or (resolved_webgpu_prefix != null);
+    const webgpu_missing_msg = "Native -Drhi=webgpu sandboxes require a WebGPU library prefix: pass -Dwebgpu-prefix=<path> (and optional -Dwebgpu-lib=<name>), target wasm32-emscripten, or run `zig build wasm-spike`.";
     const resolved_box2d_prefix = box2d_prefix_opt orelse detectThirdPartyDir(b, "box2d-", &.{ "include", "box2d", "box2d.h" });
     const resolved_jolt_prefix = jolt_prefix_opt orelse detectThirdPartyDir(b, "JoltPhysics-", &.{ "Jolt", "Jolt.h" });
+    const resolved_tracy_prefix = tracy_prefix_opt orelse detectThirdPartyDir(b, "tracy-", &.{ "public", "tracy", "TracyC.h" });
 
     const has_box2d_sources = if (resolved_box2d_prefix) |pfx|
         anyFileExists(b, b.pathJoin(&.{ pfx, "include", "box2d", "box2d.h" }))
@@ -876,6 +1101,17 @@ pub fn build(b: *std.Build) void {
         anyFileExists(b, b.pathJoin(&.{ pfx, "Jolt", "Jolt.h" }))
     else
         false;
+    const has_tracy_sources = if (resolved_tracy_prefix) |pfx|
+        anyFileExists(b, b.pathJoin(&.{ pfx, "public", "tracy", "TracyC.h" }))
+    else
+        false;
+
+    if (enable_tracy and !has_tracy_sources) {
+        std.debug.panic(
+            "Explicitly requested -Dtracy=true, but Tracy sources were not found (expected public/tracy/TracyC.h under {s}). Run scripts/fetch_deps.ps1 -IncludeTracy or pass -Dtracy-prefix=<path>.",
+            .{resolved_tracy_prefix orelse "third_party/tracy-*"},
+        );
+    }
 
     const physics2d_backend: Physics2DBackend = switch (physics2d_opt) {
         .auto => if (has_box2d_sources) .box2d else .builtin,
@@ -909,6 +1145,10 @@ pub fn build(b: *std.Build) void {
         buildJoltLib(b, target, optimize, resolved_jolt_prefix.?)
     else
         null;
+    const tracy_lib: ?*std.Build.Step.Compile = if (enable_tracy and has_tracy_sources)
+        buildTracyLib(b, target, optimize, resolved_tracy_prefix.?)
+    else
+        null;
 
     const install_sdl3_dll: ?*std.Build.Step.InstallFile = if ((rhi_backend == .sdl3 or audio_backend == .sdl3) and target.result.os.tag == .windows and resolved_sdl3_prefix != null) blk: {
         const dll_path = b.pathJoin(&.{ resolved_sdl3_prefix.?, "bin", "SDL3.dll" });
@@ -927,6 +1167,7 @@ pub fn build(b: *std.Build) void {
         physics2d_backend,
         physics3d_backend,
         enable_profile,
+        enable_tracy,
         true,
     );
 
@@ -940,6 +1181,7 @@ pub fn build(b: *std.Build) void {
         .builtin,
         .builtin,
         enable_profile,
+        false,
         false,
     );
 
@@ -980,6 +1222,14 @@ pub fn build(b: *std.Build) void {
         .{ .src = "shaders/src/pbr_mesh.frag.hlsl", .stem = "pbr_mesh.frag", .stage = "fragment" },
         .{ .src = "shaders/src/skybox.vert.hlsl", .stem = "skybox.vert", .stage = "vertex" },
         .{ .src = "shaders/src/skybox.frag.hlsl", .stem = "skybox.frag", .stage = "fragment" },
+        .{ .src = "shaders/src/ui_rect.vert.hlsl", .stem = "ui_rect.vert", .stage = "vertex" },
+        .{ .src = "shaders/src/ui_rect.frag.hlsl", .stem = "ui_rect.frag", .stage = "fragment" },
+        .{ .src = "shaders/src/ui_curve.vert.hlsl", .stem = "ui_curve.vert", .stage = "vertex" },
+        .{ .src = "shaders/src/ui_curve.frag.hlsl", .stem = "ui_curve.frag", .stage = "fragment" },
+        .{ .src = "shaders/src/particle_emit.comp.hlsl", .stem = "particle_emit.comp", .stage = "compute" },
+        .{ .src = "shaders/src/particle_sim.comp.hlsl", .stem = "particle_sim.comp", .stage = "compute" },
+        .{ .src = "shaders/src/particle_render.vert.hlsl", .stem = "particle_render.vert", .stage = "vertex" },
+        .{ .src = "shaders/src/particle_render.frag.hlsl", .stem = "particle_render.frag", .stage = "fragment" },
     };
     const TargetFmt = struct { flag: []const u8, ext: []const u8 };
     const formats = [_]TargetFmt{
@@ -1019,18 +1269,25 @@ pub fn build(b: *std.Build) void {
         .{ .name = "gamique_core", .mod = test_mods.core },
         .{ .name = "gamique_math", .mod = test_mods.math },
         .{ .name = "gamique_ecs", .mod = test_mods.ecs },
+        .{ .name = "gamique_reflect", .mod = test_mods.reflect },
         .{ .name = "gamique_sdl3", .mod = test_mods.sdl3 },
         .{ .name = "gamique_platform", .mod = test_mods.platform },
+        .{ .name = "gamique_input", .mod = test_mods.input },
         .{ .name = "gamique_rhi", .mod = test_mods.rhi },
         .{ .name = "gamique_graph", .mod = test_mods.graph },
         .{ .name = "gamique_postprocess", .mod = test_mods.postprocess },
         .{ .name = "gamique_debug_draw", .mod = test_mods.debug_draw },
         .{ .name = "gamique_render2d", .mod = test_mods.render2d },
         .{ .name = "gamique_render3d", .mod = test_mods.render3d },
+        .{ .name = "gamique_anim", .mod = test_mods.anim },
+        .{ .name = "gamique_particles", .mod = test_mods.particles },
+        .{ .name = "gamique_nav", .mod = test_mods.nav },
+        .{ .name = "gamique_ui", .mod = test_mods.ui },
         .{ .name = "gamique_assets", .mod = test_mods.assets },
         .{ .name = "gamique_audio", .mod = test_mods.audio },
         .{ .name = "gamique_physics2d", .mod = test_mods.physics2d },
         .{ .name = "gamique_physics3d", .mod = test_mods.physics3d },
+        .{ .name = "gamique_scene", .mod = test_mods.scene },
         .{ .name = "gamique_app", .mod = test_mods.app },
         .{ .name = "gamique_shaders", .mod = test_mods.shaders },
         .{ .name = "gamique", .mod = test_mods.gamique },
@@ -1058,10 +1315,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_reflect_tests.step);
 
     // Headless compile check of SDL3 backend modules (`Sdl3Device`, `SdlWindow`, `Sdl3AudioBackend`)
-    const sdl3_check_mods = if (rhi_backend == .sdl3 and audio_backend == .sdl3)
+    const sdl3_check_mods = if (rhi_backend == .sdl3 and audio_backend == .sdl3 and !enable_tracy)
         mods
     else
-        buildModuleGraph(b, target, optimize, .sdl3, .sdl3, .builtin, .builtin, enable_profile, false);
+        buildModuleGraph(b, target, optimize, .sdl3, .sdl3, .builtin, .builtin, enable_profile, false, false);
     const sdl3_check_files = b.addWriteFiles();
     const sdl3_check_src = sdl3_check_files.add("sdl3_compile_check.zig",
         \\const std = @import("std");
@@ -1119,10 +1376,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&sdl3_check_obj.step);
 
     // Headless compile check of Box2D + Jolt Zig wrapper backends without requiring C libs
-    const c_phys_check_mods = if (physics2d_backend == .box2d and physics3d_backend == .jolt)
+    const c_phys_check_mods = if (physics2d_backend == .box2d and physics3d_backend == .jolt and !enable_tracy)
         mods
     else
-        buildModuleGraph(b, target, optimize, .null, .null, .box2d, .jolt, enable_profile, false);
+        buildModuleGraph(b, target, optimize, .null, .null, .box2d, .jolt, enable_profile, false, false);
     const c_phys_files = b.addWriteFiles();
     const c_phys_src = c_phys_files.add("physics_c_compile_check.zig",
         \\const std = @import("std");
@@ -1170,6 +1427,175 @@ pub fn build(b: *std.Build) void {
         .root_module = c_phys_check_mod,
     });
     test_step.dependOn(&c_phys_check_obj.step);
+
+    // Headless compile + mock C-ABI execution test for Tracy bridge (`-Dtracy=true`)
+    const tracy_check_mods = buildModuleGraph(b, target, optimize, .null, .null, .builtin, .builtin, enable_profile, true, false);
+    const tracy_check_files = b.addWriteFiles();
+    const tracy_check_src = tracy_check_files.add("tracy_compile_check.zig",
+        \\const std = @import("std");
+        \\const core = @import("gamique_core");
+        \\
+        \\comptime {
+        \\    if (!core.tracy.enabled) @compileError("expected tracy.enabled == true");
+        \\}
+        \\
+        \\export fn gamique_tracy_compile_check() usize {
+        \\    var prof = core.Profiler.init();
+        \\    prof.recordSample("check.zone", 10);
+        \\    const z = core.tracy.beginZone("check.zone", @src(), 0);
+        \\    core.tracy.endZone(z);
+        \\    const zd = core.tracy.beginZoneDynamic("check.dyn", @src(), 0);
+        \\    core.tracy.endZone(zd);
+        \\    prof.endFrame();
+        \\    core.Profiler.plot("check", 1.0);
+        \\    core.Profiler.message("check");
+        \\    core.Profiler.setThreadName("check");
+        \\    var tracker = core.TrackingAllocator.initNamed(std.heap.page_allocator, "check");
+        \\    _ = tracker.snapshot();
+        \\    return @sizeOf(core.tracy.SourceLocationData) + @sizeOf(core.tracy.CZoneCtx);
+        \\}
+    );
+    const tracy_check_mod = b.createModule(.{
+        .root_source_file = tracy_check_src,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = tracy_check_mods.core },
+        },
+    });
+    const tracy_check_obj = b.addObject(.{
+        .name = "check_tracy_bridge",
+        .root_module = tracy_check_mod,
+    });
+    test_step.dependOn(&tracy_check_obj.step);
+
+    // Headless compile check of WebGPU RHI + WebWindow (`-Drhi=webgpu`) without requiring Emscripten/Dawn
+    const webgpu_check_mods = if (rhi_backend == .webgpu and !enable_tracy)
+        mods
+    else
+        buildModuleGraph(b, target, optimize, .webgpu, .null, .builtin, .builtin, enable_profile, false, false);
+    const webgpu_check_files = b.addWriteFiles();
+    const webgpu_check_src = webgpu_check_files.add("webgpu_compile_check.zig",
+        \\const std = @import("std");
+        \\const rhi = @import("gamique_rhi");
+        \\const platform = @import("gamique_platform");
+        \\
+        \\comptime {
+        \\    if (rhi.Device != rhi.backend_webgpu.WebGpuDevice) @compileError("expected WebGpuDevice");
+        \\    if (platform.Window != platform.WebWindow) @compileError("expected WebWindow");
+        \\}
+        \\
+        \\fn touchDecls(comptime T: type, sink: *usize) void {
+        \\    inline for (comptime std.meta.declarations(T)) |decl_name| {
+        \\        const val = @field(T, decl_name);
+        \\        switch (@typeInfo(@TypeOf(val))) {
+        \\            .@"fn" => |fn_info| {
+        \\                if (!fn_info.is_generic) {
+        \\                    sink.* +%= @intFromPtr(&val);
+        \\                }
+        \\            },
+        \\            else => {},
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\export fn gamique_webgpu_compile_check() usize {
+        \\    var sink: usize = 0;
+        \\    touchDecls(rhi.backend_webgpu.WebGpuDevice, &sink);
+        \\    touchDecls(rhi.backend_webgpu.CommandBuffer, &sink);
+        \\    touchDecls(rhi.backend_webgpu.CopyPass, &sink);
+        \\    touchDecls(rhi.backend_webgpu.RenderPass, &sink);
+        \\    touchDecls(rhi.backend_webgpu.ComputePass, &sink);
+        \\    touchDecls(platform.WebWindow, &sink);
+        \\    return sink;
+        \\}
+    );
+    const webgpu_check_mod = b.createModule(.{
+        .root_source_file = webgpu_check_src,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "gamique_rhi", .module = webgpu_check_mods.rhi },
+            .{ .name = "gamique_platform", .module = webgpu_check_mods.platform },
+        },
+    });
+    const webgpu_check_obj = b.addObject(.{
+        .name = "check_webgpu_backend",
+        .root_module = webgpu_check_mod,
+    });
+    test_step.dependOn(&webgpu_check_obj.step);
+
+    const webgpu_mock_mod = b.createModule(.{
+        .root_source_file = b.path("modules/rhi/src/webgpu_mock_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "gamique_rhi", .module = webgpu_check_mods.rhi },
+            .{ .name = "gamique_platform", .module = webgpu_check_mods.platform },
+        },
+    });
+    const webgpu_mock_tests = b.addTest(.{
+        .name = "test_webgpu_bridge",
+        .root_module = webgpu_mock_mod,
+    });
+    const run_webgpu_mock = b.addRunArtifact(webgpu_mock_tests);
+    test_step.dependOn(&run_webgpu_mock.step);
+
+    if (rhi_backend == .webgpu and !can_link_webgpu) {
+        b.getInstallStep().dependOn(&webgpu_check_obj.step);
+    }
+
+    const tracy_mock_mod = b.createModule(.{
+        .root_source_file = b.path("modules/core/src/tracy_mock_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = tracy_check_mods.core },
+            .{ .name = "gamique_ecs", .module = tracy_check_mods.ecs },
+            .{ .name = "gamique_platform", .module = tracy_check_mods.platform },
+            .{ .name = "gamique_rhi", .module = tracy_check_mods.rhi },
+            .{ .name = "gamique_render_graph", .module = tracy_check_mods.graph },
+        },
+    });
+    const tracy_mock_tests = b.addTest(.{
+        .name = "test_tracy_bridge",
+        .root_module = tracy_mock_mod,
+    });
+    const run_tracy_mock = b.addRunArtifact(tracy_mock_tests);
+    test_step.dependOn(&run_tracy_mock.step);
+
+    const tracy_abi_step = b.step("test-tracy-abi", "Verify tracy.zig C-ABI structs against <tracy/TracyC.h>");
+    if (has_tracy_sources) {
+        const tracy_abi_mod = b.createModule(.{
+            .root_source_file = b.path("modules/core/src/tracy_abi_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "gamique_options", .module = test_mods.options },
+            },
+        });
+        tracy_abi_mod.addIncludePath(makeLazyPath(b, b.pathJoin(&.{ resolved_tracy_prefix.?, "public" })));
+        tracy_abi_mod.addCSourceFile(.{
+            .file = b.path("modules/core/src/tracy_abi.c"),
+            .flags = &.{"-std=c11"},
+        });
+        const tracy_abi_tests = b.addTest(.{
+            .name = "test_tracy_header_abi",
+            .root_module = tracy_abi_mod,
+        });
+        const run_tracy_abi = b.addRunArtifact(tracy_abi_tests);
+        tracy_abi_step.dependOn(&run_tracy_abi.step);
+        if (target.query.isNative()) {
+            test_step.dependOn(&run_tracy_abi.step);
+        }
+    } else {
+        tracy_abi_step.dependOn(&b.addFail("Tracy C++ headers not found. Run scripts/fetch_deps.ps1 -IncludeTracy (or scripts/fetch_deps.sh --tracy) or pass -Dtracy-prefix=<path> to run test-tracy-abi.").step);
+    }
 
     // Automated SDL3 C-header ABI parity test
     const sdl3_abi_mod = b.createModule(.{
@@ -1223,7 +1649,7 @@ pub fn build(b: *std.Build) void {
         const b2_abi_step = b.step("test-box2d-abi", "Verify box2d_c_api.zig against <box2d/box2d.h>");
         b2_abi_step.dependOn(&run_b2_abi.step);
 
-        const b2_live_mods = buildModuleGraph(b, target, optimize, .null, .null, .box2d, .builtin, enable_profile, false);
+        const b2_live_mods = buildModuleGraph(b, target, optimize, .null, .null, .box2d, .builtin, enable_profile, false, false);
         const b2_live_tests = b.addTest(.{
             .name = "test_gamique_physics2d_box2d",
             .root_module = b2_live_mods.physics2d,
@@ -1258,7 +1684,7 @@ pub fn build(b: *std.Build) void {
         const jolt_abi_step = b.step("test-jolt-abi", "Verify jolt_c_api.zig against jolt_c_bridge.h");
         jolt_abi_step.dependOn(&run_jolt_abi.step);
 
-        const jolt_live_mods = buildModuleGraph(b, target, optimize, .null, .null, .builtin, .jolt, enable_profile, false);
+        const jolt_live_mods = buildModuleGraph(b, target, optimize, .null, .null, .builtin, .jolt, enable_profile, false, false);
         const jolt_live_tests = b.addTest(.{
             .name = "test_gamique_physics3d_jolt",
             .root_module = jolt_live_mods.physics3d,
@@ -1290,6 +1716,7 @@ pub fn build(b: *std.Build) void {
         .name = "headless_ecs_bench",
         .root_module = bench_mod,
     });
+    linkTracy(bench_exe.root_module, tracy_lib);
     b.installArtifact(bench_exe);
 
     const run_bench = b.addRunArtifact(bench_exe);
@@ -1313,17 +1740,25 @@ pub fn build(b: *std.Build) void {
         .name = "sandbox_2d_3d",
         .root_module = sandbox_mod,
     });
-    const install_sandbox = b.addInstallArtifact(sandbox_exe, .{});
-    b.getInstallStep().dependOn(&install_sandbox.step);
-
-    const run_sandbox = b.addRunArtifact(sandbox_exe);
-    run_sandbox.step.dependOn(&install_sandbox.step);
-    run_sandbox.addPassthruArgs();
-    if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
-        linkSdl3(b, sandbox_exe, run_sandbox, resolved_sdl3_prefix, install_sdl3_dll);
-    }
+    linkTracy(sandbox_exe.root_module, tracy_lib);
     const sandbox_step = b.step("run-sandbox", "Build and launch the unified 2D/3D SDL3 GPU sandbox");
-    sandbox_step.dependOn(&run_sandbox.step);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, sandbox_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        const install_sandbox = b.addInstallArtifact(sandbox_exe, .{});
+        b.getInstallStep().dependOn(&install_sandbox.step);
+
+        const run_sandbox = b.addRunArtifact(sandbox_exe);
+        run_sandbox.step.dependOn(&install_sandbox.step);
+        run_sandbox.addPassthruArgs();
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, sandbox_exe, run_sandbox, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        sandbox_step.dependOn(&run_sandbox.step);
+    } else {
+        sandbox_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
 
     // -----------------------------------------------------------------------
     // Executable: `sandbox_04_pbr` (Milestone 0.4 PBR + IBL + Clustered+ + CSM + GPU Indirect)
@@ -1341,17 +1776,25 @@ pub fn build(b: *std.Build) void {
         .name = "sandbox_04_pbr",
         .root_module = pbr_sandbox_mod,
     });
-    const install_pbr_sandbox = b.addInstallArtifact(pbr_sandbox_exe, .{});
-    b.getInstallStep().dependOn(&install_pbr_sandbox.step);
-
-    const run_pbr_sandbox = b.addRunArtifact(pbr_sandbox_exe);
-    run_pbr_sandbox.step.dependOn(&install_pbr_sandbox.step);
-    run_pbr_sandbox.addPassthruArgs();
-    if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
-        linkSdl3(b, pbr_sandbox_exe, run_pbr_sandbox, resolved_sdl3_prefix, install_sdl3_dll);
-    }
+    linkTracy(pbr_sandbox_exe.root_module, tracy_lib);
     const pbr_sandbox_step = b.step("run-04-pbr", "Build and launch the Milestone 0.4 PBR & GPU-Driven sandbox");
-    pbr_sandbox_step.dependOn(&run_pbr_sandbox.step);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, pbr_sandbox_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        const install_pbr_sandbox = b.addInstallArtifact(pbr_sandbox_exe, .{});
+        b.getInstallStep().dependOn(&install_pbr_sandbox.step);
+
+        const run_pbr_sandbox = b.addRunArtifact(pbr_sandbox_exe);
+        run_pbr_sandbox.step.dependOn(&install_pbr_sandbox.step);
+        run_pbr_sandbox.addPassthruArgs();
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, pbr_sandbox_exe, run_pbr_sandbox, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        pbr_sandbox_step.dependOn(&run_pbr_sandbox.step);
+    } else {
+        pbr_sandbox_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
 
     // -----------------------------------------------------------------------
     // Executable: `sandbox_2d_suite` (Live SDL3 GPU Milestone 0.3 2D Showcase)
@@ -1369,37 +1812,61 @@ pub fn build(b: *std.Build) void {
         .name = "sandbox_2d_suite",
         .root_module = suite_mod,
     });
-    const install_suite = b.addInstallArtifact(suite_exe, .{});
-    b.getInstallStep().dependOn(&install_suite.step);
-
-    const run_suite = b.addRunArtifact(suite_exe);
-    run_suite.step.dependOn(&install_suite.step);
-    run_suite.addPassthruArgs();
-    if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
-        linkSdl3(b, suite_exe, run_suite, resolved_sdl3_prefix, install_sdl3_dll);
-    }
+    linkTracy(suite_exe.root_module, tracy_lib);
     const suite_step = b.step("run-2d-suite", "Build and launch the Milestone 0.3 2D rendering suite showcase");
-    suite_step.dependOn(&run_suite.step);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, suite_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        const install_suite = b.addInstallArtifact(suite_exe, .{});
+        b.getInstallStep().dependOn(&install_suite.step);
+
+        const run_suite = b.addRunArtifact(suite_exe);
+        run_suite.step.dependOn(&install_suite.step);
+        run_suite.addPassthruArgs();
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, suite_exe, run_suite, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        suite_step.dependOn(&run_suite.step);
+    } else {
+        suite_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
 
     // -----------------------------------------------------------------------
     // Executable: `bench_sprites_2d` (Headless 100k+ Sprite & Tilemap Bench)
     // -----------------------------------------------------------------------
+    const bench_2d_mods = if (!enable_tracy)
+        test_mods
+    else
+        buildModuleGraph(
+            b,
+            target,
+            optimize,
+            .null,
+            .null,
+            .builtin,
+            .builtin,
+            enable_profile,
+            enable_tracy,
+            false,
+        );
     const bench_2d_mod = b.createModule(.{
         .root_source_file = b.path("examples/bench_sprites_2d/main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "gamique_core", .module = test_mods.core },
-            .{ .name = "gamique_math", .module = test_mods.math },
-            .{ .name = "gamique_platform", .module = test_mods.platform },
-            .{ .name = "gamique_rhi", .module = test_mods.rhi },
-            .{ .name = "gamique_render2d", .module = test_mods.render2d },
+            .{ .name = "gamique_core", .module = bench_2d_mods.core },
+            .{ .name = "gamique_math", .module = bench_2d_mods.math },
+            .{ .name = "gamique_platform", .module = bench_2d_mods.platform },
+            .{ .name = "gamique_rhi", .module = bench_2d_mods.rhi },
+            .{ .name = "gamique_render2d", .module = bench_2d_mods.render2d },
         },
     });
     const bench_2d_exe = b.addExecutable(.{
         .name = "bench_sprites_2d",
         .root_module = bench_2d_mod,
     });
+    linkTracy(bench_2d_exe.root_module, tracy_lib);
     b.installArtifact(bench_2d_exe);
 
     const run_bench_2d = b.addRunArtifact(bench_2d_exe);
@@ -1419,6 +1886,7 @@ pub fn build(b: *std.Build) void {
         physics2d_backend,
         physics3d_backend,
         enable_profile,
+        enable_tracy,
         false,
     );
     const demo_05_mod = b.createModule(.{
@@ -1438,6 +1906,7 @@ pub fn build(b: *std.Build) void {
         .name = "sandbox_05_demo",
         .root_module = demo_05_mod,
     });
+    linkTracy(demo_05_exe.root_module, tracy_lib);
     if (physics2d_backend == .box2d) {
         if (box2d_lib) |b2_lib| demo_05_exe.root_module.linkLibrary(b2_lib);
     }
@@ -1470,29 +1939,508 @@ pub fn build(b: *std.Build) void {
         .name = "sandbox_05_live",
         .root_module = live_05_mod,
     });
-    if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
-        linkSdl3(b, live_05_exe, null, resolved_sdl3_prefix, install_sdl3_dll);
+    linkTracy(live_05_exe.root_module, tracy_lib);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, live_05_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
     }
+    const live_05_step = b.step("run-05-live", "Build and launch live Milestone 0.5 SDL3 GPU + Spatial Audio + Physics showcase");
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, live_05_exe, null, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        if (physics2d_backend == .box2d) {
+            if (box2d_lib) |b2_lib| live_05_exe.root_module.linkLibrary(b2_lib);
+        }
+        if (physics3d_backend == .jolt) {
+            if (jolt_lib) |j_lib| {
+                live_05_exe.root_module.linkLibrary(j_lib);
+                live_05_exe.root_module.link_libcpp = true;
+            }
+        }
+        const install_live_05 = b.addInstallArtifact(live_05_exe, .{});
+        b.getInstallStep().dependOn(&install_live_05.step);
+
+        const run_live_05 = b.addRunArtifact(live_05_exe);
+        run_live_05.step.dependOn(&install_live_05.step);
+        if (install_sdl3_dll) |dll_step| {
+            if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+                run_live_05.step.dependOn(&dll_step.step);
+            }
+        }
+        run_live_05.addPassthruArgs();
+        live_05_step.dependOn(&run_live_05.step);
+    } else {
+        live_05_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
+
+    // -----------------------------------------------------------------------
+    // Executable: `sandbox_06_live` (Milestone 0.6 JobSystem + PerfHud + Parallel ECS + Assets)
+    // -----------------------------------------------------------------------
+    const live_06_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_06_live/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = mods.gamique },
+            .{ .name = "gamique_shaders", .module = mods.shaders },
+        },
+    });
+    const live_06_exe = b.addExecutable(.{
+        .name = "sandbox_06_live",
+        .root_module = live_06_mod,
+    });
+    linkTracy(live_06_exe.root_module, tracy_lib);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, live_06_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    const live_06_step = b.step("run-06-live", "Build and launch live Milestone 0.6 JobSystem + Deep Profiling + PerfHud showcase");
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, live_06_exe, null, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        const install_live_06 = b.addInstallArtifact(live_06_exe, .{});
+        b.getInstallStep().dependOn(&install_live_06.step);
+
+        const run_live_06 = b.addRunArtifact(live_06_exe);
+        run_live_06.step.dependOn(&install_live_06.step);
+        if (install_sdl3_dll) |dll_step| {
+            if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+                run_live_06.step.dependOn(&dll_step.step);
+            }
+        }
+        run_live_06.addPassthruArgs();
+        live_06_step.dependOn(&run_live_06.step);
+    } else {
+        live_06_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
+
+    // -----------------------------------------------------------------------
+    // Executable: `sandbox_07_scene` (Headless Milestone 0.7 Showcase)
+    // -----------------------------------------------------------------------
+    const demo_07_mods = buildModuleGraph(
+        b,
+        target,
+        optimize,
+        .null,
+        .null,
+        physics2d_backend,
+        physics3d_backend,
+        enable_profile,
+        enable_tracy,
+        false,
+    );
+    const demo_07_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_07_scene/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = demo_07_mods.gamique },
+        },
+    });
+    const demo_07_exe = b.addExecutable(.{
+        .name = "sandbox_07_scene",
+        .root_module = demo_07_mod,
+    });
+    linkTracy(demo_07_exe.root_module, tracy_lib);
     if (physics2d_backend == .box2d) {
-        if (box2d_lib) |b2_lib| live_05_exe.root_module.linkLibrary(b2_lib);
+        if (box2d_lib) |b2_lib| demo_07_exe.root_module.linkLibrary(b2_lib);
     }
     if (physics3d_backend == .jolt) {
         if (jolt_lib) |j_lib| {
-            live_05_exe.root_module.linkLibrary(j_lib);
-            live_05_exe.root_module.link_libcpp = true;
+            demo_07_exe.root_module.linkLibrary(j_lib);
+            demo_07_exe.root_module.link_libcpp = true;
         }
     }
-    const install_live_05 = b.addInstallArtifact(live_05_exe, .{});
-    b.getInstallStep().dependOn(&install_live_05.step);
+    b.installArtifact(demo_07_exe);
+    const run_demo_07 = b.addRunArtifact(demo_07_exe);
+    run_demo_07.addPassthruArgs();
+    const demo_07_step = b.step("run-07-scene", "Run Milestone 0.7 headless scene graph, reflection, prefab & input showcase");
+    demo_07_step.dependOn(&run_demo_07.step);
 
-    const run_live_05 = b.addRunArtifact(live_05_exe);
-    run_live_05.step.dependOn(&install_live_05.step);
-    if (install_sdl3_dll) |dll_step| {
+    // -----------------------------------------------------------------------
+    // Executable: `sandbox_07_live` (Live Multi-Window, Readback & Input Showcase)
+    // -----------------------------------------------------------------------
+    const live_07_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_07_live/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = mods.gamique },
+            .{ .name = "gamique_shaders", .module = mods.shaders },
+        },
+    });
+    const live_07_exe = b.addExecutable(.{
+        .name = "sandbox_07_live",
+        .root_module = live_07_mod,
+    });
+    linkTracy(live_07_exe.root_module, tracy_lib);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, live_07_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    const live_07_step = b.step("run-07-live", "Build and launch live Milestone 0.7 multi-window, GPU readback & enhanced input showcase");
+    if (rhi_backend != .webgpu or can_link_webgpu) {
         if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
-            run_live_05.step.dependOn(&dll_step.step);
+            linkSdl3(b, live_07_exe, null, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        if (physics2d_backend == .box2d) {
+            if (box2d_lib) |b2_lib| live_07_exe.root_module.linkLibrary(b2_lib);
+        }
+        if (physics3d_backend == .jolt) {
+            if (jolt_lib) |j_lib| {
+                live_07_exe.root_module.linkLibrary(j_lib);
+                live_07_exe.root_module.link_libcpp = true;
+            }
+        }
+        const install_live_07 = b.addInstallArtifact(live_07_exe, .{});
+        b.getInstallStep().dependOn(&install_live_07.step);
+
+        const run_live_07 = b.addRunArtifact(live_07_exe);
+        run_live_07.step.dependOn(&install_live_07.step);
+        if (install_sdl3_dll) |dll_step| {
+            if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+                run_live_07.step.dependOn(&dll_step.step);
+            }
+        }
+        run_live_07.addPassthruArgs();
+        live_07_step.dependOn(&run_live_07.step);
+    } else {
+        live_07_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
+
+    // -----------------------------------------------------------------------
+    // Executable: `sandbox_08_ui` (Milestone 0.8 Unified UI Framework Showcase)
+    // -----------------------------------------------------------------------
+    const ui_sandbox_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_08_ui/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = mods.gamique },
+            .{ .name = "gamique_shaders", .module = mods.shaders },
+        },
+    });
+    const ui_sandbox_exe = b.addExecutable(.{
+        .name = "sandbox_08_ui",
+        .root_module = ui_sandbox_mod,
+    });
+    linkTracy(ui_sandbox_exe.root_module, tracy_lib);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, ui_sandbox_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    const ui_sandbox_step = b.step("run-08-ui", "Build and launch Milestone 0.8 unified UI framework showcase");
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, ui_sandbox_exe, null, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        const install_ui_sandbox = b.addInstallArtifact(ui_sandbox_exe, .{});
+        b.getInstallStep().dependOn(&install_ui_sandbox.step);
+
+        const run_ui_sandbox = b.addRunArtifact(ui_sandbox_exe);
+        run_ui_sandbox.step.dependOn(&install_ui_sandbox.step);
+        if (install_sdl3_dll) |dll_step| {
+            if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+                run_ui_sandbox.step.dependOn(&dll_step.step);
+            }
+        }
+        run_ui_sandbox.addPassthruArgs();
+        ui_sandbox_step.dependOn(&run_ui_sandbox.step);
+    } else {
+        ui_sandbox_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
+
+    // -----------------------------------------------------------------------
+    // Executable: `sandbox_09_demo` (Headless Milestone 0.9 Showcase)
+    // -----------------------------------------------------------------------
+    const demo_09_mods = buildModuleGraph(
+        b,
+        target,
+        optimize,
+        .null,
+        .null,
+        physics2d_backend,
+        physics3d_backend,
+        enable_profile,
+        enable_tracy,
+        false,
+    );
+    const demo_09_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_09_demo/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = demo_09_mods.gamique },
+        },
+    });
+    const demo_09_exe = b.addExecutable(.{
+        .name = "sandbox_09_demo",
+        .root_module = demo_09_mod,
+    });
+    linkTracy(demo_09_exe.root_module, tracy_lib);
+    if (physics2d_backend == .box2d) {
+        if (box2d_lib) |b2_lib| demo_09_exe.root_module.linkLibrary(b2_lib);
+    }
+    if (physics3d_backend == .jolt) {
+        if (jolt_lib) |j_lib| {
+            demo_09_exe.root_module.linkLibrary(j_lib);
+            demo_09_exe.root_module.link_libcpp = true;
         }
     }
-    run_live_05.addPassthruArgs();
-    const live_05_step = b.step("run-05-live", "Build and launch live Milestone 0.5 SDL3 GPU + Spatial Audio + Physics showcase");
-    live_05_step.dependOn(&run_live_05.step);
+    b.installArtifact(demo_09_exe);
+    const run_demo_09 = b.addRunArtifact(demo_09_exe);
+    run_demo_09.addPassthruArgs();
+    const demo_09_step = b.step("run-09-demo", "Run Milestone 0.9 headless showcase (Anim, Particles, Nav, Assets, Audio, Cameras)");
+    demo_09_step.dependOn(&run_demo_09.step);
+
+    // -----------------------------------------------------------------------
+    // Executable: `sandbox_09_live` (Live Milestone 0.9 GPU Showcase)
+    // -----------------------------------------------------------------------
+    const live_09_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_09_live/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = mods.gamique },
+            .{ .name = "gamique_shaders", .module = mods.shaders },
+        },
+    });
+    const live_09_exe = b.addExecutable(.{
+        .name = "sandbox_09_live",
+        .root_module = live_09_mod,
+    });
+    linkTracy(live_09_exe.root_module, tracy_lib);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, live_09_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    const live_09_step = b.step("run-09-live", "Build and launch live Milestone 0.9 GPU particles, NavMesh, crowd & camera showcase");
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, live_09_exe, null, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        if (physics2d_backend == .box2d) {
+            if (box2d_lib) |b2_lib| live_09_exe.root_module.linkLibrary(b2_lib);
+        }
+        if (physics3d_backend == .jolt) {
+            if (jolt_lib) |j_lib| {
+                live_09_exe.root_module.linkLibrary(j_lib);
+                live_09_exe.root_module.link_libcpp = true;
+            }
+        }
+        const install_live_09 = b.addInstallArtifact(live_09_exe, .{});
+        b.getInstallStep().dependOn(&install_live_09.step);
+
+        const run_live_09 = b.addRunArtifact(live_09_exe);
+        run_live_09.step.dependOn(&install_live_09.step);
+        if (install_sdl3_dll) |dll_step| {
+            if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+                run_live_09.step.dependOn(&dll_step.step);
+            }
+        }
+        run_live_09.addPassthruArgs();
+        live_09_step.dependOn(&run_live_09.step);
+    } else {
+        live_09_step.dependOn(&b.addFail(webgpu_missing_msg).step);
+    }
+
+    // -----------------------------------------------------------------------
+    // Exploratory WASM Spike (`zig build wasm-spike`)
+    // -----------------------------------------------------------------------
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm_mods = buildModuleGraph(b, wasm_target, optimize, .null, .null, .builtin, .builtin, false, false, false);
+    const wasm_spike_mod = b.createModule(.{
+        .root_source_file = b.path("examples/wasm_spike/main.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = wasm_mods.core },
+            .{ .name = "gamique_math", .module = wasm_mods.math },
+            .{ .name = "gamique_ecs", .module = wasm_mods.ecs },
+        },
+    });
+    const wasm_spike_exe = b.addExecutable(.{
+        .name = "gamique_wasm_spike",
+        .root_module = wasm_spike_mod,
+    });
+    wasm_spike_exe.entry = .disabled;
+    wasm_spike_exe.rdynamic = true;
+    const install_wasm_spike = b.addInstallArtifact(wasm_spike_exe, .{});
+    const install_wasm_html = b.addInstallBinFile(b.path("examples/wasm_spike/index.html"), "index.html");
+    const wasm_spike_step = b.step("wasm-spike", "Build exploratory wasm32-freestanding ECS + WebGPU spike");
+    wasm_spike_step.dependOn(&install_wasm_spike.step);
+    wasm_spike_step.dependOn(&install_wasm_html.step);
+
+    const wasm_spike_test_mod = b.createModule(.{
+        .root_source_file = b.path("examples/wasm_spike/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = test_mods.core },
+            .{ .name = "gamique_math", .module = test_mods.math },
+            .{ .name = "gamique_ecs", .module = test_mods.ecs },
+        },
+    });
+    const wasm_spike_tests = b.addTest(.{
+        .name = "test_wasm_spike",
+        .root_module = wasm_spike_test_mod,
+    });
+    const run_wasm_spike_tests = b.addRunArtifact(wasm_spike_tests);
+    test_step.dependOn(&run_wasm_spike_tests.step);
+
+    // -----------------------------------------------------------------------
+    // Multi-Platform Cross-Compile Parity (`zig build check-platforms`)
+    // -----------------------------------------------------------------------
+    const check_platforms_step = b.step("check-platforms", "Cross-compile engine modules across Windows, Linux, macOS, and WASM32");
+    check_platforms_step.dependOn(&install_wasm_spike.step);
+
+    const desktop_targets = [_]struct { label: []const u8, query: std.Target.Query }{
+        .{ .label = "windows_x64", .query = .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu } },
+        .{ .label = "linux_x64", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } },
+        .{ .label = "macos_arm64", .query = .{ .cpu_arch = .aarch64, .os_tag = .macos } },
+    };
+
+    const platform_check_files = b.addWriteFiles();
+    const umbrella_check_src = platform_check_files.add("platform_umbrella_check.zig",
+        \\const std = @import("std");
+        \\const gq = @import("gamique");
+        \\
+        \\fn touchDecls(comptime T: type, sink: *usize) void {
+        \\    inline for (comptime std.meta.declarations(T)) |decl_name| {
+        \\        const val = @field(T, decl_name);
+        \\        switch (@typeInfo(@TypeOf(val))) {
+        \\            .@"fn" => |fn_info| {
+        \\                if (!fn_info.is_generic) {
+        \\                    sink.* +%= @intFromPtr(&val);
+        \\                }
+        \\            },
+        \\            else => {},
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\export fn gamique_platform_umbrella_check() usize {
+        \\    var sink: usize = 0;
+        \\    touchDecls(gq.App, &sink);
+        \\    touchDecls(gq.app.PerfHud, &sink);
+        \\    touchDecls(gq.core.JobSystem, &sink);
+        \\    touchDecls(gq.core.Profiler, &sink);
+        \\    touchDecls(gq.core.AllocatorRegistry, &sink);
+        \\    touchDecls(gq.core.TrackingAllocator, &sink);
+        \\    touchDecls(gq.ecs.World, &sink);
+        \\    touchDecls(gq.ecs.EventBus, &sink);
+        \\    touchDecls(gq.reflect.TypeRegistry, &sink);
+        \\    touchDecls(gq.input.InputSystem, &sink);
+        \\    touchDecls(gq.scene.TransformPropagator, &sink);
+        \\    touchDecls(gq.scene.PrefabManager, &sink);
+        \\    touchDecls(gq.scene.SaveGameArchive, &sink);
+        \\    touchDecls(gq.scene.sync, &sink);
+        \\    touchDecls(gq.scene.sync.SceneSyncContext, &sink);
+        \\    touchDecls(gq.scene.serializer, &sink);
+        \\    touchDecls(gq.platform.desktop, &sink);
+        \\    touchDecls(gq.platform.MockWindow, &sink);
+        \\    touchDecls(gq.platform.WebWindow, &sink);
+        \\    touchDecls(gq.rhi.backend_null.NullDevice, &sink);
+        \\    touchDecls(gq.graph.RenderGraph, &sink);
+        \\    touchDecls(gq.render2d.Render2D, &sink);
+        \\    touchDecls(gq.render3d.PbrRenderer, &sink);
+        \\    touchDecls(gq.anim.AnimationGraph, &sink);
+        \\    touchDecls(gq.anim.AnimationGraphInstance, &sink);
+        \\    touchDecls(gq.anim.Timeline, &sink);
+        \\    touchDecls(gq.anim.SpriteAnimator, &sink);
+        \\    touchDecls(gq.particles.CpuParticleEmitter, &sink);
+        \\    touchDecls(gq.particles.GpuParticleEmitter, &sink);
+        \\    touchDecls(gq.particles.RibbonTrail, &sink);
+        \\    touchDecls(gq.nav.NavGrid2D, &sink);
+        \\    touchDecls(gq.nav.NavMesh, &sink);
+        \\    touchDecls(gq.nav.CrowdManager, &sink);
+        \\    touchDecls(gq.assets.AssetDatabase, &sink);
+        \\    touchDecls(gq.assets.Vfs, &sink);
+        \\    touchDecls(gq.scene.TpsSpringArmController, &sink);
+        \\    touchDecls(gq.ui.UiContext, &sink);
+        \\    touchDecls(gq.ui.UiRenderer, &sink);
+        \\    touchDecls(gq.ui.UiCanvas, &sink);
+        \\    touchDecls(gq.ui.FontSystem, &sink);
+        \\    touchDecls(gq.assets.AssetServer, &sink);
+        \\    touchDecls(gq.audio.AudioEngine, &sink);
+        \\    touchDecls(gq.physics2d.backend_builtin.BuiltinWorld, &sink);
+        \\    touchDecls(gq.physics3d.backend_builtin.BuiltinWorld, &sink);
+        \\    return sink;
+        \\}
+    );
+    const desktop_sdl_check_src = platform_check_files.add("desktop_sdl_check.zig",
+        \\const std = @import("std");
+        \\const rhi = @import("gamique_rhi");
+        \\const platform = @import("gamique_platform");
+        \\const audio = @import("gamique_audio");
+        \\
+        \\comptime {
+        \\    if (rhi.Device != rhi.backend_sdl3.Sdl3Device) @compileError("expected Sdl3Device");
+        \\    if (platform.Window != platform.SdlWindow) @compileError("expected SdlWindow");
+        \\    if (audio.engine.AudioBackend != audio.backend_sdl3.Sdl3AudioBackend) @compileError("expected Sdl3AudioBackend");
+        \\}
+        \\
+        \\fn touchDecls(comptime T: type, sink: *usize) void {
+        \\    inline for (comptime std.meta.declarations(T)) |decl_name| {
+        \\        const val = @field(T, decl_name);
+        \\        switch (@typeInfo(@TypeOf(val))) {
+        \\            .@"fn" => |fn_info| {
+        \\                if (!fn_info.is_generic) {
+        \\                    sink.* +%= @intFromPtr(&val);
+        \\                }
+        \\            },
+        \\            else => {},
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\export fn gamique_desktop_sdl_check() usize {
+        \\    var sink: usize = 0;
+        \\    touchDecls(rhi.backend_sdl3.Sdl3Device, &sink);
+        \\    touchDecls(rhi.backend_sdl3.CommandBuffer, &sink);
+        \\    touchDecls(rhi.backend_sdl3.CopyPass, &sink);
+        \\    touchDecls(rhi.backend_sdl3.RenderPass, &sink);
+        \\    touchDecls(rhi.backend_sdl3.ComputePass, &sink);
+        \\    touchDecls(platform.SdlWindow, &sink);
+        \\    touchDecls(audio.backend_sdl3.Sdl3AudioBackend, &sink);
+        \\    return sink;
+        \\}
+    );
+
+    for (desktop_targets) |dt| {
+        const cross_target = b.resolveTargetQuery(dt.query);
+        const cross_null = buildModuleGraph(b, cross_target, optimize, .null, .null, .builtin, .builtin, enable_profile, false, false);
+        const cross_sdl = buildModuleGraph(b, cross_target, optimize, .sdl3, .sdl3, .builtin, .builtin, enable_profile, false, false);
+
+        const umb_mod = b.createModule(.{
+            .root_source_file = umbrella_check_src,
+            .target = cross_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "gamique", .module = cross_null.gamique },
+            },
+        });
+        const umb_obj = b.addObject(.{
+            .name = b.fmt("check_umbrella_{s}", .{dt.label}),
+            .root_module = umb_mod,
+        });
+        check_platforms_step.dependOn(&umb_obj.step);
+
+        const sdl_mod = b.createModule(.{
+            .root_source_file = desktop_sdl_check_src,
+            .target = cross_target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "gamique_rhi", .module = cross_sdl.rhi },
+                .{ .name = "gamique_platform", .module = cross_sdl.platform },
+                .{ .name = "gamique_audio", .module = cross_sdl.audio },
+            },
+        });
+        const sdl_obj = b.addObject(.{
+            .name = b.fmt("check_sdl_{s}", .{dt.label}),
+            .root_module = sdl_mod,
+        });
+        check_platforms_step.dependOn(&sdl_obj.step);
+    }
 }

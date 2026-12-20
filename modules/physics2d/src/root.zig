@@ -420,6 +420,95 @@ pub fn runWorldConformanceTests(comptime W: type) !void {
         j_fail.fail_index = std.math.maxInt(usize);
         try std.testing.expectEqual(@as(usize, 0), w_oom.stats().joint_count);
     }
+
+    // 7. Weld reference_angle parity & revolute angular limits with static body_a or static body_b
+    {
+        const wrapAngle = struct {
+            fn f(a: f32) f32 {
+                return std.math.atan2(@sin(a), @cos(a));
+            }
+        }.f;
+
+        var world = try W.init(gpa, io, .{
+            .gravity = Vec2.zero,
+            .enable_sleep = false,
+        });
+        defer world.deinit();
+
+        // Weld joint: reference_angle is absolute target relative angle (independent of creation rotation).
+        const wa = try world.createBody(.{ .body_type = .static, .position = Vec2.init(0.0, 0.0), .rotation = 0.5 });
+        _ = try world.addShape(wa, .{ .geometry = .{ .box = .{ .half_width = 0.4, .half_height = 0.4 } } });
+        const wb = try world.createBody(.{ .body_type = .dynamic, .position = Vec2.init(0.0, 0.0), .rotation = 1.2 });
+        _ = try world.addShape(wb, .{ .geometry = .{ .box = .{ .half_width = 0.4, .half_height = 0.4 } } });
+        const wj = try world.createJoint(.{ .weld = .{
+            .body_a = wa,
+            .body_b = wb,
+            .reference_angle = 0.25,
+        } });
+
+        // Revolute joint with static body_b and dynamic body_a.
+        const rev_a_dyn = try world.createBody(.{
+            .body_type = .dynamic,
+            .position = Vec2.init(10.0, 0.0),
+            .rotation = 0.0,
+            .angular_velocity = 6.0,
+        });
+        _ = try world.addShape(rev_a_dyn, .{ .geometry = .{ .box = .{ .half_width = 0.4, .half_height = 0.2 } } });
+        const rev_b_static = try world.createBody(.{
+            .body_type = .static,
+            .position = Vec2.init(10.0, 0.0),
+            .rotation = 0.0,
+        });
+        _ = try world.addShape(rev_b_static, .{ .geometry = .{ .box = .{ .half_width = 0.4, .half_height = 0.2 } } });
+        const rj_static_b = try world.createJoint(.{ .revolute = .{
+            .body_a = rev_a_dyn,
+            .body_b = rev_b_static,
+            .enable_limit = true,
+            .lower_angle = -0.3,
+            .upper_angle = 0.3,
+        } });
+
+        // Symmetric revolute joint with static body_a and dynamic body_b.
+        const rev_a_static = try world.createBody(.{
+            .body_type = .static,
+            .position = Vec2.init(20.0, 0.0),
+            .rotation = 0.0,
+        });
+        _ = try world.addShape(rev_a_static, .{ .geometry = .{ .box = .{ .half_width = 0.4, .half_height = 0.2 } } });
+        const rev_b_dyn = try world.createBody(.{
+            .body_type = .dynamic,
+            .position = Vec2.init(20.0, 0.0),
+            .rotation = 0.0,
+            .angular_velocity = 6.0,
+        });
+        _ = try world.addShape(rev_b_dyn, .{ .geometry = .{ .box = .{ .half_width = 0.4, .half_height = 0.2 } } });
+        const rj_static_a = try world.createJoint(.{ .revolute = .{
+            .body_a = rev_a_static,
+            .body_b = rev_b_dyn,
+            .enable_limit = true,
+            .lower_angle = -0.3,
+            .upper_angle = 0.3,
+        } });
+
+        for (0..60) |_| {
+            world.applyTorque(rev_a_dyn, 5.0);
+            world.applyTorque(rev_b_dyn, 5.0);
+            world.step(1.0 / 60.0);
+        }
+
+        const weld_rel = wrapAngle(world.getRotation(wb).? - world.getRotation(wa).?);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), weld_rel, 0.08);
+
+        const rev_rel_static_b = wrapAngle(world.getRotation(rev_b_static).? - world.getRotation(rev_a_dyn).?);
+        try std.testing.expect(rev_rel_static_b >= -0.38 and rev_rel_static_b <= 0.38);
+
+        const rev_rel_static_a = wrapAngle(world.getRotation(rev_b_dyn).? - world.getRotation(rev_a_static).?);
+        try std.testing.expect(rev_rel_static_a >= -0.38 and rev_rel_static_a <= 0.38);
+
+        world.destroyJoint(wj);
+        world.destroyJoint(rj_static_b);
+        world.destroyJoint(rj_static_a);
+    }
 }
 
 test "Physics2D active World conformance" {

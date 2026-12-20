@@ -7,6 +7,7 @@ const build_options = @import("gamique_options");
 const core = @import("gamique_core");
 const math = @import("gamique_math");
 const clip_mod = @import("clip.zig");
+const codecs_mod = @import("codecs.zig");
 const spatial = @import("spatial.zig");
 const dsp = @import("dsp.zig");
 const mixer_mod = @import("mixer.zig");
@@ -76,7 +77,7 @@ pub const AudioEngine = struct {
         const mixer = try mixer_mod.Mixer.init(gpa, config.sample_rate);
         errdefer mixer.deinit();
 
-        var backend = try AudioBackend.init(mixer, config.sample_rate);
+        var backend = try AudioBackend.init(mixer, mixer.output_sample_rate);
         errdefer backend.deinit();
 
         var engine: AudioEngine = .{
@@ -207,6 +208,19 @@ pub const AudioEngine = struct {
         var clip = try clip_mod.decodeWav(self.gpa, wav_bytes);
         errdefer clip.deinit(self.gpa);
         return try self.registerClip(clip);
+    }
+
+    /// Auto-detects WAV (`RIFF`), FLAC (`fLaC`), or Ogg Vorbis (`OggS`) and registers as an SFX clip.
+    pub fn loadClipFromMemory(self: *AudioEngine, bytes: []const u8) !mixer_mod.ClipHandle {
+        var clip = try codecs_mod.decodeAudio(self.gpa, bytes);
+        errdefer clip.deinit(self.gpa);
+        return try self.registerClip(clip);
+    }
+
+    pub fn loadClip(self: *AudioEngine, path: []const u8) !mixer_mod.ClipHandle {
+        const bytes = try core.compat.readFileAlloc(self.io, self.gpa, path, 64 * 1024 * 1024);
+        defer self.gpa.free(bytes);
+        return self.loadClipFromMemory(bytes);
     }
 
     pub fn destroyClip(self: *AudioEngine, handle: mixer_mod.ClipHandle) void {
@@ -470,13 +484,19 @@ pub const AudioEngine = struct {
     }
 
     pub fn setBusParams(self: *AudioEngine, bus: dsp.BusId, params: dsp.BusParams) void {
-        self.bus_params[@intFromEnum(bus)] = params;
-        _ = self.mixer.pushCommand(.{ .set_bus_params = .{ .bus = bus, .params = params } });
+        var sanitized = params;
+        sanitized.gain = if (std.math.isFinite(sanitized.gain)) @max(sanitized.gain, 0.0) else 0.0;
+        sanitized.limiter_threshold = if (std.math.isFinite(sanitized.limiter_threshold))
+            std.math.clamp(sanitized.limiter_threshold, 0.05, 1.0)
+        else
+            0.95;
+        self.bus_params[@intFromEnum(bus)] = sanitized;
+        _ = self.mixer.pushCommand(.{ .set_bus_params = .{ .bus = bus, .params = sanitized } });
     }
 
     pub fn setBusGain(self: *AudioEngine, bus: dsp.BusId, gain: f32) void {
         var p = self.bus_params[@intFromEnum(bus)];
-        p.gain = @max(gain, 0.0);
+        p.gain = if (std.math.isFinite(gain)) @max(gain, 0.0) else 0.0;
         self.setBusParams(bus, p);
     }
 

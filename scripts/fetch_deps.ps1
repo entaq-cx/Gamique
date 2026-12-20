@@ -1,13 +1,15 @@
-# Fetches official Windows x64 SDL3 (3.4.22), SDL3_shadercross, DXC (dxcompiler.dll/dxil.dll), Box2D v3.2.0, and Jolt Physics v5.7.0 into third_party/
+# Fetches official Windows x64 SDL3 (3.4.22), SDL3_shadercross, DXC (dxcompiler.dll/dxil.dll), Box2D v3.2.0, Jolt Physics v5.7.0, and optional Tracy into third_party/
 # Requires GitHub CLI (`gh`) on PATH (or curl/Invoke-WebRequest for source archives).
 param(
     [string]$SdlVersion = "3.4.22",
     [string]$DxcTag = "",
     [string]$Box2dVersion = "3.2.0",
     [string]$JoltVersion = "5.7.0",
+    [string]$TracyVersion = "0.11.1",
     [switch]$SkipSdl,
     [switch]$SkipDxc,
-    [switch]$SkipPhysics
+    [switch]$SkipPhysics,
+    [switch]$IncludeTracy
 )
 
 $ErrorActionPreference = "Stop"
@@ -114,6 +116,13 @@ if (-not $SkipPhysics) {
     $JoltArchive = Join-Path $Downloads "JoltPhysics-$JoltVersion.tar.gz"
     Invoke-WebRequest -Uri "https://github.com/jrouwe/JoltPhysics/archive/refs/tags/v$JoltVersion.tar.gz" -OutFile $JoltArchive
     tar -xzf $JoltArchive -C $ThirdParty
+}
+
+if ($IncludeTracy) {
+    Write-Host "[Gamique] Downloading Tracy Profiler v$TracyVersion..."
+    $TracyArchive = Join-Path $Downloads "tracy-$TracyVersion.tar.gz"
+    Invoke-WebRequest -Uri "https://github.com/wolfpld/tracy/archive/refs/tags/v$TracyVersion.tar.gz" -OutFile $TracyArchive
+    tar -xzf $TracyArchive -C $ThirdParty
 }
 
 Remove-Item -Recurse -Force $Downloads

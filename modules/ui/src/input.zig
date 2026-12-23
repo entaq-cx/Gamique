@@ -173,6 +173,60 @@ pub const InputRouter = struct {
         return null;
     }
 
+    /// Re-projects pointer coordinates under a new frame scale (used by `UiCanvas.begin`)
+    /// and updates hover/scroll targets accordingly.
+    pub fn rescalePointer(
+        self: *InputRouter,
+        input: *const platform.InputState,
+        pixel_scale_x: f32,
+        pixel_scale_y: f32,
+    ) void {
+        const inv_sx = if (pixel_scale_x > 0.001) 1.0 / pixel_scale_x else 1.0;
+        const inv_sy = if (pixel_scale_y > 0.001) 1.0 / pixel_scale_y else 1.0;
+        self.mouse_pos = math.Vec2.init(input.mouse_x * inv_sx, input.mouse_y * inv_sy);
+        self.mouse_delta = math.Vec2.init(input.mouse_dx * inv_sx, input.mouse_dy * inv_sy);
+
+        self.hot_id = .none;
+        self.hot_scroll_id = .none;
+        var best_z: i16 = std.math.minInt(i16);
+        var best_order: u32 = 0;
+        var best_scroll_z: i16 = std.math.minInt(i16);
+        var best_scroll_order: u32 = 0;
+        for (self.prev_hits.items) |rec| {
+            if (rec.z_layer < self.active_modal_z) continue;
+            if (rec.flags.pass_through or rec.flags.disabled) continue;
+            if (!style_mod.rectContainsStrict(rec.clip_rect, self.mouse_pos)) continue;
+            if (!style_mod.rectContainsStrict(rec.rect, self.mouse_pos)) continue;
+            if (rec.flags.scrollable_x or rec.flags.scrollable_y) {
+                if (rec.z_layer > best_scroll_z or (rec.z_layer == best_scroll_z and rec.order >= best_scroll_order)) {
+                    self.hot_scroll_id = rec.id;
+                    best_scroll_z = rec.z_layer;
+                    best_scroll_order = rec.order;
+                }
+            } else if (rec.scroll_parent_id.isValid() and !self.hot_scroll_id.isValid()) {
+                self.hot_scroll_id = rec.scroll_parent_id;
+            }
+            if (rec.flags.clickable or rec.flags.draggable or rec.flags.focusable or rec.flags.drop_target) {
+                if (rec.z_layer > best_z or (rec.z_layer == best_z and rec.order >= best_order)) {
+                    self.hot_id = rec.id;
+                    best_z = rec.z_layer;
+                    best_order = rec.order;
+                }
+            }
+        }
+        if (self.mouse_pressed_left) {
+            if (self.hot_id.isValid()) {
+                self.active_id = self.hot_id;
+                self.focused_id = self.hot_id;
+                self.last_click_id = self.hot_id;
+                self.last_click_pos = self.mouse_pos;
+            } else {
+                self.active_id = .none;
+                self.focused_id = .none;
+            }
+        }
+    }
+
     pub fn beginFrame(
         self: *InputRouter,
         input: *const platform.InputState,
@@ -424,9 +478,31 @@ pub const InputRouter = struct {
         };
     }
 
+    /// Synchronously raises `active_modal_z` on the frame a modal opens so lower-layer
+    /// widgets cannot receive clicks or hover on the opening frame.
+    pub fn notifyModalLayer(self: *InputRouter, z: i16) void {
+        if (z <= self.active_modal_z) return;
+        self.active_modal_z = z;
+        for (self.prev_hits.items) |rec| {
+            if (rec.id == self.hot_id and rec.z_layer < self.active_modal_z) {
+                self.hot_id = .none;
+            }
+            if (rec.id == self.active_id and rec.z_layer < self.active_modal_z) {
+                self.active_id = .none;
+            }
+        }
+    }
+
     pub fn replaceHitRecords(self: *InputRouter, records: []const HitRecord) !void {
         self.prev_hits.clearRetainingCapacity();
         try self.prev_hits.appendSlice(self.gpa, records);
+
+        self.active_modal_z = ZLayer.base;
+        for (records) |rec| {
+            if (rec.flags.is_modal and rec.z_layer > self.active_modal_z) {
+                self.active_modal_z = rec.z_layer;
+            }
+        }
 
         self.focus_candidates.clearRetainingCapacity();
         for (records) |rec| {

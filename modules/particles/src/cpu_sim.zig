@@ -79,6 +79,7 @@ pub const CpuParticleEmitter = struct {
     gpa: Allocator,
     config: types.EmitterConfig,
     particles: []types.GpuParticle,
+    initial_sizes: []f32,
     alive_indices: std.ArrayList(u32) = .empty,
     color_lut: [types.lut_resolution][4]f32 = undefined,
     size_lut: [types.lut_resolution]f32 = undefined,
@@ -90,11 +91,15 @@ pub const CpuParticleEmitter = struct {
     pub fn init(gpa: Allocator, config: types.EmitterConfig, seed: u64) !CpuParticleEmitter {
         const cap = @max(config.max_particles, 1);
         const buf = try gpa.alloc(types.GpuParticle, cap);
+        errdefer gpa.free(buf);
         @memset(buf, .{});
+        const init_sizes = try gpa.alloc(f32, cap);
+        @memset(init_sizes, 1.0);
         var self: CpuParticleEmitter = .{
             .gpa = gpa,
             .config = config,
             .particles = buf,
+            .initial_sizes = init_sizes,
             .rng = std.Random.DefaultPrng.init(seed),
         };
         self.rebuildLuts();
@@ -103,6 +108,7 @@ pub const CpuParticleEmitter = struct {
 
     pub fn deinit(self: *CpuParticleEmitter) void {
         self.alive_indices.deinit(self.gpa);
+        self.gpa.free(self.initial_sizes);
         self.gpa.free(self.particles);
     }
 
@@ -167,8 +173,12 @@ pub const CpuParticleEmitter = struct {
                     const cos_t = cos_max + (1.0 - cos_max) * self.rand01();
                     const sin_t = @sqrt(@max(0.0, 1.0 - cos_t * cos_t));
                     const phi = self.randRange(0.0, std.math.pi * 2.0);
-                    dir = math.Vec3.init(sin_t * @cos(phi), cos_t, sin_t * @sin(phi));
-                    offset = math.Vec3.init(sin_t * @cos(phi) * ext.x, 0.0, sin_t * @sin(phi) * ext.x);
+                    const up_ref = if (@abs(base_dir.y) < 0.99) math.Vec3.unit_y else math.Vec3.unit_x;
+                    const right = up_ref.cross(base_dir).normalize();
+                    const fwd = base_dir.cross(right);
+                    const radial = right.scale(@cos(phi)).add(fwd.scale(@sin(phi)));
+                    dir = base_dir.scale(cos_t).add(radial.scale(sin_t)).normalize();
+                    offset = radial.scale(sin_t * ext.x);
                 },
                 .circle2d => {
                     const a = self.randRange(0.0, std.math.pi * 2.0);
@@ -194,6 +204,7 @@ pub const CpuParticleEmitter = struct {
             const pos = cfg.position.add(offset);
             const vel = dir.scale(speed);
 
+            self.initial_sizes[slot] = size;
             self.particles[slot] = .{
                 .pos_age = .{ pos.x, pos.y, if (cfg.is_2d) 0.0 else pos.z, 0.0 },
                 .vel_life = .{ vel.x, vel.y, if (cfg.is_2d) 0.0 else vel.z, life },
@@ -233,7 +244,7 @@ pub const CpuParticleEmitter = struct {
         const total_frames: f32 = @floatFromInt(@max(cfg.flipbook.total_frames, 1));
         const vortex_axis = if (f.vortex_axis.lengthSq() > 1e-6) f.vortex_axis.normalize() else math.Vec3.unit_y;
 
-        for (self.particles[start..end]) |*p| {
+        for (self.particles[start..end], start..) |*p, idx| {
             const life = p.vel_life[3];
             if (life <= 0.0 or p.pos_age[3] >= life) continue;
             const age = p.pos_age[3] + dt;
@@ -283,7 +294,8 @@ pub const CpuParticleEmitter = struct {
 
             const t_norm = std.math.clamp(age / life, 0.0, 1.0);
             const col = self.sampleColorLut(t_norm);
-            const sz = @max(self.sampleSizeLut(t_norm) * cfg.base_size_scale, 0.001);
+            const base_sz = @max(self.initial_sizes[idx], 0.001);
+            const sz = @max(self.sampleSizeLut(t_norm) * base_sz * cfg.base_size_scale, 0.001);
             const rot = p.size_rot_aux[1] + p.size_rot_aux[2] * dt;
             const frame = if (total_frames > 1.0)
                 @min(@floor(std.math.clamp(t_norm * cfg.flipbook.speed, 0.0, 1.0) * total_frames), total_frames - 1.0)

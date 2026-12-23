@@ -168,8 +168,10 @@ pub fn main(init: std.process.Init) !void {
                         }},
                     });
                     rp2.end();
+                    try app.device.submit(&cmd2);
+                } else {
+                    app.device.cancel(&cmd2);
                 }
-                try app.device.submit(&cmd2);
             }
         }
 

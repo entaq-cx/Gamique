@@ -492,3 +492,54 @@ test "WebGpuDevice sampler validation, OOM rollback, swapchain lifecycle, and re
     try std.testing.expectEqual(@as(i32, 0), g_mock.cmd_buffers);
     try std.testing.expectEqual(@as(i32, 0), g_mock.render_passes);
 }
+
+test "WebGpuDevice validates pipeline limits, compute pass storage handles, and generateMipmaps" {
+    var win = try platform.web.WebWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.backend_webgpu.WebGpuDevice.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    const vs = try dev.createShader(.{ .stage = .vertex, .wgsl = "@vertex fn main() -> @builtin(position) vec4f { return vec4f(0); }" });
+    defer dev.destroyShader(vs);
+    const fs = try dev.createShader(.{ .stage = .fragment, .wgsl = "@fragment fn main() -> @location(0) vec4f { return vec4f(1); }" });
+    defer dev.destroyShader(fs);
+
+    const too_many_vbs: [rhi.max_vertex_buffers + 1]rhi.VertexBufferLayout = @splat(.{ .slot = 0, .stride = 16 });
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .vertex_buffers = &too_many_vbs,
+    }));
+
+    const too_many_attrs: [rhi.max_vertex_attributes + 1]rhi.VertexAttribute = @splat(.{ .location = 0, .buffer_slot = 0, .format = .float4, .offset = 0 });
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .vertex_attributes = &too_many_attrs,
+    }));
+
+    const too_many_targets: [rhi.max_color_targets + 1]rhi.ColorTargetDesc = @splat(.{});
+    try std.testing.expectError(rhi.Error.ResourceCreationFailed, dev.createGraphicsPipeline(.{
+        .vertex_shader = vs,
+        .fragment_shader = fs,
+        .color_targets = &too_many_targets,
+    }));
+
+    var cmd = try dev.beginCommandBuffer();
+    defer dev.cancel(&cmd);
+
+    try std.testing.expectError(rhi.Error.InvalidHandle, dev.generateMipmaps(&cmd, .invalid));
+
+    const bad_st = [_]rhi.StorageTextureRWBinding{.{ .texture = .invalid }};
+    try std.testing.expectError(rhi.Error.InvalidHandle, dev.beginComputePass(&cmd, .{ .storage_textures = &bad_st }));
+
+    const bad_sb = [_]rhi.StorageBufferRWBinding{.{ .buffer = .invalid }};
+    try std.testing.expectError(rhi.Error.InvalidHandle, dev.beginComputePass(&cmd, .{ .storage_buffers = &bad_sb }));
+
+    const too_many_st: [9]rhi.StorageTextureRWBinding = @splat(.{ .texture = .invalid });
+    try std.testing.expectError(rhi.Error.PassFailed, dev.beginComputePass(&cmd, .{ .storage_textures = &too_many_st }));
+
+    const tex = try dev.createTexture(.{ .width = 16, .height = 16, .format = .rgba8_unorm, .usage = .{ .sampler = true } });
+    defer dev.destroyTexture(tex);
+    try dev.generateMipmaps(&cmd, tex);
+}

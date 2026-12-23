@@ -66,6 +66,7 @@ pub const UiShaderBundle = struct {
 pub const DrawCmdKind = enum(u8) {
     rect = 0,
     curve = 1,
+    msdf = 2,
 };
 
 pub const DrawCmd = struct {
@@ -77,22 +78,27 @@ pub const DrawCmd = struct {
     scissor: math.Rect = .{},
     first_instance: u32,
     instance_count: u32,
+    msdf_params: [4]f32 = .{ 0, 0, 0, 0 }, // atlas_w, atlas_h, px_range, outline_width
 };
 
 /// Cached GPU instance slices for static containers marked `flags.cache_draw_commands`.
 pub const CachedDrawSlice = struct {
     hash: u64 = 0,
     theme_version: u32 = 0,
+    atlas_eviction_count: u64 = 0,
     scale_x: f32 = 1.0,
     scale_y: f32 = 1.0,
     rect_bounds: math.Rect = .{},
+    clip_bounds: math.Rect = .{},
     rects: []UiRectInstance = &.{},
     curves: []UiCurveInstance = &.{},
+    msdf_instances: []render2d.GlyphInstance = &.{},
     cmds: []DrawCmd = &.{},
 
     pub fn deinit(self: *CachedDrawSlice, gpa: Allocator) void {
         if (self.rects.len > 0) gpa.free(self.rects);
         if (self.curves.len > 0) gpa.free(self.curves);
+        if (self.msdf_instances.len > 0) gpa.free(self.msdf_instances);
         if (self.cmds.len > 0) gpa.free(self.cmds);
         self.* = .{};
     }
@@ -101,26 +107,34 @@ pub const CachedDrawSlice = struct {
         gpa: Allocator,
         hash: u64,
         theme_version: u32,
+        atlas_eviction_count: u64,
         scale_x: f32,
         scale_y: f32,
         rect_bounds: math.Rect,
+        clip_bounds: math.Rect,
         rects: []const UiRectInstance,
         curves: []const UiCurveInstance,
+        msdf_instances: []const render2d.GlyphInstance,
         cmds: []const DrawCmd,
     ) !CachedDrawSlice {
         const owned_rects: []UiRectInstance = if (rects.len > 0) try gpa.dupe(UiRectInstance, rects) else &.{};
         errdefer if (owned_rects.len > 0) gpa.free(owned_rects);
         const owned_curves: []UiCurveInstance = if (curves.len > 0) try gpa.dupe(UiCurveInstance, curves) else &.{};
         errdefer if (owned_curves.len > 0) gpa.free(owned_curves);
+        const owned_msdf: []render2d.GlyphInstance = if (msdf_instances.len > 0) try gpa.dupe(render2d.GlyphInstance, msdf_instances) else &.{};
+        errdefer if (owned_msdf.len > 0) gpa.free(owned_msdf);
         const owned_cmds: []DrawCmd = if (cmds.len > 0) try gpa.dupe(DrawCmd, cmds) else &.{};
         return .{
             .hash = hash,
             .theme_version = theme_version,
+            .atlas_eviction_count = atlas_eviction_count,
             .scale_x = scale_x,
             .scale_y = scale_y,
             .rect_bounds = rect_bounds,
+            .clip_bounds = clip_bounds,
             .rects = owned_rects,
             .curves = owned_curves,
+            .msdf_instances = owned_msdf,
             .cmds = owned_cmds,
         };
     }
@@ -133,6 +147,7 @@ pub const DrawBatch = struct {
     scissor: math.Rect,
     first_instance: u32,
     instance_count: u32,
+    msdf_params: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 pub const DrawStats = struct {
@@ -148,10 +163,12 @@ pub const DrawList = struct {
     gpa: Allocator,
     rects: std.ArrayList(UiRectInstance) = .empty,
     curves: std.ArrayList(UiCurveInstance) = .empty,
+    msdf_instances: std.ArrayList(render2d.GlyphInstance) = .empty,
     cmds: std.ArrayList(DrawCmd) = .empty,
     batches: std.ArrayList(DrawBatch) = .empty,
     sorted_rects: std.ArrayList(UiRectInstance) = .empty,
     sorted_curves: std.ArrayList(UiCurveInstance) = .empty,
+    sorted_msdf: std.ArrayList(render2d.GlyphInstance) = .empty,
     next_order: u32 = 0,
     cache_hits: u32 = 0,
     merge_barrier: bool = true,
@@ -163,10 +180,12 @@ pub const DrawList = struct {
     pub fn deinit(self: *DrawList) void {
         self.rects.deinit(self.gpa);
         self.curves.deinit(self.gpa);
+        self.msdf_instances.deinit(self.gpa);
         self.cmds.deinit(self.gpa);
         self.batches.deinit(self.gpa);
         self.sorted_rects.deinit(self.gpa);
         self.sorted_curves.deinit(self.gpa);
+        self.sorted_msdf.deinit(self.gpa);
     }
 
     pub fn breakBatch(self: *DrawList) void {
@@ -176,10 +195,12 @@ pub const DrawList = struct {
     pub fn clear(self: *DrawList) void {
         self.rects.clearRetainingCapacity();
         self.curves.clearRetainingCapacity();
+        self.msdf_instances.clearRetainingCapacity();
         self.cmds.clearRetainingCapacity();
         self.batches.clearRetainingCapacity();
         self.sorted_rects.clearRetainingCapacity();
         self.sorted_curves.clearRetainingCapacity();
+        self.sorted_msdf.clearRetainingCapacity();
         self.next_order = 0;
         self.cache_hits = 0;
         self.merge_barrier = true;
@@ -242,16 +263,56 @@ pub const DrawList = struct {
         self.merge_barrier = false;
     }
 
+    pub fn addMsdfCmd(
+        self: *DrawList,
+        z_layer: i16,
+        tex: rhi.TextureHandle,
+        scissor: math.Rect,
+        msdf_params: [4]f32,
+        first_instance: u32,
+        instance_count: u32,
+    ) !void {
+        if (instance_count == 0) return;
+        if (!self.merge_barrier and self.cmds.items.len > 0) {
+            const last = &self.cmds.items[self.cmds.items.len - 1];
+            if (last.kind == .msdf and last.z_layer == z_layer and last.texture.eql(tex) and
+                rectNearlyEql(last.scissor, scissor) and paramsNearlyEql(last.msdf_params, msdf_params) and
+                last.first_instance + last.instance_count == first_instance)
+            {
+                last.instance_count += instance_count;
+                return;
+            }
+        }
+        try self.cmds.append(self.gpa, .{
+            .kind = .msdf,
+            .z_layer = z_layer,
+            .order = self.next_order,
+            .texture = tex,
+            .scissor = scissor,
+            .first_instance = first_instance,
+            .instance_count = instance_count,
+            .msdf_params = msdf_params,
+        });
+        self.next_order += 1;
+        self.merge_barrier = false;
+    }
+
     pub fn replayCached(self: *DrawList, cached: *const CachedDrawSlice, z_layer: i16) !void {
         const rect_base: u32 = @intCast(self.rects.items.len);
         const curve_base: u32 = @intCast(self.curves.items.len);
+        const msdf_base: u32 = @intCast(self.msdf_instances.items.len);
         try self.rects.appendSlice(self.gpa, cached.rects);
         try self.curves.appendSlice(self.gpa, cached.curves);
+        try self.msdf_instances.appendSlice(self.gpa, cached.msdf_instances);
         for (cached.cmds) |cmd| {
             var copy = cmd;
-            copy.z_layer = z_layer;
+            copy.z_layer = z_layer +| cmd.z_layer;
             copy.order = self.next_order;
-            copy.first_instance += if (cmd.kind == .rect) rect_base else curve_base;
+            copy.first_instance += switch (cmd.kind) {
+                .rect => rect_base,
+                .curve => curve_base,
+                .msdf => msdf_base,
+            };
             try self.cmds.append(self.gpa, copy);
             self.next_order += 1;
         }
@@ -339,8 +400,9 @@ pub const DrawList = struct {
         });
     }
 
-    /// Emits a 9-slice scaled texture quad using source border insets in normalized UV `[0..1]`
-    /// (scaled proportionally from logical pixel edges relative to `rect` or explicit tex sizes).
+    /// Emits a 9-slice scaled texture quad. When `tex_size_px` has positive dimensions,
+    /// UV corner insets are derived from `edges_px / tex_size_px`; otherwise falls back to
+    /// quarter-UV slices of `uv_rect`.
     pub fn addNineSlice(
         self: *DrawList,
         z_layer: i16,
@@ -349,6 +411,7 @@ pub const DrawList = struct {
         texture: rhi.TextureHandle,
         uv_rect: [4]f32,
         edges_px: style_mod.Edges,
+        tex_size_px: math.Vec2,
         tint: math.Color,
         nearest: bool,
         opacity: f32,
@@ -359,12 +422,17 @@ pub const DrawList = struct {
         const t = @min(edges_px.top, rect.h * 0.5);
         const b = @min(edges_px.bottom, rect.h * 0.5);
 
+        const uv_w = uv_rect[2] - uv_rect[0];
+        const uv_h = uv_rect[3] - uv_rect[1];
+        const du_l = if (tex_size_px.x > 0.0) std.math.clamp(edges_px.left / tex_size_px.x, 0.0, 0.5) * uv_w else uv_w * 0.25;
+        const du_r = if (tex_size_px.x > 0.0) std.math.clamp(edges_px.right / tex_size_px.x, 0.0, 0.5) * uv_w else uv_w * 0.25;
+        const dv_t = if (tex_size_px.y > 0.0) std.math.clamp(edges_px.top / tex_size_px.y, 0.0, 0.5) * uv_h else uv_h * 0.25;
+        const dv_b = if (tex_size_px.y > 0.0) std.math.clamp(edges_px.bottom / tex_size_px.y, 0.0, 0.5) * uv_h else uv_h * 0.25;
+
         const xs = [4]f32{ rect.x, rect.x + l, rect.x + rect.w - r, rect.x + rect.w };
         const ys = [4]f32{ rect.y, rect.y + t, rect.y + rect.h - b, rect.y + rect.h };
-        const du = (uv_rect[2] - uv_rect[0]) * 0.25;
-        const dv = (uv_rect[3] - uv_rect[1]) * 0.25;
-        const us = [4]f32{ uv_rect[0], uv_rect[0] + du, uv_rect[2] - du, uv_rect[2] };
-        const vs = [4]f32{ uv_rect[1], uv_rect[1] + dv, uv_rect[3] - dv, uv_rect[3] };
+        const us = [4]f32{ uv_rect[0], uv_rect[0] + du_l, uv_rect[2] - du_r, uv_rect[2] };
+        const vs = [4]f32{ uv_rect[1], uv_rect[1] + dv_t, uv_rect[3] - dv_b, uv_rect[3] };
 
         for (0..3) |ry| {
             for (0..3) |rx| {
@@ -490,6 +558,7 @@ pub const DrawList = struct {
         self.batches.clearRetainingCapacity();
         self.sorted_rects.clearRetainingCapacity();
         self.sorted_curves.clearRetainingCapacity();
+        self.sorted_msdf.clearRetainingCapacity();
         if (self.cmds.items.len == 0) return;
 
         std.mem.sort(DrawCmd, self.cmds.items, {}, struct {
@@ -511,6 +580,11 @@ pub const DrawList = struct {
                     try self.sorted_curves.appendSlice(self.gpa, self.curves.items[cmd.first_instance .. cmd.first_instance + cmd.instance_count]);
                     break :blk f;
                 },
+                .msdf => blk: {
+                    const f: u32 = @intCast(self.sorted_msdf.items.len);
+                    try self.sorted_msdf.appendSlice(self.gpa, self.msdf_instances.items[cmd.first_instance .. cmd.first_instance + cmd.instance_count]);
+                    break :blk f;
+                },
             };
 
             if (self.batches.items.len > 0) {
@@ -518,7 +592,8 @@ pub const DrawList = struct {
                 if (last.kind == cmd.kind and
                     last.texture.eql(cmd.texture) and
                     last.nearest_sampler == cmd.nearest_sampler and
-                    rectNearlyEql(last.scissor, cmd.scissor))
+                    rectNearlyEql(last.scissor, cmd.scissor) and
+                    (cmd.kind != .msdf or paramsNearlyEql(last.msdf_params, cmd.msdf_params)))
                 {
                     last.instance_count += cmd.instance_count;
                     continue;
@@ -531,10 +606,15 @@ pub const DrawList = struct {
                 .scissor = cmd.scissor,
                 .first_instance = dst_first,
                 .instance_count = cmd.instance_count,
+                .msdf_params = cmd.msdf_params,
             });
         }
     }
 };
+
+fn paramsNearlyEql(a: [4]f32, b: [4]f32) bool {
+    return @abs(a[0] - b[0]) < 1e-3 and @abs(a[1] - b[1]) < 1e-3 and @abs(a[2] - b[2]) < 1e-3 and @abs(a[3] - b[3]) < 1e-3;
+}
 
 fn rectNearlyEql(a: math.Rect, b: math.Rect) bool {
     return @abs(a.x - b.x) < 0.5 and @abs(a.y - b.y) < 0.5 and @abs(a.w - b.w) < 0.5 and @abs(a.h - b.h) < 0.5;
@@ -695,7 +775,26 @@ pub const UiRenderer = struct {
         const p_rect = try buildRectPipeline(device, rvs, rfs, self.target_color_format, self.target_depth_format, self.target_sample_count);
         errdefer device.destroyGraphicsPipeline(p_rect);
         const p_curve = try buildCurvePipeline(device, cvs, cfs, self.target_color_format, self.target_depth_format, self.target_sample_count);
+        errdefer device.destroyGraphicsPipeline(p_curve);
 
+        var new_msdf: ?render2d.MsdfTextRenderer = null;
+        errdefer if (new_msdf) |*nm| nm.deinit(device);
+        if (bundle.msdf_vert != null and bundle.msdf_frag != null) {
+            const msdf_bundle: render2d.MsdfShaderBundle = .{
+                .vertex = bundle.msdf_vert.?,
+                .fragment = bundle.msdf_frag.?,
+            };
+            if (self.msdf_renderer) |*mr| {
+                try mr.setShaders(device, msdf_bundle);
+            } else {
+                var mr = try render2d.MsdfTextRenderer.init(self.gpa, device, msdf_bundle);
+                errdefer mr.deinit(device);
+                try mr.configureTarget(device, self.target_color_format, self.target_depth_format, self.target_sample_count);
+                new_msdf = mr;
+            }
+        }
+
+        device.waitIdle();
         if (self.pipeline_rect.isValid()) device.destroyGraphicsPipeline(self.pipeline_rect);
         if (self.pipeline_curve.isValid()) device.destroyGraphicsPipeline(self.pipeline_curve);
         if (self.rect_vs.isValid()) device.destroyShader(self.rect_vs);
@@ -709,19 +808,9 @@ pub const UiRenderer = struct {
         self.curve_fs = cfs;
         self.pipeline_rect = p_rect;
         self.pipeline_curve = p_curve;
-
-        if (bundle.msdf_vert != null and bundle.msdf_frag != null) {
-            const msdf_bundle: render2d.MsdfShaderBundle = .{
-                .vertex = bundle.msdf_vert.?,
-                .fragment = bundle.msdf_frag.?,
-            };
-            if (self.msdf_renderer) |*mr| {
-                try mr.setShaders(device, msdf_bundle);
-            } else {
-                var mr = try render2d.MsdfTextRenderer.init(self.gpa, device, msdf_bundle);
-                try mr.configureTarget(device, self.target_color_format, self.target_depth_format, self.target_sample_count);
-                self.msdf_renderer = mr;
-            }
+        if (new_msdf) |nm| {
+            self.msdf_renderer = nm;
+            new_msdf = null;
         }
     }
 
@@ -738,19 +827,27 @@ pub const UiRenderer = struct {
         {
             return;
         }
-        device.waitIdle();
+        var new_p_rect: rhi.PipelineHandle = .invalid;
+        errdefer if (new_p_rect.isValid()) device.destroyGraphicsPipeline(new_p_rect);
         if (self.rect_vs.isValid() and self.rect_fs.isValid()) {
-            const p_rect = try buildRectPipeline(device, self.rect_vs, self.rect_fs, color_format, depth_format, sample_count);
-            if (self.pipeline_rect.isValid()) device.destroyGraphicsPipeline(self.pipeline_rect);
-            self.pipeline_rect = p_rect;
+            new_p_rect = try buildRectPipeline(device, self.rect_vs, self.rect_fs, color_format, depth_format, sample_count);
         }
+        var new_p_curve: rhi.PipelineHandle = .invalid;
+        errdefer if (new_p_curve.isValid()) device.destroyGraphicsPipeline(new_p_curve);
         if (self.curve_vs.isValid() and self.curve_fs.isValid()) {
-            const p_curve = try buildCurvePipeline(device, self.curve_vs, self.curve_fs, color_format, depth_format, sample_count);
-            if (self.pipeline_curve.isValid()) device.destroyGraphicsPipeline(self.pipeline_curve);
-            self.pipeline_curve = p_curve;
+            new_p_curve = try buildCurvePipeline(device, self.curve_vs, self.curve_fs, color_format, depth_format, sample_count);
         }
         if (self.msdf_renderer) |*mr| {
             try mr.configureTarget(device, color_format, depth_format, sample_count);
+        }
+        device.waitIdle();
+        if (new_p_rect.isValid()) {
+            if (self.pipeline_rect.isValid()) device.destroyGraphicsPipeline(self.pipeline_rect);
+            self.pipeline_rect = new_p_rect;
+        }
+        if (new_p_curve.isValid()) {
+            if (self.pipeline_curve.isValid()) device.destroyGraphicsPipeline(self.pipeline_curve);
+            self.pipeline_curve = new_p_curve;
         }
         self.target_color_format = color_format;
         self.target_depth_format = depth_format;
@@ -821,7 +918,11 @@ pub const UiRenderer = struct {
             );
         }
         if (self.msdf_renderer) |*mr| {
-            try mr.upload(device, copy_pass);
+            if (draw_list.sorted_msdf.items.len > 0) {
+                try mr.uploadExternalInstances(device, copy_pass, draw_list.sorted_msdf.items);
+            } else {
+                try mr.upload(device, copy_pass);
+            }
         }
     }
 
@@ -846,13 +947,39 @@ pub const UiRenderer = struct {
         for (draw_list.batches.items) |batch| {
             if (batch.instance_count == 0) continue;
 
-            // Clamp scissor rectangle to viewport bounds and skip empty batches
-            const sx0: i32 = @intFromFloat(@max(0.0, @floor(batch.scissor.x)));
-            const sy0: i32 = @intFromFloat(@max(0.0, @floor(batch.scissor.y)));
-            const sx1: i32 = @intFromFloat(@min(fw, @ceil(batch.scissor.x + batch.scissor.w)));
-            const sy1: i32 = @intFromFloat(@min(fh, @ceil(batch.scissor.y + batch.scissor.h)));
+            // Clamp scissor rectangle safely to [0, viewport] on both sides and skip non-finite/empty batches
+            if (!std.math.isFinite(batch.scissor.x) or !std.math.isFinite(batch.scissor.y) or
+                !std.math.isFinite(batch.scissor.w) or !std.math.isFinite(batch.scissor.h)) continue;
+            const fx0 = std.math.clamp(@floor(batch.scissor.x), 0.0, fw);
+            const fy0 = std.math.clamp(@floor(batch.scissor.y), 0.0, fh);
+            const fx1 = std.math.clamp(@ceil(batch.scissor.x + batch.scissor.w), 0.0, fw);
+            const fy1 = std.math.clamp(@ceil(batch.scissor.y + batch.scissor.h), 0.0, fh);
+            const sx0: i32 = @intFromFloat(fx0);
+            const sy0: i32 = @intFromFloat(fy0);
+            const sx1: i32 = @intFromFloat(fx1);
+            const sy1: i32 = @intFromFloat(fy1);
             if (sx1 <= sx0 or sy1 <= sy0) continue;
             pass.setScissor(.{ .x = sx0, .y = sy0, .width = sx1 - sx0, .height = sy1 - sy0 });
+
+            if (batch.kind == .msdf) {
+                if (self.msdf_renderer) |*mr| {
+                    const bind_msdf = (active_kind == null or active_kind.? != .msdf);
+                    mr.renderExternalBatch(
+                        pass,
+                        vu.view_proj,
+                        batch.texture,
+                        batch.msdf_params[0],
+                        batch.msdf_params[1],
+                        batch.msdf_params[2],
+                        batch.msdf_params[3],
+                        batch.first_instance,
+                        batch.instance_count,
+                        bind_msdf,
+                    );
+                    active_kind = .msdf;
+                }
+                continue;
+            }
 
             if (active_kind == null or active_kind.? != batch.kind) {
                 switch (batch.kind) {
@@ -874,6 +1001,7 @@ pub const UiRenderer = struct {
                         };
                         pass.bindVertexBuffers(0, &bindings);
                     },
+                    .msdf => unreachable,
                 }
                 pass.bindIndexBuffer(.{ .buffer = self.quad_ib, .offset = 0 }, .u16);
                 pass.pushVertexUniform(0, std.mem.asBytes(&vu));
@@ -886,12 +1014,6 @@ pub const UiRenderer = struct {
                 pass.bindFragmentSamplers(0, &.{.{ .texture = tex, .sampler = smp }});
             }
             pass.drawIndexed(6, batch.instance_count, 0, 0, batch.first_instance);
-        }
-
-        // Reset scissor to full viewport before optional MSDF pass
-        pass.setScissor(.{ .x = 0, .y = 0, .width = @intCast(viewport_w), .height = @intCast(viewport_h) });
-        if (self.msdf_renderer) |*mr| {
-            mr.render(pass, vu.view_proj, viewport_w, viewport_h);
         }
     }
 };
@@ -975,7 +1097,7 @@ test "DrawList sorts by Z-layer, merges compatible batches, emits 9-slice & Bezi
     try std.testing.expectEqual(@as(u32, 1), dl.batches.items[2].instance_count);
 
     // Dirty paint cache replay
-    var cached = try CachedDrawSlice.cloneFrom(gpa, 123, 1, 1.0, 1.0, clip, dl.rects.items, dl.curves.items, dl.cmds.items);
+    var cached = try CachedDrawSlice.cloneFrom(gpa, 123, 1, 0, 1.0, 1.0, clip, clip, dl.rects.items, dl.curves.items, dl.msdf_instances.items, dl.cmds.items);
     defer cached.deinit(gpa);
     dl.clear();
     try dl.replayCached(&cached, style_mod.ZLayer.base);

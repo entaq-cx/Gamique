@@ -305,26 +305,33 @@ pub const AssetDatabase = struct {
         errdefer self.gpa.free(norm);
 
         if (self.by_uuid.get(meta.uuid)) |idx| {
+            try self.by_path.ensureUnusedCapacity(self.gpa, 1);
+            if (meta.source_hash != 0) try self.by_hash.ensureUnusedCapacity(self.gpa, 1);
             const rec = &self.records.items[idx];
             _ = self.by_path.remove(rec.path);
             self.gpa.free(rec.path);
             rec.path = norm;
             rec.meta.deinit(self.gpa);
             rec.meta = meta;
-            try self.by_path.put(self.gpa, rec.path, idx);
-            if (meta.source_hash != 0) try self.by_hash.put(self.gpa, meta.source_hash, meta.uuid);
+            self.by_path.putAssumeCapacity(rec.path, idx);
+            if (meta.source_hash != 0) self.by_hash.putAssumeCapacity(meta.source_hash, meta.uuid);
             return meta.uuid;
         }
 
+        try self.records.ensureUnusedCapacity(self.gpa, 1);
+        try self.by_uuid.ensureUnusedCapacity(self.gpa, 1);
+        try self.by_path.ensureUnusedCapacity(self.gpa, 1);
+        if (meta.source_hash != 0) try self.by_hash.ensureUnusedCapacity(self.gpa, 1);
+
         const idx = self.records.items.len;
-        try self.records.append(self.gpa, .{
+        self.records.appendAssumeCapacity(.{
             .uuid = meta.uuid,
             .path = norm,
             .meta = meta,
         });
-        try self.by_uuid.put(self.gpa, meta.uuid, idx);
-        try self.by_path.put(self.gpa, self.records.items[idx].path, idx);
-        if (meta.source_hash != 0) try self.by_hash.put(self.gpa, meta.source_hash, meta.uuid);
+        self.by_uuid.putAssumeCapacity(meta.uuid, idx);
+        self.by_path.putAssumeCapacity(self.records.items[idx].path, idx);
+        if (meta.source_hash != 0) self.by_hash.putAssumeCapacity(meta.source_hash, meta.uuid);
         return meta.uuid;
     }
 
@@ -337,58 +344,90 @@ pub const AssetDatabase = struct {
         const norm_new = try normalizePathAlloc(self.gpa, new_path);
         errdefer self.gpa.free(norm_new);
 
+        try self.by_path.ensureUnusedCapacity(self.gpa, 1);
         _ = self.by_path.remove(self.records.items[idx].path);
         self.gpa.free(self.records.items[idx].path);
         self.records.items[idx].path = norm_new;
-        try self.by_path.put(self.gpa, self.records.items[idx].path, idx);
+        self.by_path.putAssumeCapacity(self.records.items[idx].path, idx);
         return true;
     }
 
-    /// Scans `root_dir`, loading existing `.gmeta` sidecars or generating new ones.
-    /// If a file lacks a `.gmeta` sidecar but matches a previously known content hash,
-    /// its `AssetUuid` is preserved automatically!
+    /// Scans `root_dir` recursively (supporting both relative and absolute paths), loading
+    /// existing `.gmeta` sidecars or generating new ones. If a file lacks a `.gmeta` sidecar
+    /// but matches a previously known content hash, its `AssetUuid` is preserved automatically!
     pub fn scanDirectory(self: *AssetDatabase, io: core.Io, root_dir: []const u8) !usize {
-        var dir = try std.Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
-        defer dir.close(io);
+        const ScanFrame = struct {
+            path: []u8,
+            depth: u32,
+        };
+        const max_depth: u32 = 32;
+
+        var stack: std.ArrayList(ScanFrame) = .empty;
+        defer {
+            for (stack.items) |f| self.gpa.free(f.path);
+            stack.deinit(self.gpa);
+        }
+
+        const root_copy = try self.gpa.dupe(u8, root_dir);
+        errdefer self.gpa.free(root_copy);
+        try stack.append(self.gpa, .{ .path = root_copy, .depth = 0 });
 
         var discovered: usize = 0;
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            if (entry.kind != .file) continue;
-            if (std.mem.endsWith(u8, entry.name, ".gmeta")) continue;
+        while (stack.pop()) |frame| {
+            defer self.gpa.free(frame.path);
 
-            const full_path = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ root_dir, entry.name });
-            defer self.gpa.free(full_path);
-            const meta_path = try std.fmt.allocPrint(self.gpa, "{s}.gmeta", .{full_path});
-            defer self.gpa.free(meta_path);
+            var dir = if (std.fs.path.isAbsolute(frame.path))
+                try std.Io.Dir.openDirAbsolute(io, frame.path, .{ .iterate = true })
+            else
+                try std.Io.Dir.cwd().openDir(io, frame.path, .{ .iterate = true });
+            defer dir.close(io);
 
-            const content = core.compat.readFileAlloc(io, self.gpa, full_path, 64 * 1024 * 1024) catch continue;
-            defer self.gpa.free(content);
-            const content_hash = std.hash.XxHash64.hash(0, content);
-
-            if (core.compat.readFileAlloc(io, self.gpa, meta_path, 64 * 1024)) |meta_txt| {
-                defer self.gpa.free(meta_txt);
-                if (AssetMeta.parse(self.gpa, meta_txt)) |parsed_const| {
-                    var parsed = parsed_const;
-                    parsed.source_hash = content_hash;
-                    _ = try self.registerOrUpdate(full_path, parsed);
-                    discovered += 1;
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| {
+                if (entry.kind == .directory) {
+                    if (frame.depth >= max_depth) continue;
+                    const sub_path = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ frame.path, entry.name });
+                    errdefer self.gpa.free(sub_path);
+                    try stack.append(self.gpa, .{ .path = sub_path, .depth = frame.depth + 1 });
                     continue;
-                } else |_| {}
-            } else |_| {}
+                }
+                if (entry.kind != .file) continue;
+                if (std.mem.endsWith(u8, entry.name, ".gmeta")) continue;
 
-            // Generate sidecar (preserving UUID if content hash matched a moved asset)
-            const uuid = self.by_hash.get(content_hash) orelse AssetUuid.fromPathHash(full_path);
-            const meta: AssetMeta = .{
-                .uuid = uuid,
-                .importer = ImporterKind.inferFromPath(full_path),
-                .source_hash = content_hash,
-            };
-            const txt = try meta.serialize(self.gpa);
-            defer self.gpa.free(txt);
-            try core.compat.writeFileAll(io, meta_path, txt);
-            _ = try self.registerOrUpdate(full_path, meta);
-            discovered += 1;
+                const full_path = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ frame.path, entry.name });
+                defer self.gpa.free(full_path);
+                const meta_path = try std.fmt.allocPrint(self.gpa, "{s}.gmeta", .{full_path});
+                defer self.gpa.free(meta_path);
+
+                const content = core.compat.readFileAlloc(io, self.gpa, full_path, 64 * 1024 * 1024) catch continue;
+                defer self.gpa.free(content);
+                const content_hash = std.hash.XxHash64.hash(0, content);
+
+                if (core.compat.readFileAlloc(io, self.gpa, meta_path, 64 * 1024)) |meta_txt| {
+                    defer self.gpa.free(meta_txt);
+                    if (AssetMeta.parse(self.gpa, meta_txt)) |parsed_const| {
+                        var parsed = parsed_const;
+                        errdefer parsed.deinit(self.gpa);
+                        parsed.source_hash = content_hash;
+                        _ = try self.registerOrUpdate(full_path, parsed);
+                        discovered += 1;
+                        continue;
+                    } else |_| {}
+                } else |_| {}
+
+                // Generate sidecar (preserving UUID if content hash matched a moved asset)
+                const uuid = self.by_hash.get(content_hash) orelse AssetUuid.fromPathHash(full_path);
+                const meta: AssetMeta = .{
+                    .uuid = uuid,
+                    .importer = ImporterKind.inferFromPath(full_path),
+                    .source_hash = content_hash,
+                };
+                const txt = try meta.serialize(self.gpa);
+                defer self.gpa.free(txt);
+                try core.compat.writeFileAll(io, meta_path, txt);
+                _ = try self.registerOrUpdate(full_path, meta);
+                discovered += 1;
+            }
         }
         return discovered;
     }

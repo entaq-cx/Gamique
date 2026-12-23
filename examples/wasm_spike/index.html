@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gamique 0.0.7-dev — WebGPU + WASM Spike</title>
+  <title>Gamique 0.0.9-dev — WebGPU + WASM Spike</title>
   <style>
     html, body { margin: 0; height: 100%; background: #0c1018; color: #e2e8f0; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; }
     canvas { width: min(90vw, 900px); height: min(75vh, 640px); border: 1px solid #263248; border-radius: 8px; background: #080b12; }
@@ -147,7 +147,7 @@
       device.queue.submit([enc.finish()]);
 
       if (accum >= 0.5) {
-        hud.textContent = `Gamique 0.0.7-dev WebGPU+WASM | Entities: ${entityCount} | FPS: ${(frames / accum).toFixed(0)}`;
+        hud.textContent = `Gamique 0.0.9-dev WebGPU+WASM | Entities: ${entityCount} | FPS: ${(frames / accum).toFixed(0)}`;
         frames = 0;
         accum = 0;
       }

@@ -55,12 +55,21 @@ pub const RibbonTrail = struct {
 
     pub fn emit(self: *RibbonTrail, pos: math.Vec3, width_scale: f32) !void {
         const p = if (self.config.is_2d) math.Vec3.init(pos.x, pos.y, 0.0) else pos;
-        if (self.points.items.len > 0) {
-            const last = &self.points.items[self.points.items.len - 1];
-            if (p.sub(last.position).length() < self.config.min_vertex_distance) {
-                last.position = p;
-                last.age = 0.0;
-                last.width_scale = width_scale;
+        const len = self.points.items.len;
+        if (len == 1) {
+            if (p.sub(self.points.items[0].position).lengthSq() < 1e-10) {
+                self.points.items[0].age = 0.0;
+                self.points.items[0].width_scale = width_scale;
+                return;
+            }
+        } else if (len >= 2) {
+            // Measure against previous committed anchor so slow movement accumulates properly.
+            const anchor = self.points.items[len - 2];
+            if (p.sub(anchor.position).length() < self.config.min_vertex_distance) {
+                const head = &self.points.items[len - 1];
+                head.position = p;
+                head.age = 0.0;
+                head.width_scale = width_scale;
                 return;
             }
         }
@@ -92,6 +101,7 @@ pub const RibbonTrail = struct {
     /// Builds a camera-facing triangle-list mesh into caller-owned `out_verts` and `out_indices`.
     pub fn buildMesh(
         self: *const RibbonTrail,
+        gpa: Allocator,
         cam_pos: math.Vec3,
         out_verts: *std.ArrayList(RibbonVertex),
         out_indices: *std.ArrayList(u32),
@@ -130,12 +140,12 @@ pub const RibbonTrail = struct {
 
             const p_l = pt.position.sub(side.scale(half_w));
             const p_r = pt.position.add(side.scale(half_w));
-            try out_verts.append(self.gpa, .{ .position = .{ p_l.x, p_l.y, p_l.z }, .uv = .{ u, 0.0 }, .color = col_arr });
-            try out_verts.append(self.gpa, .{ .position = .{ p_r.x, p_r.y, p_r.z }, .uv = .{ u, 1.0 }, .color = col_arr });
+            try out_verts.append(gpa, .{ .position = .{ p_l.x, p_l.y, p_l.z }, .uv = .{ u, 0.0 }, .color = col_arr });
+            try out_verts.append(gpa, .{ .position = .{ p_r.x, p_r.y, p_r.z }, .uv = .{ u, 1.0 }, .color = col_arr });
 
             if (i + 1 < pts.len) {
                 const v0 = base_v + @as(u32, @intCast(i * 2));
-                try out_indices.appendSlice(self.gpa, &.{ v0, v0 + 1, v0 + 2, v0 + 1, v0 + 3, v0 + 2 });
+                try out_indices.appendSlice(gpa, &.{ v0, v0 + 1, v0 + 2, v0 + 1, v0 + 3, v0 + 2 });
             }
         }
     }

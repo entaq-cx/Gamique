@@ -64,9 +64,11 @@ pub const TextureAsset = struct {
     format: PixelFormat,
     layer_count: u32 = 1,
     face_count: u32 = 1,
-    mips: []MipLevelData, // [mip_level * layer_count * face_count + ...]
+    mip_levels: u32 = 0,
+    mips: []MipLevelData, // [mip_level * layer_count * face_count + ...] or [mip_level] for KTX2
 
     pub fn mipCount(self: *const TextureAsset) usize {
+        if (self.mip_levels > 0) return self.mip_levels;
         const div = @max(@as(usize, self.layer_count) * @as(usize, self.face_count), 1);
         return self.mips.len / div;
     }
@@ -162,9 +164,16 @@ pub fn encodeHdr(gpa: Allocator, width: u32, height: u32, rgba_f32: []const f32)
 
     const px_count = @as(usize, width) * @as(usize, height);
     for (0..px_count) |i| {
-        const r = @max(rgba_f32[i * 4 + 0], 0.0);
-        const g = @max(rgba_f32[i * 4 + 1], 0.0);
-        const b = @max(rgba_f32[i * 4 + 2], 0.0);
+        const sanitize = struct {
+            fn f(val: f32) f32 {
+                if (std.math.isNan(val) or val <= 0.0) return 0.0;
+                if (!std.math.isFinite(val)) return std.math.floatMax(f32);
+                return val;
+            }
+        }.f;
+        const r = sanitize(rgba_f32[i * 4 + 0]);
+        const g = sanitize(rgba_f32[i * 4 + 1]);
+        const b = sanitize(rgba_f32[i * 4 + 2]);
         const v = @max(r, @max(g, b));
         if (v < 1e-32) {
             try out.appendSlice(gpa, &.{ 0, 0, 0, 0 });
@@ -214,7 +223,6 @@ pub fn decodeHdr(gpa: Allocator, bytes: []const u8) !TextureAsset {
     const rgba_len = std.math.mul(usize, @as(usize, width) * @as(usize, height), 16) catch return error.InvalidHdrDimensions;
     const out_bytes = try gpa.alloc(u8, rgba_len);
     errdefer gpa.free(out_bytes);
-    const out_f32: [*]f32 = @ptrCast(@alignCast(out_bytes.ptr));
 
     const scanline = try gpa.alloc(u8, @as(usize, width) * 4);
     defer gpa.free(scanline);
@@ -254,31 +262,56 @@ pub fn decodeHdr(gpa: Allocator, bytes: []const u8) !TextureAsset {
                 }
             }
         } else {
-            const raw_len = @as(usize, width) * 4;
-            if (pos + raw_len > bytes.len) return error.TruncatedHdrData;
-            @memcpy(scanline, bytes[pos .. pos + raw_len]);
-            pos += raw_len;
+            // Uncompressed RGBE or old-style Radiance RLE (marker r=1, g=1, b=1)
+            var x: usize = 0;
+            var rshift: u5 = 0;
+            while (x < width) {
+                if (pos + 4 > bytes.len) return error.TruncatedHdrData;
+                const cr = bytes[pos + 0];
+                const cg = bytes[pos + 1];
+                const cb = bytes[pos + 2];
+                const ce = bytes[pos + 3];
+                pos += 4;
+                if (cr == 1 and cg == 1 and cb == 1) {
+                    if (x == 0 or rshift >= 24) return error.InvalidHdrData;
+                    const count = @as(usize, ce) << rshift;
+                    if (count == 0 or x + count > width) return error.InvalidHdrData;
+                    const prev = scanline[(x - 1) * 4 ..][0..4];
+                    for (0..count) |ri| {
+                        @memcpy(scanline[(x + ri) * 4 ..][0..4], prev);
+                    }
+                    x += count;
+                    rshift += 8;
+                } else {
+                    scanline[x * 4 + 0] = cr;
+                    scanline[x * 4 + 1] = cg;
+                    scanline[x * 4 + 2] = cb;
+                    scanline[x * 4 + 3] = ce;
+                    x += 1;
+                    rshift = 0;
+                }
+            }
         }
 
-        const row_base = y * @as(usize, width) * 4;
+        const row_base = y * @as(usize, width) * 16;
         for (0..width) |x| {
             const r = scanline[x * 4 + 0];
             const g = scanline[x * 4 + 1];
             const b = scanline[x * 4 + 2];
             const e = scanline[x * 4 + 3];
-            const di = row_base + x * 4;
+            var px: [4]f32 = undefined;
             if (e == 0) {
-                out_f32[di + 0] = 0.0;
-                out_f32[di + 1] = 0.0;
-                out_f32[di + 2] = 0.0;
-                out_f32[di + 3] = 1.0;
+                px = .{ 0.0, 0.0, 0.0, 1.0 };
             } else {
                 const scale = std.math.ldexp(@as(f32, 1.0), @as(i32, e) - (128 + 8));
-                out_f32[di + 0] = @as(f32, @floatFromInt(r)) * scale;
-                out_f32[di + 1] = @as(f32, @floatFromInt(g)) * scale;
-                out_f32[di + 2] = @as(f32, @floatFromInt(b)) * scale;
-                out_f32[di + 3] = 1.0;
+                px = .{
+                    @as(f32, @floatFromInt(r)) * scale,
+                    @as(f32, @floatFromInt(g)) * scale,
+                    @as(f32, @floatFromInt(b)) * scale,
+                    1.0,
+                };
             }
+            @memcpy(out_bytes[row_base + x * 16 ..][0..16], std.mem.asBytes(&px));
         }
     }
 
@@ -288,6 +321,7 @@ pub fn decodeHdr(gpa: Allocator, bytes: []const u8) !TextureAsset {
         .width = width,
         .height = height,
         .format = .rgba32_float,
+        .mip_levels = 1,
         .mips = mips,
     };
 }
@@ -382,9 +416,13 @@ pub fn decodeKtx2(gpa: Allocator, bytes: []const u8) !TextureAsset {
     const level_count = @max(std.mem.readInt(u32, bytes[40..44], .little), 1);
     const scheme = std.mem.readInt(u32, bytes[44..48], .little); // 0=none, 3=zlib
 
-    if (width == 0 or height == 0) return error.InvalidKtx2;
-    if (80 + @as(usize, level_count) * 24 > bytes.len) return error.InvalidKtx2;
+    if (width == 0 or height == 0 or width > 16384 or height > 16384) return error.InvalidKtx2;
+    if (level_count > 32 or layer_count > 2048 or (face_count != 1 and face_count != 6)) return error.InvalidKtx2;
+    const index_bytes = std.math.mul(usize, level_count, 24) catch return error.InvalidKtx2;
+    const index_end = std.math.add(usize, 80, index_bytes) catch return error.InvalidKtx2;
+    if (index_end > bytes.len) return error.InvalidKtx2;
 
+    const max_ktx2_level_bytes: usize = 256 * 1024 * 1024;
     const mips = try gpa.alloc(MipLevelData, level_count);
     var filled: usize = 0;
     errdefer {
@@ -397,12 +435,31 @@ pub fn decodeKtx2(gpa: Allocator, bytes: []const u8) !TextureAsset {
         const byte_offset = std.math.cast(usize, std.mem.readInt(u64, bytes[idx_off + 0 ..][0..8], .little)) orelse return error.InvalidKtx2;
         const byte_length = std.math.cast(usize, std.mem.readInt(u64, bytes[idx_off + 8 ..][0..8], .little)) orelse return error.InvalidKtx2;
         const uncomp_len = std.math.cast(usize, std.mem.readInt(u64, bytes[idx_off + 16 ..][0..8], .little)) orelse return error.InvalidKtx2;
-        if (byte_offset + byte_length > bytes.len) return error.InvalidKtx2;
+        const byte_end = std.math.add(usize, byte_offset, byte_length) catch return error.InvalidKtx2;
+        if (byte_end > bytes.len) return error.InvalidKtx2;
 
-        const src = bytes[byte_offset .. byte_offset + byte_length];
+        const shift: u5 = @intCast(@min(li, 31));
+        const mip_w = @max(1, width >> shift);
+        const mip_h = @max(1, height >> shift);
+        const bw = format.blockWidth();
+        const bh = format.blockHeight();
+        const blocks_x: usize = (@as(usize, mip_w) + bw - 1) / bw;
+        const blocks_y: usize = (@as(usize, mip_h) + bh - 1) / bh;
+        const level_px_bytes = std.math.mul(usize, blocks_x, blocks_y) catch return error.InvalidKtx2;
+        const level_face_bytes = std.math.mul(usize, level_px_bytes, format.bytesPerBlockOrPixel()) catch return error.InvalidKtx2;
+        const layer_face_count = std.math.mul(usize, layer_count, face_count) catch return error.InvalidKtx2;
+        const expected_uncomp = std.math.mul(usize, level_face_bytes, layer_face_count) catch return error.InvalidKtx2;
+
+        const src = bytes[byte_offset..byte_end];
         const decoded: []u8 = switch (scheme) {
-            0 => try gpa.dupe(u8, src),
+            0 => blk: {
+                if (byte_length > max_ktx2_level_bytes) return error.InvalidKtx2;
+                break :blk try gpa.dupe(u8, src);
+            },
             3 => blk: {
+                if (uncomp_len == 0 or uncomp_len > max_ktx2_level_bytes or uncomp_len > expected_uncomp) {
+                    return error.InvalidKtx2;
+                }
                 const win = try gpa.alloc(u8, std.compress.flate.max_window_len);
                 defer gpa.free(win);
                 var reader = std.Io.Reader.fixed(src);
@@ -415,10 +472,9 @@ pub fn decodeKtx2(gpa: Allocator, bytes: []const u8) !TextureAsset {
             else => return error.UnsupportedKtx2Supercompression,
         };
 
-        const shift: u5 = @intCast(@min(li, 31));
         mips[li] = .{
-            .width = @max(1, width >> shift),
-            .height = @max(1, height >> shift),
+            .width = mip_w,
+            .height = mip_h,
             .data = decoded,
         };
         filled += 1;
@@ -430,6 +486,7 @@ pub fn decodeKtx2(gpa: Allocator, bytes: []const u8) !TextureAsset {
         .format = format,
         .layer_count = layer_count,
         .face_count = face_count,
+        .mip_levels = level_count,
         .mips = mips,
     };
 }
@@ -648,10 +705,23 @@ pub fn decodeJpeg(gpa: Allocator, bytes: []const u8) !TextureAsset {
                 if (seg.len < 6 + @as(usize, comp_count) * 3) return error.InvalidJpeg;
                 for (0..comp_count) |ci| {
                     const o = 6 + ci * 3;
+                    const h = seg[o + 1] >> 4;
+                    const v = seg[o + 1] & 0x0F;
+                    if (h == 0 or v == 0) return error.InvalidJpeg;
                     comps[ci].id = seg[o];
-                    comps[ci].h = @max(seg[o + 1] >> 4, 1);
-                    comps[ci].v = @max(seg[o + 1] & 0x0F, 1);
+                    comps[ci].h = h;
+                    comps[ci].v = v;
                     comps[ci].tq = seg[o + 2] & 3;
+                }
+                if (comp_count == 1) {
+                    if (comps[0].h > 2 or comps[0].v > 2) return error.UnsupportedJpeg;
+                } else {
+                    if (comps[0].h > 2 or comps[0].v > 2 or
+                        comps[1].h != 1 or comps[1].v != 1 or
+                        comps[2].h != 1 or comps[2].v != 1)
+                    {
+                        return error.UnsupportedJpeg;
+                    }
                 }
             },
             0xC4 => { // DHT
@@ -701,7 +771,7 @@ pub fn decodeJpeg(gpa: Allocator, bytes: []const u8) !TextureAsset {
     }
 
     const scan_start = sos_data_start orelse return error.InvalidJpeg;
-    if (width == 0 or height == 0) return error.InvalidJpeg;
+    if (width == 0 or height == 0 or width > 16384 or height > 16384) return error.InvalidJpeg;
 
     var max_h: u32 = 1;
     var max_v: u32 = 1;
@@ -715,7 +785,9 @@ pub fn decodeJpeg(gpa: Allocator, bytes: []const u8) !TextureAsset {
     const mcus_x = (width + mcu_w - 1) / mcu_w;
     const mcus_y = (height + mcu_h - 1) / mcu_h;
 
-    const rgba = try gpa.alloc(u8, @as(usize, width) * @as(usize, height) * 4);
+    const px_count = std.math.mul(usize, width, height) catch return error.InvalidJpeg;
+    const rgba_len = std.math.mul(usize, px_count, 4) catch return error.InvalidJpeg;
+    const rgba = try gpa.alloc(u8, rgba_len);
     errdefer gpa.free(rgba);
     @memset(rgba, 255);
 
@@ -745,7 +817,7 @@ pub fn decodeJpeg(gpa: Allocator, bytes: []const u8) !TextureAsset {
                         var coeffs: [64]f32 = @splat(0.0);
                         const dc_cat = try br.decodeHuff(d_ht);
                         const dc_diff = try br.receiveExtend(@intCast(dc_cat & 0x0F));
-                        comp.dc_pred += dc_diff;
+                        comp.dc_pred +%= dc_diff;
                         coeffs[0] = @as(f32, @floatFromInt(comp.dc_pred)) * q[0];
 
                         var k: usize = 1;
@@ -820,6 +892,7 @@ pub fn decodeJpeg(gpa: Allocator, bytes: []const u8) !TextureAsset {
         .width = width,
         .height = height,
         .format = .rgba8_srgb,
+        .mip_levels = 1,
         .mips = mips,
     };
 }
@@ -923,28 +996,43 @@ pub fn decodePngAsset(gpa: Allocator, bytes: []const u8) !TextureAsset {
     var height: u32 = 0;
     var bit_depth: u8 = 0;
     var color_type: u8 = 0;
+    var saw_ihdr = false;
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(gpa);
 
     while (pos + 12 <= bytes.len) {
         const len = std.mem.readInt(u32, bytes[pos..][0..4], .big);
         const ctype = bytes[pos + 4 .. pos + 8];
-        if (pos + 12 + len > bytes.len) return error.InvalidPng;
+        const chunk_end = std.math.add(usize, pos + 12, len) catch return error.InvalidPng;
+        if (chunk_end > bytes.len) return error.InvalidPng;
         const cdata = bytes[pos + 8 .. pos + 8 + len];
-        pos += 12 + len;
+        pos = chunk_end;
 
-        if (std.mem.eql(u8, ctype, "IHDR") and len >= 13) {
+        if (std.mem.eql(u8, ctype, "IHDR")) {
+            if (len != 13) return error.InvalidPng;
             width = std.mem.readInt(u32, cdata[0..4], .big);
             height = std.mem.readInt(u32, cdata[4..8], .big);
             bit_depth = cdata[8];
             color_type = cdata[9];
-            if (width == 0 or height == 0 or bit_depth != 8) return error.UnsupportedPng;
+            const comp_method = cdata[10];
+            const filter_method = cdata[11];
+            const interlace_method = cdata[12];
+            if (width == 0 or height == 0 or width > 16384 or height > 16384 or bit_depth != 8) {
+                return error.UnsupportedPng;
+            }
+            if (comp_method != 0 or filter_method != 0 or interlace_method != 0) {
+                return error.UnsupportedPng;
+            }
+            saw_ihdr = true;
         } else if (std.mem.eql(u8, ctype, "IDAT")) {
+            if (!saw_ihdr) return error.InvalidPng;
             try idat.appendSlice(gpa, cdata);
         } else if (std.mem.eql(u8, ctype, "IEND")) {
             break;
         }
     }
+
+    if (!saw_ihdr or width == 0 or height == 0) return error.InvalidPng;
 
     const bpp: usize = switch (color_type) {
         0 => 1,
@@ -953,8 +1041,17 @@ pub fn decodePngAsset(gpa: Allocator, bytes: []const u8) !TextureAsset {
         6 => 4,
         else => return error.UnsupportedPng,
     };
-    const stride = @as(usize, width) * bpp;
-    const raw_len = @as(usize, height) * (1 + stride);
+    const max_png_bytes: usize = 256 * 1024 * 1024;
+    const stride = std.math.mul(usize, width, bpp) catch return error.InvalidPng;
+    const row_bytes = std.math.add(usize, 1, stride) catch return error.InvalidPng;
+    const raw_len = std.math.mul(usize, height, row_bytes) catch return error.InvalidPng;
+    const recon_len = std.math.mul(usize, height, stride) catch return error.InvalidPng;
+    const px_count = std.math.mul(usize, width, height) catch return error.InvalidPng;
+    const rgba_len = std.math.mul(usize, px_count, 4) catch return error.InvalidPng;
+    if (raw_len > max_png_bytes or recon_len > max_png_bytes or rgba_len > max_png_bytes) {
+        return error.UnsupportedPng;
+    }
+
     const win = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(win);
     var reader = std.Io.Reader.fixed(idat.items);
@@ -963,12 +1060,12 @@ pub fn decodePngAsset(gpa: Allocator, bytes: []const u8) !TextureAsset {
     defer gpa.free(raw);
     decomp.reader.readSliceAll(raw) catch return error.InvalidPng;
 
-    const recon = try gpa.alloc(u8, @as(usize, height) * stride);
+    const recon = try gpa.alloc(u8, recon_len);
     defer gpa.free(recon);
 
     for (0..height) |y| {
-        const ftype = raw[y * (1 + stride)];
-        const src_row = raw[y * (1 + stride) + 1 ..][0..stride];
+        const ftype = raw[y * row_bytes];
+        const src_row = raw[y * row_bytes + 1 ..][0..stride];
         const dst_row = recon[y * stride ..][0..stride];
         for (0..stride) |x| {
             const a: u8 = if (x >= bpp) dst_row[x - bpp] else 0;
@@ -985,9 +1082,9 @@ pub fn decodePngAsset(gpa: Allocator, bytes: []const u8) !TextureAsset {
         }
     }
 
-    const rgba = try gpa.alloc(u8, @as(usize, width) * @as(usize, height) * 4);
+    const rgba = try gpa.alloc(u8, rgba_len);
     errdefer gpa.free(rgba);
-    for (0..@as(usize, width) * @as(usize, height)) |i| {
+    for (0..px_count) |i| {
         switch (color_type) {
             0 => {
                 const v = recon[i];
@@ -1009,6 +1106,7 @@ pub fn decodePngAsset(gpa: Allocator, bytes: []const u8) !TextureAsset {
         .width = width,
         .height = height,
         .format = .rgba8_srgb,
+        .mip_levels = 1,
         .mips = mips,
     };
 }

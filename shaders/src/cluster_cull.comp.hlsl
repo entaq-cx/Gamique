@@ -20,17 +20,17 @@ cbuffer ClusterUniform : register(b0, space2) {
     uint4 cluster_capacity;        // x = max_lights_per_cluster
 };
 
-float3 ndcToView(float2 ndc_xy, float near_z) {
-    float4 clip = float4(ndc_xy, 0.0, 1.0);
+float3 unprojectNdc(float2 ndc_xy, float ndc_z) {
+    float4 clip = float4(ndc_xy, ndc_z, 1.0);
     float4 view = mul(inv_proj, clip);
-    view.xyz /= max(view.w, 1e-6);
-    float scale = near_z / max(-view.z, 1e-5);
-    return view.xyz * scale;
+    float inv_w = (abs(view.w) > 1e-6) ? (1.0 / view.w) : 1.0;
+    return view.xyz * inv_w;
 }
 
-float3 rayIntersectZPlane(float3 dir_from_origin, float target_neg_z) {
-    float t = target_neg_z / min(dir_from_origin.z, -1e-5);
-    return dir_from_origin * t;
+float3 intersectViewRayZ(float3 p_near, float3 p_far, float target_neg_z) {
+    float dz = p_far.z - p_near.z;
+    float t = (abs(dz) > 1e-5) ? ((target_neg_z - p_near.z) / dz) : 0.0;
+    return lerp(p_near, p_far, t);
 }
 
 bool sphereIntersectsAabb(float3 center, float radius, float3 bmin, float3 bmax) {
@@ -68,19 +68,23 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float2 ndc_min = float2(u0 * 2.0 - 1.0, 1.0 - v1 * 2.0);
     float2 ndc_max = float2(u1 * 2.0 - 1.0, 1.0 - v0 * 2.0);
 
-    float3 r00 = ndcToView(float2(ndc_min.x, ndc_min.y), near_z);
-    float3 r10 = ndcToView(float2(ndc_max.x, ndc_min.y), near_z);
-    float3 r01 = ndcToView(float2(ndc_min.x, ndc_max.y), near_z);
-    float3 r11 = ndcToView(float2(ndc_max.x, ndc_max.y), near_z);
+    float3 n00 = unprojectNdc(float2(ndc_min.x, ndc_min.y), 0.0);
+    float3 f00 = unprojectNdc(float2(ndc_min.x, ndc_min.y), 1.0);
+    float3 n10 = unprojectNdc(float2(ndc_max.x, ndc_min.y), 0.0);
+    float3 f10 = unprojectNdc(float2(ndc_max.x, ndc_min.y), 1.0);
+    float3 n01 = unprojectNdc(float2(ndc_min.x, ndc_max.y), 0.0);
+    float3 f01 = unprojectNdc(float2(ndc_min.x, ndc_max.y), 1.0);
+    float3 n11 = unprojectNdc(float2(ndc_max.x, ndc_max.y), 0.0);
+    float3 f11 = unprojectNdc(float2(ndc_max.x, ndc_max.y), 1.0);
 
-    float3 p00_n = rayIntersectZPlane(r00, -z_near);
-    float3 p10_n = rayIntersectZPlane(r10, -z_near);
-    float3 p01_n = rayIntersectZPlane(r01, -z_near);
-    float3 p11_n = rayIntersectZPlane(r11, -z_near);
-    float3 p00_f = rayIntersectZPlane(r00, -z_far);
-    float3 p10_f = rayIntersectZPlane(r10, -z_far);
-    float3 p01_f = rayIntersectZPlane(r01, -z_far);
-    float3 p11_f = rayIntersectZPlane(r11, -z_far);
+    float3 p00_n = intersectViewRayZ(n00, f00, -z_near);
+    float3 p10_n = intersectViewRayZ(n10, f10, -z_near);
+    float3 p01_n = intersectViewRayZ(n01, f01, -z_near);
+    float3 p11_n = intersectViewRayZ(n11, f11, -z_near);
+    float3 p00_f = intersectViewRayZ(n00, f00, -z_far);
+    float3 p10_f = intersectViewRayZ(n10, f10, -z_far);
+    float3 p01_f = intersectViewRayZ(n01, f01, -z_far);
+    float3 p11_f = intersectViewRayZ(n11, f11, -z_far);
 
     float3 bmin = min(min(min(p00_n, p10_n), min(p01_n, p11_n)), min(min(p00_f, p10_f), min(p01_f, p11_f)));
     float3 bmax = max(max(max(p00_n, p10_n), max(p01_n, p11_n)), max(max(p00_f, p10_f), max(p01_f, p11_f)));

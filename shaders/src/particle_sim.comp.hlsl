@@ -136,11 +136,14 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         vel += cn * (curl_params.x * dt);
     }
 
-    // Radial attractor / repulsor
+    // Radial attractor / repulsor (guard exact-center zero vector before normalizing)
     if (abs(attractor_pos_str.w) > 1e-5) {
         float3 to_attr = attractor_pos_str.xyz - pos;
-        float dist_sq = max(dot(to_attr, to_attr), 0.25);
-        vel += normalize(to_attr) * (attractor_pos_str.w / dist_sq) * dt;
+        float raw_dist_sq = dot(to_attr, to_attr);
+        if (raw_dist_sq > 1e-8) {
+            float dist_sq = max(raw_dist_sq, 0.25);
+            vel += (to_attr * rsqrt(raw_dist_sq)) * (attractor_pos_str.w / dist_sq) * dt;
+        }
     }
 
     // Vortex swirl
@@ -169,15 +172,13 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float t_norm = saturate(age / life);
     float4 col = sampleColorLut(t_norm);
     float size_mul = sampleSizeLut(t_norm);
+    float base_sz = max(p.size_rot_aux.w, 0.001);
     float rot = p.size_rot_aux.y + p.size_rot_aux.z * dt;
-    float total_frames = max(sim_dt_size.z, 1.0);
-    float frame = (total_frames > 1.0) ? floor(saturate(t_norm * sim_dt_size.w) * total_frames) : 0.0;
-    frame = min(frame, total_frames - 1.0);
 
     p.pos_age = float4(pos, age);
     p.vel_life = float4(vel, life);
     p.color = col;
-    p.size_rot_aux = float4(max(size_mul * sim_dt_size.y, 0.001), rot, p.size_rot_aux.z, frame);
+    p.size_rot_aux = float4(max(size_mul * base_sz * sim_dt_size.y, 0.001), rot, p.size_rot_aux.z, base_sz);
     particles[id] = p;
 
     uint out_idx = 0u;

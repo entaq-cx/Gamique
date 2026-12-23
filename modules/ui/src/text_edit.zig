@@ -417,13 +417,14 @@ pub const TextEditState = struct {
 };
 
 pub fn snapToCharBoundary(s: []const u8, pos: usize) usize {
-    var i = @min(pos, s.len);
+    if (pos >= s.len) return s.len;
+    var i = pos;
     while (i > 0 and (s[i] & 0xC0) == 0x80) : (i -= 1) {}
     return i;
 }
 
 pub fn prevCharBoundary(s: []const u8, pos: usize) usize {
-    if (pos == 0) return 0;
+    if (pos == 0 or s.len == 0) return 0;
     var i = @min(pos, s.len) - 1;
     while (i > 0 and (s[i] & 0xC0) == 0x80) : (i -= 1) {}
     return i;
@@ -524,4 +525,30 @@ test "TextEditState handles UTF-8 editing, word jump, selection, clipboard, IME,
     try std.testing.expect(edit.submitted);
     try std.testing.expectEqualStrings("Hello 你", edit.slice());
     try std.testing.expectEqual(@as(usize, 0), edit.ime_preedit.items.len);
+}
+
+test "snapToCharBoundary and prevCharBoundary handle empty, end, past-end, and UTF-8 indices" {
+    // Empty slice
+    try std.testing.expectEqual(@as(usize, 0), snapToCharBoundary("", 0));
+    try std.testing.expectEqual(@as(usize, 0), snapToCharBoundary("", 5));
+    try std.testing.expectEqual(@as(usize, 0), prevCharBoundary("", 0));
+    try std.testing.expectEqual(@as(usize, 0), prevCharBoundary("", 5));
+
+    // Multi-byte UTF-8: "世界" is 6 bytes (0..3 and 3..6)
+    const s = "世界";
+    try std.testing.expectEqual(@as(usize, 0), snapToCharBoundary(s, 0));
+    try std.testing.expectEqual(@as(usize, 0), snapToCharBoundary(s, 1));
+    try std.testing.expectEqual(@as(usize, 0), snapToCharBoundary(s, 2));
+    try std.testing.expectEqual(@as(usize, 3), snapToCharBoundary(s, 3));
+    try std.testing.expectEqual(@as(usize, 3), snapToCharBoundary(s, 4));
+    try std.testing.expectEqual(@as(usize, 3), snapToCharBoundary(s, 5));
+    try std.testing.expectEqual(@as(usize, 6), snapToCharBoundary(s, s.len));
+    try std.testing.expectEqual(@as(usize, 6), snapToCharBoundary(s, s.len + 10));
+
+    try std.testing.expectEqual(@as(usize, 0), prevCharBoundary(s, 0));
+    try std.testing.expectEqual(@as(usize, 0), prevCharBoundary(s, 1));
+    try std.testing.expectEqual(@as(usize, 0), prevCharBoundary(s, 3));
+    try std.testing.expectEqual(@as(usize, 3), prevCharBoundary(s, 4));
+    try std.testing.expectEqual(@as(usize, 3), prevCharBoundary(s, s.len));
+    try std.testing.expectEqual(@as(usize, 3), prevCharBoundary(s, s.len + 10));
 }

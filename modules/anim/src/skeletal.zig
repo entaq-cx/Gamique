@@ -209,11 +209,12 @@ pub fn zeroPoseRootMotion(pose: *SkeletonPose, scene: *const GltfScene, cfg: Roo
     }
     if (cfg.extract_rotation_y) {
         const bind_r = scene.nodes[cfg.root_node].rotation;
+        const bind_fwd = bind_r.rotateVec3(math.Vec3.unit_z);
+        const bind_yaw = std.math.atan2(bind_fwd.x, bind_fwd.z);
         const cur_fwd = pose.rotations[cfg.root_node].rotateVec3(math.Vec3.unit_z);
         const cur_yaw = std.math.atan2(cur_fwd.x, cur_fwd.z);
-        const inv_yaw = math.Quat.fromAxisAngle(math.Vec3.unit_y, -cur_yaw);
-        pose.rotations[cfg.root_node] = inv_yaw.mul(pose.rotations[cfg.root_node]).normalize();
-        _ = bind_r;
+        const inv_delta_yaw = math.Quat.fromAxisAngle(math.Vec3.unit_y, -(cur_yaw - bind_yaw));
+        pose.rotations[cfg.root_node] = inv_delta_yaw.mul(pose.rotations[cfg.root_node]).normalize();
     }
 }
 
@@ -517,10 +518,11 @@ pub const StateNode = struct {
     }
 
     pub fn addNotify(self: *StateNode, gpa: Allocator, time_normalized: f32, name: []const u8, tag: u32, payload_f32: f32) !void {
+        try self.owned_notify_names.ensureUnusedCapacity(gpa, 1);
+        try self.notifies.ensureUnusedCapacity(gpa, 1);
         const owned = try gpa.dupe(u8, name);
-        errdefer gpa.free(owned);
-        try self.owned_notify_names.append(gpa, owned);
-        try self.notifies.append(gpa, .{
+        self.owned_notify_names.appendAssumeCapacity(owned);
+        self.notifies.appendAssumeCapacity(.{
             .time_normalized = std.math.clamp(time_normalized, 0.0, 1.0),
             .name = owned,
             .tag = tag,
@@ -535,6 +537,7 @@ pub const Transition = struct {
     duration_s: f32 = 0.2,
     has_exit_time: bool = false,
     exit_time_normalized: f32 = 0.9,
+    can_interrupt: bool = true,
     conditions: std.ArrayList(Condition) = .empty,
 
     pub fn deinit(self: *Transition, gpa: Allocator) void {
@@ -663,6 +666,8 @@ const LayerRuntime = struct {
     blend_elapsed_s: f32 = 0.0,
     blend_duration_s: f32 = 0.0,
     weight: f32 = 1.0,
+    first_frame_in_state: bool = true,
+    use_snapshot_pose: bool = false,
 };
 
 pub const AnimationGraphInstance = struct {
@@ -673,6 +678,7 @@ pub const AnimationGraphInstance = struct {
     pose_a: SkeletonPose,
     pose_b: SkeletonPose,
     pose_scratch: SkeletonPose,
+    pose_blend_from: SkeletonPose,
     ref_pose: SkeletonPose,
     additive_pose: SkeletonPose,
     last_root_motion: RootMotionDelta = .{},
@@ -697,6 +703,8 @@ pub const AnimationGraphInstance = struct {
         errdefer pose_b.deinit();
         var pose_scratch = try SkeletonPose.init(gpa, scene);
         errdefer pose_scratch.deinit();
+        var pose_blend_from = try SkeletonPose.init(gpa, scene);
+        errdefer pose_blend_from.deinit();
         var ref_pose = try SkeletonPose.init(gpa, scene);
         errdefer ref_pose.deinit();
         var additive_pose = try SkeletonPose.init(gpa, scene);
@@ -710,6 +718,7 @@ pub const AnimationGraphInstance = struct {
             .pose_a = pose_a,
             .pose_b = pose_b,
             .pose_scratch = pose_scratch,
+            .pose_blend_from = pose_blend_from,
             .ref_pose = ref_pose,
             .additive_pose = additive_pose,
         };
@@ -719,6 +728,7 @@ pub const AnimationGraphInstance = struct {
         self.pose_a.deinit();
         self.pose_b.deinit();
         self.pose_scratch.deinit();
+        self.pose_blend_from.deinit();
         self.ref_pose.deinit();
         self.additive_pose.deinit();
         self.gpa.free(self.layers);
@@ -831,34 +841,113 @@ pub const AnimationGraphInstance = struct {
     }
 
     fn emitNotifies(
-        gpa: Allocator,
+        out_gpa: Allocator,
         layer_idx: usize,
         state_idx: usize,
         st: *const StateNode,
         prev_norm: f32,
         curr_norm: f32,
         wrapped: bool,
+        inclusive_start: bool,
         out_notifies: ?*std.ArrayList(AnimNotify),
     ) !void {
         const list = out_notifies orelse return;
         for (st.notifies.items) |n| {
-            const fired = if (!wrapped)
-                (n.time_normalized > prev_norm and n.time_normalized <= curr_norm)
-            else
-                (n.time_normalized > prev_norm or n.time_normalized <= curr_norm);
+            const fired = if (!wrapped) blk: {
+                const after_start = if (inclusive_start) n.time_normalized >= prev_norm else n.time_normalized > prev_norm;
+                break :blk (after_start and n.time_normalized <= curr_norm);
+            } else (n.time_normalized > prev_norm or n.time_normalized <= curr_norm);
             if (fired) {
                 var ev = n;
                 ev.layer_index = layer_idx;
                 ev.state_index = state_idx;
-                try list.append(gpa, ev);
+                try list.append(out_gpa, ev);
             }
+        }
+    }
+
+    fn extractStateRootMotion(
+        self: *AnimationGraphInstance,
+        scene: *const GltfScene,
+        st: *const StateNode,
+        prev_t: f32,
+        next_t: f32,
+        rm_cfg: RootMotionConfig,
+    ) RootMotionDelta {
+        switch (st.source) {
+            .clip => |ci| {
+                return extractRootMotion(&self.pose_scratch, scene, ci, prev_t * st.speed, next_t * st.speed, st.looping, rm_cfg);
+            },
+            .blend_space_1d => |bs_idx| {
+                if (bs_idx >= self.graph.blend_spaces_1d.items.len) return .{};
+                const bs = &self.graph.blend_spaces_1d.items[bs_idx];
+                const items = bs.samples.items;
+                if (items.len == 0) return .{};
+                const param = self.getFloatParam(st.param_x);
+                const dur = @max(self.stateDuration(scene, st), 1e-6);
+                const p0 = if (st.looping) @mod(prev_t / dur, 1.0) else std.math.clamp(prev_t / dur, 0.0, 1.0);
+                const p1 = if (st.looping) @mod(next_t / dur, 1.0) else std.math.clamp(next_t / dur, 0.0, 1.0);
+                if (items.len == 1 or param <= items[0].position) {
+                    const s = items[0];
+                    const cdur = if (s.clip_index < scene.animations.len) scene.animations[s.clip_index].duration else 0.0;
+                    return extractRootMotion(&self.pose_scratch, scene, s.clip_index, p0 * cdur, p1 * cdur, st.looping, rm_cfg);
+                }
+                if (param >= items[items.len - 1].position) {
+                    const s = items[items.len - 1];
+                    const cdur = if (s.clip_index < scene.animations.len) scene.animations[s.clip_index].duration else 0.0;
+                    return extractRootMotion(&self.pose_scratch, scene, s.clip_index, p0 * cdur, p1 * cdur, st.looping, rm_cfg);
+                }
+                var lo: usize = 0;
+                while (lo + 1 < items.len and items[lo + 1].position < param) : (lo += 1) {}
+                const a = items[lo];
+                const b = items[lo + 1];
+                const span = b.position - a.position;
+                const w = if (span > 1e-6) std.math.clamp((param - a.position) / span, 0.0, 1.0) else 0.0;
+                const da = if (a.clip_index < scene.animations.len) scene.animations[a.clip_index].duration else 0.0;
+                const db = if (b.clip_index < scene.animations.len) scene.animations[b.clip_index].duration else 0.0;
+                const rma = extractRootMotion(&self.pose_scratch, scene, a.clip_index, p0 * da, p1 * da, st.looping, rm_cfg);
+                const rmb = extractRootMotion(&self.pose_scratch, scene, b.clip_index, p0 * db, p1 * db, st.looping, rm_cfg);
+                return .{
+                    .delta_translation = rma.delta_translation.lerp(rmb.delta_translation, w),
+                    .delta_rotation = rma.delta_rotation.slerp(rmb.delta_rotation, w).normalize(),
+                };
+            },
+            .blend_space_2d => |bs_idx| {
+                if (bs_idx >= self.graph.blend_spaces_2d.items.len) return .{};
+                const bs = &self.graph.blend_spaces_2d.items[bs_idx];
+                var weights_buf: [32]f32 = undefined;
+                const count = bs.computeWeights(math.Vec2.init(self.getFloatParam(st.param_x), self.getFloatParam(st.param_y)), &weights_buf);
+                if (count == 0) return .{};
+                const dur = @max(self.stateDuration(scene, st), 1e-6);
+                const p0 = if (st.looping) @mod(prev_t / dur, 1.0) else std.math.clamp(prev_t / dur, 0.0, 1.0);
+                const p1 = if (st.looping) @mod(next_t / dur, 1.0) else std.math.clamp(next_t / dur, 0.0, 1.0);
+                var sum_t = math.Vec3.zero;
+                var accum_r = math.Quat.identity;
+                var accum_w: f32 = 0.0;
+                for (bs.samples.items[0..count], 0..) |s, i| {
+                    const wi = weights_buf[i];
+                    if (wi <= 1e-4 or s.clip_index >= scene.animations.len) continue;
+                    const cdur = scene.animations[s.clip_index].duration;
+                    const rm = extractRootMotion(&self.pose_scratch, scene, s.clip_index, p0 * cdur, p1 * cdur, st.looping, rm_cfg);
+                    sum_t = sum_t.add(rm.delta_translation.scale(wi));
+                    if (accum_w <= 1e-6) {
+                        accum_r = rm.delta_rotation;
+                    } else {
+                        accum_r = accum_r.slerp(rm.delta_rotation, wi / (accum_w + wi)).normalize();
+                    }
+                    accum_w += wi;
+                }
+                return .{ .delta_translation = sum_t, .delta_rotation = accum_r };
+            },
         }
     }
 
     /// Advances all graph layers, resolves transitions, emits notifies, extracts root motion,
     /// and writes the composed final pose into `out_pose`.
+    /// `out_gpa` must be the allocator owning `out_notifies` (if provided).
     pub fn update(
         self: *AnimationGraphInstance,
+        out_gpa: Allocator,
         scene: *const GltfScene,
         dt_s: f32,
         out_pose: *SkeletonPose,
@@ -879,7 +968,9 @@ pub const AnimationGraphInstance = struct {
             const prev_t = lr.state_time_s;
             const prev_norm = if (dur > 1e-6) std.math.clamp(prev_t / dur, 0.0, 1.0) else 0.0;
 
-            var next_t = prev_t + dt;
+            const raw_next_t = prev_t + dt;
+            const raw_norm = if (dur > 1e-6) raw_next_t / dur else 0.0;
+            var next_t = raw_next_t;
             var wrapped = false;
             if (dur > 1e-6) {
                 if (cur_st.looping) {
@@ -896,32 +987,25 @@ pub const AnimationGraphInstance = struct {
             const curr_norm = if (dur > 1e-6) std.math.clamp(next_t / dur, 0.0, 1.0) else 0.0;
             lr.state_time_s = next_t;
 
-            // Root motion extraction on base layer clip states
+            // Root motion extraction on base layer (clip + 1D/2D blend spaces)
             if (li == 0) {
                 if (self.graph.root_motion) |rm_cfg| {
-                    if (cur_st.source == .clip) {
-                        self.last_root_motion = extractRootMotion(
-                            &self.pose_scratch,
-                            scene,
-                            cur_st.source.clip,
-                            prev_t * cur_st.speed,
-                            next_t * cur_st.speed,
-                            cur_st.looping,
-                            rm_cfg,
-                        );
-                    }
+                    self.last_root_motion = self.extractStateRootMotion(scene, cur_st, prev_t, next_t, rm_cfg);
                 }
             }
 
-            try emitNotifies(self.gpa, li, lr.current_state, cur_st, prev_norm, curr_norm, wrapped, out_notifies);
+            try emitNotifies(out_gpa, li, lr.current_state, cur_st, prev_norm, curr_norm, wrapped, lr.first_frame_in_state, out_notifies);
+            lr.first_frame_in_state = false;
 
-            // Evaluate transitions (only start new transition when not already transitioning, or allow AnyState)
+            // Evaluate transitions (respect can_interrupt & pre-wrap exit_time on looping states)
+            var transitioned_this_frame = false;
             for (layer_desc.transitions.items) |*tr| {
                 if (tr.to_state >= layer_desc.states.items.len or tr.to_state == lr.current_state) continue;
                 if (tr.from_state) |fs| {
                     if (fs != lr.current_state) continue;
                 }
-                if (tr.has_exit_time and curr_norm < tr.exit_time_normalized) continue;
+                if (lr.prev_state != null and !tr.can_interrupt) continue;
+                if (tr.has_exit_time and raw_norm < tr.exit_time_normalized) continue;
 
                 var all_ok = true;
                 for (tr.conditions.items) |c| {
@@ -940,17 +1024,49 @@ pub const AnimationGraphInstance = struct {
                 }
 
                 if (tr.duration_s > 1e-4) {
+                    if (lr.prev_state) |old_ps| {
+                        // Interrupting an active cross-fade: snapshot current blended pose to prevent popping.
+                        if (old_ps < layer_desc.states.items.len) {
+                            const alpha = if (lr.blend_duration_s > 1e-6)
+                                std.math.clamp(lr.blend_elapsed_s / lr.blend_duration_s, 0.0, 1.0)
+                            else
+                                1.0;
+                            const smooth = alpha * alpha * (3.0 - 2.0 * alpha);
+                            self.sampleState(scene, cur_st, lr.state_time_s, &self.pose_a);
+                            if (lr.use_snapshot_pose) {
+                                @memcpy(self.pose_b.translations, self.pose_blend_from.translations);
+                                @memcpy(self.pose_b.rotations, self.pose_blend_from.rotations);
+                                @memcpy(self.pose_b.scales, self.pose_blend_from.scales);
+                                @memcpy(self.pose_b.trs_overridden, self.pose_blend_from.trs_overridden);
+                            } else {
+                                self.sampleState(scene, &layer_desc.states.items[old_ps], lr.prev_time_s, &self.pose_b);
+                            }
+                            self.pose_b.blendWith(&self.pose_a, smooth);
+                            @memcpy(self.pose_blend_from.translations, self.pose_b.translations);
+                            @memcpy(self.pose_blend_from.rotations, self.pose_b.rotations);
+                            @memcpy(self.pose_blend_from.scales, self.pose_b.scales);
+                            @memcpy(self.pose_blend_from.trs_overridden, self.pose_b.trs_overridden);
+                            lr.use_snapshot_pose = true;
+                        } else {
+                            lr.use_snapshot_pose = false;
+                        }
+                    } else {
+                        lr.use_snapshot_pose = false;
+                    }
                     lr.prev_state = lr.current_state;
                     lr.prev_time_s = lr.state_time_s;
                     lr.blend_elapsed_s = 0.0;
                     lr.blend_duration_s = tr.duration_s;
                 } else {
                     lr.prev_state = null;
+                    lr.use_snapshot_pose = false;
                     lr.blend_elapsed_s = 0.0;
                     lr.blend_duration_s = 0.0;
                 }
                 lr.current_state = tr.to_state;
                 lr.state_time_s = 0.0;
+                lr.first_frame_in_state = true;
+                transitioned_this_frame = true;
                 break;
             }
 
@@ -958,23 +1074,31 @@ pub const AnimationGraphInstance = struct {
             const active_st = &layer_desc.states.items[lr.current_state];
             self.sampleState(scene, active_st, lr.state_time_s, &self.pose_a);
 
-            // Cross-fade with previous state if transitioning
+            // Cross-fade with previous state (or interrupted snapshot) without double-counting dt on transition frame
             if (lr.prev_state) |ps_idx| {
                 lr.blend_elapsed_s += dt;
-                lr.prev_time_s += dt;
+                if (!transitioned_this_frame) {
+                    lr.prev_time_s += dt;
+                }
                 const alpha = if (lr.blend_duration_s > 1e-6)
                     std.math.clamp(lr.blend_elapsed_s / lr.blend_duration_s, 0.0, 1.0)
                 else
                     1.0;
                 if (alpha >= 1.0 or ps_idx >= layer_desc.states.items.len) {
                     lr.prev_state = null;
+                    lr.use_snapshot_pose = false;
                 } else {
-                    // Smoothstep easing for natural cross-fade
                     const smooth = alpha * alpha * (3.0 - 2.0 * alpha);
-                    const prev_st = &layer_desc.states.items[ps_idx];
-                    self.sampleState(scene, prev_st, lr.prev_time_s, &self.pose_b);
+                    if (lr.use_snapshot_pose) {
+                        @memcpy(self.pose_b.translations, self.pose_blend_from.translations);
+                        @memcpy(self.pose_b.rotations, self.pose_blend_from.rotations);
+                        @memcpy(self.pose_b.scales, self.pose_blend_from.scales);
+                        @memcpy(self.pose_b.trs_overridden, self.pose_blend_from.trs_overridden);
+                    } else {
+                        const prev_st = &layer_desc.states.items[ps_idx];
+                        self.sampleState(scene, prev_st, lr.prev_time_s, &self.pose_b);
+                    }
                     self.pose_b.blendWith(&self.pose_a, smooth);
-                    // Copy blended result back to pose_a
                     @memcpy(self.pose_a.translations, self.pose_b.translations);
                     @memcpy(self.pose_a.rotations, self.pose_b.rotations);
                     @memcpy(self.pose_a.scales, self.pose_b.scales);

@@ -45,7 +45,7 @@ VSOutput main(VSInput input) {
     float mode = input.params.z;
     float shadow_blur = max(input.params.y, 0.0);
     float shadow_spread = input.grad_params.z;
-    float pad = (mode >= 2.5) ? ceil(shadow_blur * 2.5 + max(shadow_spread, 0.0) + 2.0) : 1.5;
+    float pad = (mode >= 2.5) ? ceil(shadow_blur * 2.5 + max(shadow_spread, 0.0) + 2.0) : ((mode >= 1.5) ? 0.0 : 1.5);
 
     float2 quad_pos = box_pos - pad + input.corner_pos * (box_size + pad * 2.0);
     output.clip_pos = mul(view_proj, float4(quad_pos, 0.0, 1.0));

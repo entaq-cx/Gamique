@@ -28,7 +28,7 @@ Gamique is designed around three core principles:
 - **SDL3 `3.4.x`** development libraries (only required for live window/GPU targets; headless unit tests and benchmarks run with zero external dependencies!)
 - **SDL3_shadercross** (optional; required to recompile `.hlsl` shaders into `.spv` / `.dxil` / `.msl`)
 
-On Windows with GitHub CLI (`gh`) installed, you can download `SDL 3.4.22`, `SDL3_shadercross`, `Box2D v3.2.0`, and `Jolt Physics v5.7.0` automatically into `third_party/`:
+On Windows with GitHub CLI (`gh`) installed, you can download `SDL 3.4.22`, `SDL3_shadercross`, `DXC`, `Box2D v3.2.0`, `Jolt Physics v5.7.0`, and optional Tracy (`-IncludeTracy`) automatically into `third_party/`:
 
 ```powershell
 .\scripts\fetch_deps.ps1
@@ -121,6 +121,8 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 | `-Dprofile=<bool>` | `true` (Debug) / `false` (Release) | Enables built-in zero-overhead CPU profiling zones & frame stats |
 | `-Dtracy=<bool>` | `false` (default) / `true` | Enables optional Tracy C-API profiler bridge (`public/tracy/TracyC.h`) |
 | `-Dsdl3-prefix=<path>` | auto-detects `third_party/SDL3-*` or system prefix | Custom SDL3 prefix containing `include/`, `lib/`, and `bin/` |
+| `-Dwebgpu-prefix=<path>` | auto-detects `third_party/wgpu-*` or `third_party/dawn-*` | Custom WebGPU native prefix (`wgpu-native` / Dawn) containing `include/` and `lib/` |
+| `-Dwebgpu-lib=<name>` | `wgpu_native` | WebGPU library name to link when `-Dwebgpu-prefix` is set |
 | `-Dshadercross=<path>` | auto-detects `third_party/SDL3_shadercross/...` or `PATH` | Path to `shadercross` CLI executable |
 | `-Dbox2d-prefix=<path>` | auto-detects `third_party/box2d-*` | Custom Box2D v3 source root |
 | `-Djolt-prefix=<path>` | auto-detects `third_party/JoltPhysics-*` | Custom Jolt Physics source root |
@@ -147,7 +149,7 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 | `gamique_core` (`modules/core`) | `std` | Zig `std` compat shim, `FrameArena`, `TrackingAllocator`, `AllocatorRegistry`, `HandlePool`, `JobSystem`, `Profiler`/`FrameHistory`, Tracy bridge, logging |
 | `gamique_math` (`modules/math`) | `std` | SIMD `Vec2/3/4`, `Quat`, column-major RH `[0, 1]` `Mat4`, transforms, `Aabb`, `Frustum`, `Color` |
 | `gamique_ecs` (`modules/ecs`) | `core` | Optional sparse-set SoA `World` with FNV-1a `typeId`, generational `Entity`, zero-alloc views, explicit `Schedule`, `EventQueue`/`EventBus` |
-| `gamique_reflect` (`modules/reflect`) | `core`, `math` | Comptime `@typeInfo` metadata, stable FNV-1a `TypeHash`, runtime `TypeRegistry`, structural diffing, text formatting/parsing |
+| `gamique_reflect` (`modules/reflect`) | `math` | Comptime `@typeInfo` metadata, stable FNV-1a `TypeHash`, runtime `TypeRegistry`, structural diffing, text formatting/parsing |
 | `gamique_sdl3` (`modules/sdl3`) | `core` | Hand-curated zero-`@cImport` `extern "c"` bindings for SDL `3.4.x` + `SDL_GPU` |
 | `gamique_platform` (`modules/platform`) | `core`, `sdl3` | Window lifecycle, snapshot `InputState` (text/IME, drop, gamepads), OS cursors/clipboard/dialogs/hit-test, `FrameClock` (SDL3, Web & Mock) |
 | `gamique_input` (`modules/input`) | `core`, `math`, `platform` | Priority-stacked `InputMappingContext`, `Action`, triggers (`pressed`/`released`/`hold`/`tap`/`chord`), modifiers, persistent keybinds |
@@ -159,13 +161,13 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 | `gamique_render2d` (`modules/render2d`) | `core`, `math`, `rhi`, `platform` *(tests)* | Atlas packing, 100k+ sprite mega-batcher, chunked tilemaps, 2D lights/shadows, MSDF text, HD-2D cameras |
 | `gamique_render3d` (`modules/render3d`) | `core`, `math`, `rhi`, `graph`, `platform` *(tests)* | glTF 2.0/GLB + skinning, metallic-roughness PBR + IBL, Clustered Forward+ lighting, CSM + Shadow Atlas, GPU compute culling & indirect draws |
 | `gamique_anim` (`modules/anim`) | `core`, `math`, `reflect`, `render2d`, `render3d` | 3D skeletal `AnimationGraph`, 1D/2D blend spaces, bone masks, additive layers, root motion, 2-bone & FABRIK IK, 2D sprite/cutout anim, reflected `Timeline` |
-| `gamique_particles` (`modules/particles`) | `core`, `math`, `rhi`, `graph`, `platform` | CPU/JobSystem + GPU compute particles (`particle_emit/sim/render`), curl noise, LUTs, flipbooks, soft depth-fade, `RibbonTrail` |
+| `gamique_particles` (`modules/particles`) | `core`, `math`, `rhi`, `graph`, `platform` *(tests)* | CPU/JobSystem + GPU compute particles (`particle_emit/sim/render`), curl noise, LUTs, flipbooks, soft depth-fade, `RibbonTrail` |
 | `gamique_nav` (`modules/nav`) | `core`, `math`, `render2d`, `render3d` | 2D Tilemap A*/JPS/FlowField, 3D voxel heightfield NavMesh, obstacle carving, off-mesh links, SSFA funnel, ORCA crowd avoidance |
 | `gamique_assets` (`modules/assets`) | `core` | Threaded streaming `AssetServer`, `AssetDatabase` (`.gmeta` UUIDs), `Vfs` + LZ4 `.gpak` archives, HDR/KTX2/JPEG/PNG/Font loaders, hot-reload hooks |
 | `gamique_audio` (`modules/audio`) | `core`, `math`, `sdl3` | Lock-free SPSC DSP mixer over `SDL_AudioStream`, WAV/FLAC/Ogg Vorbis decoders, streaming WAV, bus effects, 2D/3D spatialization |
 | `gamique_physics2d` (`modules/physics2d`) | `core`, `math` | Modular Box2D v3.2.0 C-ABI bridge (multi-threaded bodies, joints, raycasts, events) & pure-Zig fallback |
 | `gamique_physics3d` (`modules/physics3d`) | `core`, `math` | Modular Jolt Physics v5.7.0 C-ABI bridge (rigid bodies, `CharacterVirtual`, queries) & pure-Zig fallback |
-| `gamique_scene` (`modules/scene`) | `core`, `math`, `ecs`, `reflect`, `assets`, `render2d`, `render3d`, `audio`, `physics2d`, `physics3d` | Intrusive hierarchy, parallel `TransformPropagator`, core scene components, nested `.gprefab`s + overrides, `.gscene`/`.gbin`/`SaveGameArchive`, ECS sync, 2D/3D camera controllers |
+| `gamique_scene` (`modules/scene`) | `core`, `math`, `ecs`, `reflect`, `render2d`, `render3d`, `audio`, `physics2d`, `physics3d` | Intrusive hierarchy, parallel `TransformPropagator`, core scene components, nested `.gprefab`s + overrides, `.gscene`/`.gbin`/`SaveGameArchive`, ECS sync, 2D/3D camera controllers |
 | `gamique_app` (`modules/app`) | core..render3d | Optional Layer-3 `App` runner with user-owned main loop, `PerfHud`, `JobSystem`, `AllocatorRegistry` & shader hot-reload |
 | `gamique_shaders` (`shaders/root.zig`) | `postprocess`, `debug_draw`, `render2d`, `render3d`, `particles`, `ui`, `gamique_shader_reflection` | Embedded cross-platform bytecode bundles with comptime reflection validation |
 | `gamique_shader_reflection` (`tools/shader_reflect.zig`) | `rhi` | Build-time JSON reflection parser generating comptime-verified shader descriptors |

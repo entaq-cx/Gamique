@@ -67,9 +67,17 @@ pub const SpatialResult = struct {
     attenuation: f32 = 1.0,
 };
 
+fn finiteOr(v: f32, fallback: f32) f32 {
+    return if (std.math.isFinite(v)) v else fallback;
+}
+
+fn finiteVec3(v: Vec3, fallback: Vec3) Vec3 {
+    return if (std.math.isFinite(v.x) and std.math.isFinite(v.y) and std.math.isFinite(v.z)) v else fallback;
+}
+
 pub fn computeSpatial(listener: ListenerState, source: SpatialSource) SpatialResult {
     if (source.mode == .none) {
-        const pan = std.math.clamp(source.pan, -1.0, 1.0);
+        const pan = std.math.clamp(finiteOr(source.pan, 0.0), -1.0, 1.0);
         const angle = (pan + 1.0) * (std.math.pi * 0.25);
         return .{
             .gain_l = @cos(angle),
@@ -79,23 +87,26 @@ pub fn computeSpatial(listener: ListenerState, source: SpatialSource) SpatialRes
         };
     }
 
+    const raw_src_pos = finiteVec3(source.position, Vec3.zero);
+    const raw_lst_pos = finiteVec3(listener.position, Vec3.zero);
     const src_pos = if (source.mode == .spatial_2d)
-        Vec3.init(source.position.x, source.position.y, 0.0)
+        Vec3.init(raw_src_pos.x, raw_src_pos.y, 0.0)
     else
-        source.position;
+        raw_src_pos;
     const lst_pos = if (source.mode == .spatial_2d)
-        Vec3.init(listener.position.x, listener.position.y, 0.0)
+        Vec3.init(raw_lst_pos.x, raw_lst_pos.y, 0.0)
     else
-        listener.position;
+        raw_lst_pos;
 
     const delta = src_pos.sub(lst_pos);
-    const dist = delta.length();
-    const min_d = @max(source.min_distance, 0.001);
-    const max_d = @max(source.max_distance, min_d + 0.001);
+    const raw_dist = delta.length();
+    const dist = if (std.math.isFinite(raw_dist)) raw_dist else 0.0;
+    const min_d = @max(finiteOr(source.min_distance, 1.0), 0.001);
+    const max_d = @max(finiteOr(source.max_distance, 50.0), min_d + 0.001);
     const clamped_d = std.math.clamp(dist, min_d, max_d);
-    const rolloff = @max(source.rolloff, 0.0);
+    const rolloff = @max(finiteOr(source.rolloff, 1.0), 0.0);
 
-    const atten: f32 = switch (source.attenuation) {
+    const raw_atten: f32 = switch (source.attenuation) {
         .none => 1.0,
         .inverse_distance => min_d / (min_d + rolloff * (clamped_d - min_d)),
         .linear => blk: {
@@ -104,42 +115,50 @@ pub fn computeSpatial(listener: ListenerState, source: SpatialSource) SpatialRes
         },
         .exponential => std.math.pow(f32, @max(clamped_d / min_d, 1.0), -rolloff),
     };
+    const atten = if (std.math.isFinite(raw_atten)) std.math.clamp(raw_atten, 0.0, 1.0) else 0.0;
 
     // Equal-power panning along listener right axis
     var pan: f32 = 0.0;
     if (dist > 1e-4) {
         const dir = delta.scale(1.0 / dist);
-        const fwd = listener.forward.normalize();
-        const right = fwd.cross(listener.up).normalize();
+        const fwd = finiteVec3(listener.forward, Vec3.forward).normalize();
+        const up = finiteVec3(listener.up, Vec3.up).normalize();
+        const right = fwd.cross(up).normalize();
         const raw_pan = dir.dot(right);
-        // Smooth pan ramp near listener so sound doesn't jump across stereo field at tiny offsets
-        const proximity = std.math.clamp(dist / min_d, 0.0, 1.0);
-        pan = std.math.clamp(raw_pan * proximity, -1.0, 1.0);
+        if (std.math.isFinite(raw_pan)) {
+            // Smooth pan ramp near listener so sound doesn't jump across stereo field at tiny offsets
+            const proximity = std.math.clamp(dist / min_d, 0.0, 1.0);
+            pan = std.math.clamp(raw_pan * proximity, -1.0, 1.0);
+        }
     }
 
     const angle = (pan + 1.0) * (std.math.pi * 0.25);
-    const gain_l = @cos(angle) * atten;
-    const gain_r = @sin(angle) * atten;
+    const gain_l = finiteOr(@cos(angle) * atten, 0.0);
+    const gain_r = finiteOr(@sin(angle) * atten, 0.0);
 
     // Doppler shift
     var pitch_scale: f32 = 1.0;
-    if (source.doppler_factor > 0.0 and listener.doppler_scale > 0.0 and dist > 1e-4) {
+    const doppler_factor = @max(finiteOr(source.doppler_factor, 0.0), 0.0);
+    const doppler_scale = @max(finiteOr(listener.doppler_scale, 1.0), 0.0);
+    if (doppler_factor > 0.0 and doppler_scale > 0.0 and dist > 1e-4) {
         const dir = delta.scale(1.0 / dist); // listener -> source
+        const raw_src_vel = finiteVec3(source.velocity, Vec3.zero);
+        const raw_lst_vel = finiteVec3(listener.velocity, Vec3.zero);
         const src_vel = if (source.mode == .spatial_2d)
-            Vec3.init(source.velocity.x, source.velocity.y, 0.0)
+            Vec3.init(raw_src_vel.x, raw_src_vel.y, 0.0)
         else
-            source.velocity;
+            raw_src_vel;
         const lst_vel = if (source.mode == .spatial_2d)
-            Vec3.init(listener.velocity.x, listener.velocity.y, 0.0)
+            Vec3.init(raw_lst_vel.x, raw_lst_vel.y, 0.0)
         else
-            listener.velocity;
+            raw_lst_vel;
 
-        const c = @max(listener.speed_of_sound, 10.0);
-        const eff = source.doppler_factor * listener.doppler_scale;
+        const c = @max(finiteOr(listener.speed_of_sound, 343.3), 10.0);
+        const eff = finiteOr(doppler_factor * doppler_scale, 0.0);
         // Positive dot(vel, dir) means moving away from listener / toward source along line of sight.
-        const v_ls = std.math.clamp(lst_vel.dot(dir) * eff, -c * 0.45, c * 0.45);
-        const v_ss = std.math.clamp(src_vel.dot(dir) * eff, -c * 0.45, c * 0.45);
-        pitch_scale = std.math.clamp((c + v_ls) / (c + v_ss), 0.5, 2.0);
+        const v_ls = std.math.clamp(finiteOr(lst_vel.dot(dir) * eff, 0.0), -c * 0.45, c * 0.45);
+        const v_ss = std.math.clamp(finiteOr(src_vel.dot(dir) * eff, 0.0), -c * 0.45, c * 0.45);
+        pitch_scale = finiteOr(std.math.clamp((c + v_ls) / (c + v_ss), 0.5, 2.0), 1.0);
     }
 
     return .{
@@ -184,4 +203,47 @@ test "computeSpatial handles 2D/3D equal-power panning, distance attenuation, an
         .doppler_factor = 1.0,
     });
     try std.testing.expect(approach.pitch_scale > 1.1);
+}
+
+test "computeSpatial guards NaN and Inf across all listener and source fields" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const bad_lst: ListenerState = .{
+        .position = Vec3.init(nan, inf, -inf),
+        .velocity = Vec3.init(inf, nan, 0.0),
+        .forward = Vec3.init(nan, 0.0, 0.0),
+        .up = Vec3.init(0.0, inf, 0.0),
+        .doppler_scale = inf,
+        .speed_of_sound = nan,
+    };
+    const cases = [_]SpatialSource{
+        .{ .mode = .none, .pan = nan },
+        .{ .mode = .none, .pan = inf },
+        .{
+            .mode = .spatial_3d,
+            .position = Vec3.init(inf, nan, 0.0),
+            .velocity = Vec3.init(nan, inf, 0.0),
+            .min_distance = nan,
+            .max_distance = inf,
+            .rolloff = inf,
+            .attenuation = .exponential,
+            .doppler_factor = inf,
+        },
+        .{
+            .mode = .spatial_2d,
+            .position = Vec3.init(1.0e38, -1.0e38, 0.0),
+            .min_distance = -inf,
+            .max_distance = nan,
+            .rolloff = nan,
+            .attenuation = .inverse_distance,
+            .doppler_factor = 1.0,
+        },
+    };
+    for (cases) |src| {
+        const res = computeSpatial(bad_lst, src);
+        try std.testing.expect(std.math.isFinite(res.gain_l));
+        try std.testing.expect(std.math.isFinite(res.gain_r));
+        try std.testing.expect(std.math.isFinite(res.pitch_scale));
+        try std.testing.expect(std.math.isFinite(res.attenuation));
+    }
 }

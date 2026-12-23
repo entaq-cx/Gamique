@@ -180,3 +180,103 @@ test "CrowdManager ORCA guides 16 agents swapping across a circle without severe
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
 }
+
+test "NavMesh funnel produces 2 points on flat floor, rejects ceilings, blocks vertical walls, erodes agent_radius, and guards huge bounds" {
+    const gpa = std.testing.allocator;
+
+    // 1. Flat unobstructed floor: exact 2-point smoothed path
+    {
+        const verts = [_]math.Vec3{
+            math.Vec3.init(0, 0, 0), math.Vec3.init(8, 0, 0), math.Vec3.init(8, 0, 8), math.Vec3.init(0, 0, 8),
+        };
+        const indices = [_]u32{ 0, 2, 1, 0, 3, 2 };
+        var nm = try NavMeshBuilder.buildFromTriangles(gpa, &verts, &indices, .{ .cell_size = 1.0 });
+        defer nm.deinit();
+        var path: std.ArrayList(NavPathPoint) = .empty;
+        defer path.deinit(gpa);
+        try std.testing.expect(try nm.findPath(gpa, math.Vec3.init(1, 0, 1), math.Vec3.init(7, 0, 7), &path));
+        try std.testing.expectEqual(@as(usize, 2), path.items.len);
+    }
+
+    // 2. Downward-facing ceiling is NOT walkable
+    {
+        const ceil_verts = [_]math.Vec3{
+            math.Vec3.init(0, 2, 0), math.Vec3.init(4, 2, 0), math.Vec3.init(4, 2, 4), math.Vec3.init(0, 2, 4),
+        };
+        // Opposite winding -> normal points (0, -1, 0)
+        const ceil_idx = [_]u32{ 0, 1, 2, 0, 2, 3 };
+        var nm = try NavMeshBuilder.buildFromTriangles(gpa, &ceil_verts, &ceil_idx, .{ .cell_size = 1.0 });
+        defer nm.deinit();
+        try std.testing.expectEqual(@as(usize, 0), nm.activePolyCount());
+    }
+
+    // 3. Vertical wall blocks path across an otherwise flat floor
+    {
+        const verts = [_]math.Vec3{
+            // Floor x=[0..8], z=[0..6], y=0
+            math.Vec3.init(0, 0, 0), math.Vec3.init(8, 0, 0), math.Vec3.init(8, 0, 6), math.Vec3.init(0, 0, 6),
+            // Vertical wall at x=4 spanning full z=[0..6], y=[0..3]
+            math.Vec3.init(4, 0, 0), math.Vec3.init(4, 0, 6), math.Vec3.init(4, 3, 6), math.Vec3.init(4, 3, 0),
+        };
+        const indices = [_]u32{
+            0, 2, 1, 0, 3, 2,
+            4, 5, 6, 4, 6, 7,
+        };
+        var nm = try NavMeshBuilder.buildFromTriangles(gpa, &verts, &indices, .{ .cell_size = 1.0, .agent_radius = 0.0 });
+        defer nm.deinit();
+        var path: std.ArrayList(NavPathPoint) = .empty;
+        defer path.deinit(gpa);
+        try std.testing.expect(!try nm.findPath(gpa, math.Vec3.init(1, 0, 3), math.Vec3.init(7, 0, 3), &path));
+    }
+
+    // 4. agent_radius erodes border cells when agent_radius > 0.5 * cell_size
+    {
+        const verts = [_]math.Vec3{
+            math.Vec3.init(0, 0, 0), math.Vec3.init(6, 0, 0), math.Vec3.init(6, 0, 6), math.Vec3.init(0, 0, 6),
+        };
+        const indices = [_]u32{ 0, 2, 1, 0, 3, 2 };
+        var nm_no_erode = try NavMeshBuilder.buildFromTriangles(gpa, &verts, &indices, .{ .cell_size = 1.0, .agent_radius = 0.0 });
+        defer nm_no_erode.deinit();
+        var nm_erode = try NavMeshBuilder.buildFromTriangles(gpa, &verts, &indices, .{ .cell_size = 1.0, .agent_radius = 0.8 });
+        defer nm_erode.deinit();
+        try std.testing.expect(nm_erode.activePolyCount() < nm_no_erode.activePolyCount());
+    }
+
+    // 5. Huge bounds return error.WorldBoundsExceeded cleanly
+    {
+        const huge = [_]math.Vec3{
+            math.Vec3.init(0, 0, 0),
+            math.Vec3.init(10000, 0, 0),
+            math.Vec3.init(0, 0, 10000),
+        };
+        const idx = [_]u32{ 0, 1, 2 };
+        try std.testing.expectError(error.WorldBoundsExceeded, NavMeshBuilder.buildFromTriangles(gpa, &huge, &idx, .{ .cell_size = 1.0 }));
+    }
+}
+
+test "NavMeshBuilder.buildFromMesh builds navmesh from render3d.MeshData VertexPBR positions" {
+    const render3d = @import("gamique_render3d");
+    const gpa = std.testing.allocator;
+
+    var verts = [_]render3d.VertexPBR{
+        .{ .pos = math.Vec3.init(0, 0, 0), .normal = math.Vec3.up, .uv = math.Vec2.init(0, 0) },
+        .{ .pos = math.Vec3.init(8, 0, 0), .normal = math.Vec3.up, .uv = math.Vec2.init(1, 0) },
+        .{ .pos = math.Vec3.init(8, 0, 8), .normal = math.Vec3.up, .uv = math.Vec2.init(1, 1) },
+        .{ .pos = math.Vec3.init(0, 0, 8), .normal = math.Vec3.up, .uv = math.Vec2.init(0, 1) },
+    };
+    var indices = [_]u32{ 0, 2, 1, 0, 3, 2 };
+    const mesh_data: render3d.MeshData = .{
+        .vertices = &verts,
+        .indices = &indices,
+        .bounds = .{ .min = math.Vec3.init(0, 0, 0), .max = math.Vec3.init(8, 0, 8) },
+    };
+
+    var nm = try NavMeshBuilder.buildFromMesh(gpa, &mesh_data, .{ .cell_size = 1.0 });
+    defer nm.deinit();
+    try std.testing.expect(nm.activePolyCount() > 0);
+
+    var path: std.ArrayList(NavPathPoint) = .empty;
+    defer path.deinit(gpa);
+    try std.testing.expect(try nm.findPath(gpa, math.Vec3.init(1, 0, 1), math.Vec3.init(7, 0, 7), &path));
+    try std.testing.expectEqual(@as(usize, 2), path.items.len);
+}

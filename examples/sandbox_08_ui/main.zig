@@ -162,6 +162,7 @@ pub fn main(init: std.process.Init) !void {
     var preview_angle: f32 = 0.0;
     var split_ratio: f32 = 0.5;
     var frame_count: u64 = 0;
+    defer device.waitIdle();
 
     while (true) {
         const poll = win.pollEvents(&input);
@@ -420,8 +421,6 @@ pub fn main(init: std.process.Init) !void {
             device.cancel(&cmd);
         }
     }
-
-    device.waitIdle();
     }
     const final_mem = tracker.snapshot();
     if (final_mem.live_bytes != 0) {
@@ -429,5 +428,6 @@ pub fn main(init: std.process.Init) !void {
             final_mem.live_bytes,
             final_mem.live_allocations,
         });
+        return error.MemoryLeakDetected;
     }
 }

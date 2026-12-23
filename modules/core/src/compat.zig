@@ -62,14 +62,17 @@ pub fn printStdout(io: Io, comptime fmt: []const u8, args: anytype) !void {
     try writer.interface.flush();
 }
 
-/// Reads an entire file from CWD into a newly allocated slice, enforcing `max_bytes`.
+/// Reads an entire file (relative to CWD or absolute) into a newly allocated slice, enforcing `max_bytes`.
 pub fn readFileAlloc(
     io: Io,
     gpa: std.mem.Allocator,
     file_path: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    var file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+    var file = if (std.fs.path.isAbsolute(file_path))
+        try std.Io.Dir.openFileAbsolute(io, file_path, .{})
+    else
+        try std.Io.Dir.cwd().openFile(io, file_path, .{});
     defer file.close(io);
 
     const st = try file.stat(io);
@@ -87,17 +90,23 @@ pub fn readFileAlloc(
     return out;
 }
 
-/// Returns the file modification timestamp in nanoseconds.
+/// Returns the file modification timestamp in nanoseconds (supports relative or absolute paths).
 pub fn fileMtimeNs(io: Io, file_path: []const u8) !i96 {
-    var file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+    var file = if (std.fs.path.isAbsolute(file_path))
+        try std.Io.Dir.openFileAbsolute(io, file_path, .{})
+    else
+        try std.Io.Dir.cwd().openFile(io, file_path, .{});
     defer file.close(io);
     const st = try file.stat(io);
     return st.mtime.toNanoseconds();
 }
 
-/// Creates or truncates `file_path` relative to CWD and writes `bytes`.
+/// Creates or truncates `file_path` (relative to CWD or absolute) and writes `bytes`.
 pub fn writeFileAll(io: Io, file_path: []const u8, bytes: []const u8) !void {
-    var file = try std.Io.Dir.cwd().createFile(io, file_path, .{});
+    var file = if (std.fs.path.isAbsolute(file_path))
+        try std.Io.Dir.createFileAbsolute(io, file_path, .{})
+    else
+        try std.Io.Dir.cwd().createFile(io, file_path, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);
 }

@@ -11,6 +11,8 @@ const UiContext = context_mod.UiContext;
 
 pub fn sliderFloat(ui: *UiContext, raw_label: []const u8, value: *f32, min_val: f32, max_val: f32) !bool {
     const t = &ui.theme;
+    const lo = @min(min_val, max_val);
+    const hi = @max(min_val, max_val);
     const id = ui.makeId(raw_label);
     const flags: style_mod.UiFlags = .{ .clickable = true, .draggable = true, .focusable = true };
     const prev_st = ui.retained.getConst(id);
@@ -20,14 +22,17 @@ pub fn sliderFloat(ui: *UiContext, raw_label: []const u8, value: *f32, min_val: 
 
     if (inter.pressed and prev_rect.w > 1.0) {
         const norm = std.math.clamp((ui.router.mouse_pos.x - prev_rect.x) / prev_rect.w, 0.0, 1.0);
-        const nv = min_val + norm * (max_val - min_val);
-        if (@abs(nv - value.*) > 1e-6) {
+        const nv = lo + norm * (hi - lo);
+        if (std.math.isFinite(nv) and @abs(nv - value.*) > 1e-6) {
             value.* = nv;
             changed = true;
         }
     }
 
-    const norm = std.math.clamp((value.* - min_val) / @max(max_val - min_val, 1e-5), 0.0, 1.0);
+    const norm = if (std.math.isFinite(value.*))
+        std.math.clamp((value.* - lo) / @max(hi - lo, 1e-5), 0.0, 1.0)
+    else
+        0.0;
     const track_idx = try ui.openBox(.{
         .id = id,
         .layout = .{
@@ -79,12 +84,17 @@ pub fn sliderFloat(ui: *UiContext, raw_label: []const u8, value: *f32, min_val: 
 }
 
 pub fn sliderInt(ui: *UiContext, raw_label: []const u8, value: *i32, min_val: i32, max_val: i32) !bool {
+    const lo = @min(min_val, max_val);
+    const hi = @max(min_val, max_val);
     var f: f32 = @floatFromInt(value.*);
-    if (try sliderFloat(ui, raw_label, &f, @floatFromInt(min_val), @floatFromInt(max_val))) {
-        const nv: i32 = @intFromFloat(@round(f));
-        if (nv != value.*) {
-            value.* = std.math.clamp(nv, min_val, max_val);
-            return true;
+    if (try sliderFloat(ui, raw_label, &f, @floatFromInt(lo), @floatFromInt(hi))) {
+        if (std.math.isFinite(f)) {
+            const clamped_f64 = std.math.clamp(@round(@as(f64, f)), @as(f64, @floatFromInt(lo)), @as(f64, @floatFromInt(hi)));
+            const nv: i32 = @intFromFloat(clamped_f64);
+            if (nv != value.*) {
+                value.* = nv;
+                return true;
+            }
         }
     }
     return false;
@@ -92,6 +102,8 @@ pub fn sliderInt(ui: *UiContext, raw_label: []const u8, value: *i32, min_val: i3
 
 pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32, min_val: ?f32, max_val: ?f32) !bool {
     const t = &ui.theme;
+    const eff_min: ?f32 = if (min_val != null and max_val != null) @min(min_val.?, max_val.?) else min_val;
+    const eff_max: ?f32 = if (min_val != null and max_val != null) @max(min_val.?, max_val.?) else max_val;
     const id = ui.makeId(raw_label);
     const st = try ui.retainedState(id);
     const flags: style_mod.UiFlags = .{ .clickable = true, .draggable = true, .focusable = true };
@@ -111,11 +123,13 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
             _ = try te.processInput(ui.gpa, ui.input, ui.window, false, ui.dt);
             if (te.submitted) {
                 if (std.fmt.parseFloat(f32, std.mem.trim(u8, te.slice(), " \t"))) |parsed| {
-                    var v = parsed;
-                    if (min_val) |lo| v = @max(v, lo);
-                    if (max_val) |hi| v = @min(v, hi);
-                    value.* = v;
-                    changed = true;
+                    if (std.math.isFinite(parsed)) {
+                        var v = parsed;
+                        if (eff_min) |lo| v = @max(v, lo);
+                        if (eff_max) |hi| v = @min(v, hi);
+                        value.* = v;
+                        changed = true;
+                    }
                 } else |_| {}
                 st.text_edit_active = false;
             } else if (!inter.focused and !inter.hovered and ui.router.mouse_pressed_left) {
@@ -137,7 +151,7 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
                 },
                 .text = .{ .text = display, .color = t.text_primary, .font_size = t.font_size_mono, .font_slot = .mono },
                 .cursor_shape = .text,
-                .flags = .{ .clickable = true, .focusable = true, .draw_background = true, .draw_border = true, .draw_text = true },
+                .flags = .{ .clickable = true, .focusable = true, .clip_children = true, .draw_background = true, .draw_border = true, .draw_text = true },
             });
             ui.router.requestTextInput(.{
                 .x = @intFromFloat(st.last_rect.x),
@@ -149,14 +163,16 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
         }
     }
 
-    if (inter.dragging) {
+    if (inter.dragging and std.math.isFinite(inter.drag_delta.x) and std.math.isFinite(speed)) {
         const precision: f32 = if (ui.input.isKeyDown(.lshift) or ui.input.isKeyDown(.rshift)) 0.1 else 1.0;
         var nv = value.* + inter.drag_delta.x * speed * precision;
-        if (min_val) |lo| nv = @max(nv, lo);
-        if (max_val) |hi| nv = @min(nv, hi);
-        if (nv != value.*) {
-            value.* = nv;
-            changed = true;
+        if (std.math.isFinite(nv)) {
+            if (eff_min) |lo| nv = @max(nv, lo);
+            if (eff_max) |hi| nv = @min(nv, hi);
+            if (nv != value.*) {
+                value.* = nv;
+                changed = true;
+            }
         }
     }
 
@@ -188,17 +204,122 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
 }
 
 pub fn dragInt(ui: *UiContext, raw_label: []const u8, value: *i32, speed: f32, min_val: ?i32, max_val: ?i32) !bool {
-    var f: f32 = @floatFromInt(value.*);
-    const f_min: ?f32 = if (min_val) |v| @floatFromInt(v) else null;
-    const f_max: ?f32 = if (max_val) |v| @floatFromInt(v) else null;
-    if (try dragFloat(ui, raw_label, &f, speed, f_min, f_max)) {
-        const nv: i32 = @intFromFloat(@round(f));
-        if (nv != value.*) {
-            value.* = nv;
-            return true;
+    const t = &ui.theme;
+    const eff_min: ?i32 = if (min_val != null and max_val != null) @min(min_val.?, max_val.?) else min_val;
+    const eff_max: ?i32 = if (min_val != null and max_val != null) @max(min_val.?, max_val.?) else max_val;
+    const id = ui.makeId(raw_label);
+    const st = try ui.retainedState(id);
+    const flags: style_mod.UiFlags = .{ .clickable = true, .draggable = true, .focusable = true };
+    const inter = ui.router.interactionFor(id, st.last_rect, flags);
+    var changed = false;
+
+    if (inter.double_clicked and !st.text_edit_active) {
+        st.text_edit_active = true;
+        st.float_state = 0.0;
+        if (st.text_edit == null) st.text_edit = .{};
+        const init_txt = try ui.fmtText("{d}", .{value.*});
+        try st.text_edit.?.setText(ui.gpa, init_txt);
+        st.text_edit.?.selectAll();
+    }
+
+    if (st.text_edit_active) {
+        if (st.text_edit) |*te| {
+            _ = try te.processInput(ui.gpa, ui.input, ui.window, false, ui.dt);
+            if (te.submitted) {
+                const trimmed = std.mem.trim(u8, te.slice(), " \t");
+                if (std.fmt.parseFloat(f64, trimmed)) |parsed| {
+                    if (std.math.isFinite(parsed)) {
+                        var lo: f64 = @floatFromInt(std.math.minInt(i32));
+                        var hi: f64 = @floatFromInt(std.math.maxInt(i32));
+                        if (eff_min) |m| lo = @floatFromInt(m);
+                        if (eff_max) |m| hi = @floatFromInt(m);
+                        const nv: i32 = @intFromFloat(std.math.clamp(@round(parsed), lo, hi));
+                        if (nv != value.*) {
+                            value.* = nv;
+                            changed = true;
+                        }
+                    }
+                } else |_| {}
+                st.text_edit_active = false;
+            } else if (!inter.focused and !inter.hovered and ui.router.mouse_pressed_left) {
+                st.text_edit_active = false;
+            }
+            const display = try ui.dupeText(te.slice());
+            _ = try ui.leafBox(.{
+                .id = id,
+                .layout = .{
+                    .width = .{ .grow = .{ .min = 56.0 } },
+                    .height = .{ .fixed = t.row_height - 2.0 },
+                    .padding = style_mod.Edges.xy(6.0, 2.0),
+                },
+                .paint = .{
+                    .bg_color = t.bg_input,
+                    .border_color = t.accent,
+                    .border_width = t.border_width,
+                    .corner_radius = style_mod.radiiUniform(t.corner_sm),
+                },
+                .text = .{ .text = display, .color = t.text_primary, .font_size = t.font_size_mono, .font_slot = .mono },
+                .cursor_shape = .text,
+                .flags = .{ .clickable = true, .focusable = true, .clip_children = true, .draw_background = true, .draw_border = true, .draw_text = true },
+            });
+            ui.router.requestTextInput(.{
+                .x = @intFromFloat(st.last_rect.x),
+                .y = @intFromFloat(st.last_rect.y),
+                .width = @intFromFloat(@max(st.last_rect.w, 16.0)),
+                .height = @intFromFloat(@max(st.last_rect.h, 16.0)),
+            });
+            return changed;
         }
     }
-    return false;
+
+    if (inter.dragging and std.math.isFinite(inter.drag_delta.x) and std.math.isFinite(speed)) {
+        const precision: f32 = if (ui.input.isKeyDown(.lshift) or ui.input.isKeyDown(.rshift)) 0.1 else 1.0;
+        st.float_state += inter.drag_delta.x * speed * precision;
+        if (!std.math.isFinite(st.float_state)) {
+            st.float_state = 0.0;
+        } else {
+            const step_f = @trunc(st.float_state);
+            if (@abs(step_f) >= 1.0) {
+                st.float_state -= step_f;
+                const lo: f64 = if (eff_min) |m| @floatFromInt(m) else @floatFromInt(std.math.minInt(i32));
+                const hi: f64 = if (eff_max) |m| @floatFromInt(m) else @floatFromInt(std.math.maxInt(i32));
+                const next_f = std.math.clamp(@as(f64, @floatFromInt(value.*)) + @as(f64, step_f), lo, hi);
+                const nv: i32 = @intFromFloat(next_f);
+                if (nv != value.*) {
+                    value.* = nv;
+                    changed = true;
+                }
+            }
+        }
+    } else if (!inter.pressed) {
+        st.float_state = 0.0;
+    }
+
+    const txt = try ui.fmtText("{d}", .{value.*});
+    _ = try ui.leafBox(.{
+        .id = id,
+        .layout = .{
+            .width = .{ .grow = .{ .min = 56.0 } },
+            .height = .{ .fixed = t.row_height - 2.0 },
+            .padding = style_mod.Edges.xy(6.0, 2.0),
+        },
+        .paint = .{
+            .bg_color = if (inter.pressed) t.bg_active else if (inter.hovered) t.bg_hover else t.bg_input,
+            .border_color = if (inter.hovered or inter.pressed) t.accent else t.border_subtle,
+            .border_width = t.border_width,
+            .corner_radius = style_mod.radiiUniform(t.corner_sm),
+        },
+        .text = .{
+            .text = txt,
+            .color = t.text_primary,
+            .font_size = t.font_size_mono,
+            .font_slot = .mono,
+            .align_mode = .center,
+        },
+        .cursor_shape = .resize_ew,
+        .flags = .{ .clickable = true, .draggable = true, .focusable = true, .draw_background = true, .draw_border = true, .draw_text = true },
+    });
+    return changed;
 }
 
 fn axisPill(ui: *UiContext, badge_txt: []const u8, color: math.Color) !void {
@@ -289,10 +410,17 @@ pub fn colorPicker(ui: *UiContext, raw_label: []const u8, col: *math.Color) !boo
     const t = &ui.theme;
     var ch = false;
 
+    const hue_st = try ui.retainedState(ui.makeId("hue_cache"));
     const hsv = rgbToHsv(col.*);
     var h = hsv.h;
     var s = hsv.s;
     var v = hsv.v;
+    if (s > 1e-4 and v > 1e-4) {
+        hue_st.float_state = h;
+        hue_st.bool_state = true;
+    } else if (hue_st.bool_state) {
+        h = hue_st.float_state;
+    }
 
     _ = try ui.beginColumn(6.0);
     defer ui.endColumn();
@@ -345,7 +473,11 @@ pub fn colorPicker(ui: *UiContext, raw_label: []const u8, col: *math.Color) !boo
         .corner_radius = 5.0,
     });
 
-    if (try sliderFloat(ui, "hue", &h, 0.0, 360.0)) ch = true;
+    if (try sliderFloat(ui, "hue", &h, 0.0, 360.0)) {
+        hue_st.float_state = h;
+        hue_st.bool_state = true;
+        ch = true;
+    }
     if (try sliderFloat(ui, "alpha", &col.a, 0.0, 1.0)) ch = true;
 
     if (ch) {

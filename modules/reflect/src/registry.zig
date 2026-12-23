@@ -597,7 +597,12 @@ pub const TypeRegistry = struct {
                     for (field.enum_variants) |ev| {
                         if (std.mem.eql(u8, ev.name, text)) return;
                     }
-                    if (std.mem.eql(u8, text, "0")) return;
+                    if (std.mem.eql(u8, text, "0")) {
+                        if (!field.enum_is_exhaustive) return;
+                        for (field.enum_variants) |ev| {
+                            if (ev.value == 0) return;
+                        }
+                    }
                     return error.InvalidEnumValue;
                 }
                 for (field.enum_variants) |ev| {
@@ -613,9 +618,29 @@ pub const TypeRegistry = struct {
                 }
                 if (field.is_signed) {
                     const raw = try std.fmt.parseInt(i64, text, 10);
+                    if (field.enum_is_exhaustive) {
+                        var valid = false;
+                        for (field.enum_variants) |ev| {
+                            if (ev.value == raw) {
+                                valid = true;
+                                break;
+                            }
+                        }
+                        if (!valid) return error.InvalidEnumValue;
+                    }
                     try writeSignedInt(out_bytes, field.int_bits, raw);
                 } else {
                     const raw = try std.fmt.parseInt(u64, text, 10);
+                    if (field.enum_is_exhaustive) {
+                        var valid = false;
+                        for (field.enum_variants) |ev| {
+                            if (ev.value >= 0 and @as(u64, @intCast(ev.value)) == raw) {
+                                valid = true;
+                                break;
+                            }
+                        }
+                        if (!valid) return error.InvalidEnumValue;
+                    }
                     try writeUnsignedInt(out_bytes, field.int_bits, raw);
                 }
             },
@@ -1185,4 +1210,28 @@ test "TypeRegistry handles signed/FixedString/nested arrays, signed/u32/0-byte e
     const tag_off: usize = if (payload_off == 0) @sizeOf(i32) else 0;
     @as([*]u8, @ptrCast(&bad_opt_int.opt_int))[tag_off] = 2;
     try std.testing.expectError(error.InvalidBinaryData, reg.validateAndSanitizeBytes(desc, std.mem.asBytes(&bad_opt_int)));
+}
+
+test "parseFieldValue validates exhaustive numeric enum fallback while allowing non-exhaustive" {
+    const Exh = enum(u8) { a = 1, b = 3 };
+    const Open = enum(u8) { a = 1, _ };
+    const S = struct {
+        exh: Exh = .a,
+        open: Open = .a,
+    };
+    var reg = TypeRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    const desc = comptime meta.describeType(S);
+    var s: S = .{};
+
+    const f_exh = TypeRegistry.findField(&desc, "exh").?;
+    const exh_bytes = std.mem.asBytes(&s)[f_exh.offset .. f_exh.offset + f_exh.size];
+    try reg.parseFieldValue("3", f_exh, exh_bytes);
+    try std.testing.expectEqual(Exh.b, s.exh);
+    try std.testing.expectError(error.InvalidEnumValue, reg.parseFieldValue("99", f_exh, exh_bytes));
+
+    const f_open = TypeRegistry.findField(&desc, "open").?;
+    const open_bytes = std.mem.asBytes(&s)[f_open.offset .. f_open.offset + f_open.size];
+    try reg.parseFieldValue("42", f_open, open_bytes);
+    try std.testing.expectEqual(@as(u8, 42), @intFromEnum(s.open));
 }

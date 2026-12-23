@@ -501,9 +501,16 @@ pub const AssetServer = struct {
         errdefer _ = self.path_map.remove(.{ .type_id = type_id, .path = owned_path });
 
         if (self.config.enable_hot_reload) {
-            try self.watcher.watch(self.gpa, self.io, id, owned_path);
+            if (self.config.vfs) |vfs| {
+                if (try vfs.resolveHostPathAlloc(self.gpa, owned_path)) |host_path| {
+                    defer self.gpa.free(host_path);
+                    try self.watcher.watch(self.gpa, self.io, id, host_path);
+                }
+            } else {
+                try self.watcher.watch(self.gpa, self.io, id, owned_path);
+            }
         }
-        errdefer if (self.config.enable_hot_reload) self.watcher.unwatch(id);
+        errdefer if (self.config.enable_hot_reload) self.watcher.unwatch(self.gpa, id);
 
         const seq = self.shared.next_seq;
         self.shared.next_seq +%= 1;
@@ -647,7 +654,7 @@ pub const AssetServer = struct {
             return;
         }
         _ = self.path_map.remove(.{ .type_id = slot.type_id, .path = slot.path });
-        self.watcher.unwatch(id);
+        self.watcher.unwatch(self.gpa, id);
         var removed = self.slots.remove(self.gpa, id) orelse return;
         removed.manual_deps.deinit(self.gpa);
 

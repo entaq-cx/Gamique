@@ -55,10 +55,15 @@ fn buildPreOrder(arena: Allocator, boxes: []const UiBox, root: BoxIdx) ![]BoxIdx
     return order.items;
 }
 
+fn clampGrow(val: f32, min_v: f32, max_v: f32) f32 {
+    const lo: f32 = if (std.math.isFinite(min_v)) @max(min_v, 0.0) else 0.0;
+    const hi: f32 = if (std.math.isNan(max_v)) std.math.inf(f32) else @max(lo, max_v);
+    const v: f32 = if (std.math.isFinite(val)) val else lo;
+    return std.math.clamp(v, lo, hi);
+}
+
 fn clampSize(val: f32, spec: style_mod.SizeSpec) f32 {
-    const lo = spec.minSize();
-    const hi = spec.maxSize();
-    return std.math.clamp(val, lo, @max(lo, hi));
+    return clampGrow(val, spec.minSize(), spec.maxSize());
 }
 
 fn intrinsicLeafWidth(box: *const UiBox, fonts: ?*const font_mod.FontSystem) f32 {
@@ -71,11 +76,16 @@ fn intrinsicLeafWidth(box: *const UiBox, fonts: ?*const font_mod.FontSystem) f32
     }
     if (box.flags.draw_text and box.text.text.len > 0) {
         if (box.flags.draw_icon and box.icon != .none) w += box.layout.gap;
-        if (fonts) |fs| {
-            w += fs.measureSingleLine(box.text.text, @intFromEnum(box.text.font_slot), box.text.font_size, box.text.use_msdf);
-        } else {
-            w += @as(f32, @floatFromInt(box.text.text.len)) * box.text.font_size * 0.56;
+        var max_lw: f32 = 0.0;
+        var lines = std.mem.splitScalar(u8, box.text.text, '\n');
+        while (lines.next()) |line| {
+            const lw = if (fonts) |fs|
+                fs.measureSingleLine(line, @intFromEnum(box.text.font_slot), box.text.font_size, box.text.use_msdf)
+            else
+                @as(f32, @floatFromInt(line.len)) * box.text.font_size * 0.56;
+            if (lw > max_lw) max_lw = lw;
         }
+        w += max_lw;
     }
     return w;
 }
@@ -106,7 +116,7 @@ fn distributeFlexSpace(
                     if (is_width) cb.computed_size.x = sz else cb.computed_size.y = sz;
                 },
                 .grow => |g| {
-                    const sz = std.math.clamp(avail, @max(g.min, 0.0), @max(g.min, g.max));
+                    const sz = clampGrow(avail, g.min, g.max);
                     if (is_width) cb.computed_size.x = sz else cb.computed_size.y = sz;
                 },
                 else => {
@@ -250,9 +260,9 @@ pub fn solveLayout(
             },
             .grow => |g| {
                 b.computed_size.x = if (idx == root_idx)
-                    std.math.clamp(viewport_w, @max(g.min, 0.0), @max(g.min, g.max))
+                    clampGrow(viewport_w, g.min, g.max)
                 else
-                    @max(g.min, 0.0);
+                    if (std.math.isFinite(g.min)) @max(g.min, 0.0) else 0.0;
                 continue;
             },
             .fit_content => {},
@@ -304,22 +314,24 @@ pub fn solveLayout(
                 if (cb.layout.position_mode == .overlay_root) {
                     switch (cb.layout.width) {
                         .percent => |pct| cb.computed_size.x = @max(0.0, viewport_w * pct),
-                        .grow => |g| cb.computed_size.x = std.math.clamp(viewport_w, @max(g.min, 0.0), @max(g.min, g.max)),
+                        .grow => |g| cb.computed_size.x = clampGrow(viewport_w, g.min, g.max),
                         else => {},
                     }
                 } else if (cb.layout.position_mode == .absolute_parent) {
                     switch (cb.layout.width) {
                         .percent => |pct| cb.computed_size.x = @max(0.0, b.computed_size.x * pct),
-                        .grow => |g| cb.computed_size.x = std.math.clamp(b.computed_size.x, @max(g.min, 0.0), @max(g.min, g.max)),
+                        .grow => |g| cb.computed_size.x = clampGrow(b.computed_size.x, g.min, g.max),
                         else => {},
                     }
                 }
             }
         }
 
-        // Perform word-wrapping against finalized inner width
-        if (b.flags.draw_text and b.text.text.len > 0 and b.text.wrap == .word) {
+        // Perform word-wrapping (or explicit newline splitting when wrap == .none) against finalized inner width
+        const has_newline = b.flags.draw_text and b.text.text.len > 0 and (std.mem.indexOfScalar(u8, b.text.text, '\n') != null);
+        if (b.flags.draw_text and b.text.text.len > 0 and (b.text.wrap == .word or has_newline)) {
             const start: u32 = @intCast(wrapped_lines_out.items.len);
+            const wrap_w: f32 = if (b.text.wrap == .word) inner_w else 0.0;
             if (fonts) |fs| {
                 var tmp_lines: std.ArrayList(font_mod.FontSystem.WrappedLine) = .empty;
                 const count = try fs.wrapText(
@@ -327,7 +339,7 @@ pub fn solveLayout(
                     b.text.text,
                     @intFromEnum(b.text.font_slot),
                     b.text.font_size,
-                    inner_w,
+                    wrap_w,
                     b.text.use_msdf,
                     &tmp_lines,
                 );
@@ -376,9 +388,9 @@ pub fn solveLayout(
             },
             .grow => |g| {
                 b.computed_size.y = if (idx == root_idx)
-                    std.math.clamp(viewport_h, @max(g.min, 0.0), @max(g.min, g.max))
+                    clampGrow(viewport_h, g.min, g.max)
                 else
-                    @max(g.min, 0.0);
+                    if (std.math.isFinite(g.min)) @max(g.min, 0.0) else 0.0;
                 continue;
             },
             .fit_content => {},
@@ -439,6 +451,11 @@ pub fn solveLayout(
         const inner_w = @max(0.0, b.computed_size.x - b.layout.padding.horizontal());
         const inner_h = @max(0.0, b.computed_size.y - b.layout.padding.vertical());
 
+        const clips_self = b.flags.clip_children or b.layout.overflow_x != .visible or b.layout.overflow_y != .visible;
+        if (clips_self) {
+            b.clip_rect = style_mod.intersectRect(b.clip_rect, b.rect);
+        }
+
         if (b.first_child != null_box) {
             try distributeFlexSpace(arena, boxes, idx, false, inner_h);
 
@@ -453,14 +470,14 @@ pub fn solveLayout(
                 if (cb.layout.position_mode == .overlay_root) {
                     switch (cb.layout.height) {
                         .percent => |pct| cb.computed_size.y = @max(0.0, viewport_h * pct),
-                        .grow => |g| cb.computed_size.y = std.math.clamp(viewport_h, @max(g.min, 0.0), @max(g.min, g.max)),
+                        .grow => |g| cb.computed_size.y = clampGrow(viewport_h, g.min, g.max),
                         else => {},
                     }
                     continue;
                 } else if (cb.layout.position_mode == .absolute_parent) {
                     switch (cb.layout.height) {
                         .percent => |pct| cb.computed_size.y = @max(0.0, b.computed_size.y * pct),
-                        .grow => |g| cb.computed_size.y = std.math.clamp(b.computed_size.y, @max(g.min, 0.0), @max(g.min, g.max)),
+                        .grow => |g| cb.computed_size.y = clampGrow(b.computed_size.y, g.min, g.max),
                         else => {},
                     }
                     continue;
@@ -516,11 +533,7 @@ pub fn solveLayout(
                 },
             }
 
-            const parent_clips = b.flags.clip_children or b.layout.overflow_x != .visible or b.layout.overflow_y != .visible;
-            const child_clip_base = if (parent_clips)
-                style_mod.intersectRect(b.clip_rect, b.rect)
-            else
-                b.clip_rect;
+            const child_clip_base = b.clip_rect;
 
             var cursor_x = b.rect.x + b.layout.padding.left - scroll.x + (if (b.layout.direction == .row) main_offset else 0.0);
             var cursor_y = b.rect.y + b.layout.padding.top - scroll.y + (if (b.layout.direction == .column) main_offset else 0.0);
@@ -570,6 +583,14 @@ pub fn solveLayout(
                         cb.rect = math.Rect.init(px, py, cb.computed_size.x, cb.computed_size.y);
                         cb.clip_rect = vp_rect;
                     },
+                }
+            }
+        } else {
+            b.content_size = math.Vec2.zero;
+            b.scroll_offset = math.Vec2.zero;
+            if (scroll_lookup.clamp_fn) |cf| {
+                if (b.layout.overflow_x == .scroll or b.layout.overflow_y == .scroll) {
+                    cf(scroll_lookup.ctx, b.id, math.Vec2.zero, math.Vec2.zero);
                 }
             }
         }

@@ -241,10 +241,11 @@ pub const Timeline = struct {
     }
 
     pub fn addEvent(self: *Timeline, gpa: Allocator, time_s: f32, name: []const u8, tag: u32, payload_f32: f32) !void {
+        try self.owned_event_names.ensureUnusedCapacity(gpa, 1);
+        try self.events.ensureUnusedCapacity(gpa, 1);
         const owned_name = try gpa.dupe(u8, name);
-        errdefer gpa.free(owned_name);
-        try self.owned_event_names.append(gpa, owned_name);
-        try self.events.append(gpa, .{
+        self.owned_event_names.appendAssumeCapacity(owned_name);
+        self.events.appendAssumeCapacity(.{
             .time_s = time_s,
             .name = owned_name,
             .tag = tag,
@@ -277,18 +278,67 @@ pub const Timeline = struct {
             const ptr = dst_bytes + field.offset;
             switch (tr.channel) {
                 .scalar => switch (field.kind) {
-                    .float => if (field.size == @sizeOf(f32)) {
-                        @memcpy(ptr[0..@sizeOf(f32)], std.mem.asBytes(&v[0]));
-                        written += 1;
-                    } else if (field.size == @sizeOf(f64)) {
-                        const d: f64 = @floatCast(v[0]);
-                        @memcpy(ptr[0..@sizeOf(f64)], std.mem.asBytes(&d));
-                        written += 1;
+                    .float => if (std.math.isFinite(v[0])) {
+                        if (field.size == @sizeOf(f32)) {
+                            @memcpy(ptr[0..@sizeOf(f32)], std.mem.asBytes(&v[0]));
+                            written += 1;
+                        } else if (field.size == @sizeOf(f64)) {
+                            const d: f64 = @floatCast(v[0]);
+                            @memcpy(ptr[0..@sizeOf(f64)], std.mem.asBytes(&d));
+                            written += 1;
+                        }
                     },
-                    .int => if (field.size == @sizeOf(i32)) {
-                        const iv: i32 = @intFromFloat(@round(v[0]));
-                        @memcpy(ptr[0..@sizeOf(i32)], std.mem.asBytes(&iv));
-                        written += 1;
+                    .int => if (std.math.isFinite(v[0])) {
+                        const r: f64 = @round(@as(f64, v[0]));
+                        if (field.is_signed) {
+                            switch (field.size) {
+                                1 => {
+                                    const iv: i8 = @intFromFloat(std.math.clamp(r, @as(f64, std.math.minInt(i8)), @as(f64, std.math.maxInt(i8))));
+                                    @memcpy(ptr[0..1], std.mem.asBytes(&iv));
+                                    written += 1;
+                                },
+                                2 => {
+                                    const iv: i16 = @intFromFloat(std.math.clamp(r, @as(f64, std.math.minInt(i16)), @as(f64, std.math.maxInt(i16))));
+                                    @memcpy(ptr[0..2], std.mem.asBytes(&iv));
+                                    written += 1;
+                                },
+                                4 => {
+                                    const iv: i32 = @intFromFloat(std.math.clamp(r, @as(f64, std.math.minInt(i32)), @as(f64, std.math.maxInt(i32))));
+                                    @memcpy(ptr[0..4], std.mem.asBytes(&iv));
+                                    written += 1;
+                                },
+                                8 => {
+                                    const iv: i64 = @intFromFloat(std.math.clamp(r, @as(f64, -9.223372036854776e18), @as(f64, 9.223372036854775e18)));
+                                    @memcpy(ptr[0..8], std.mem.asBytes(&iv));
+                                    written += 1;
+                                },
+                                else => {},
+                            }
+                        } else {
+                            switch (field.size) {
+                                1 => {
+                                    const uv: u8 = @intFromFloat(std.math.clamp(r, 0.0, @as(f64, std.math.maxInt(u8))));
+                                    @memcpy(ptr[0..1], std.mem.asBytes(&uv));
+                                    written += 1;
+                                },
+                                2 => {
+                                    const uv: u16 = @intFromFloat(std.math.clamp(r, 0.0, @as(f64, std.math.maxInt(u16))));
+                                    @memcpy(ptr[0..2], std.mem.asBytes(&uv));
+                                    written += 1;
+                                },
+                                4 => {
+                                    const uv: u32 = @intFromFloat(std.math.clamp(r, 0.0, @as(f64, std.math.maxInt(u32))));
+                                    @memcpy(ptr[0..4], std.mem.asBytes(&uv));
+                                    written += 1;
+                                },
+                                8 => {
+                                    const uv: u64 = @intFromFloat(std.math.clamp(r, 0.0, @as(f64, 1.844674407370955e19)));
+                                    @memcpy(ptr[0..8], std.mem.asBytes(&uv));
+                                    written += 1;
+                                },
+                                else => {},
+                            }
+                        }
                     },
                     .bool => if (field.size == @sizeOf(bool)) {
                         const bv: bool = v[0] >= 0.5;
@@ -297,27 +347,27 @@ pub const Timeline = struct {
                     },
                     else => {},
                 },
-                .vec2 => if (field.size == @sizeOf(math.Vec2)) {
+                .vec2 => if (field.kind == .vec2 and field.size == @sizeOf(math.Vec2)) {
                     const out = math.Vec2.init(v[0], v[1]);
                     @memcpy(ptr[0..@sizeOf(math.Vec2)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .vec3 => if (field.size == @sizeOf(math.Vec3)) {
+                .vec3 => if (field.kind == .vec3 and field.size == @sizeOf(math.Vec3)) {
                     const out = math.Vec3.init(v[0], v[1], v[2]);
                     @memcpy(ptr[0..@sizeOf(math.Vec3)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .vec4 => if (field.size == @sizeOf(math.Vec4)) {
+                .vec4 => if (field.kind == .vec4 and field.size == @sizeOf(math.Vec4)) {
                     const out = math.Vec4.init(v[0], v[1], v[2], v[3]);
                     @memcpy(ptr[0..@sizeOf(math.Vec4)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .color => if (field.size == @sizeOf(math.Color)) {
+                .color => if (field.kind == .color and field.size == @sizeOf(math.Color)) {
                     const out = math.Color.rgba(v[0], v[1], v[2], v[3]);
                     @memcpy(ptr[0..@sizeOf(math.Color)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .quat_euler => if (field.size == @sizeOf(math.Quat)) {
+                .quat_euler => if (field.kind == .quat and field.size == @sizeOf(math.Quat)) {
                     const q = math.Quat.fromEulerXYZ(
                         math.radians(v[0]),
                         math.radians(v[1]),
@@ -387,7 +437,7 @@ pub const TimelinePlayer = struct {
         dt_s: f32,
         out_events: ?*std.ArrayList(TimelineEvent),
     ) !void {
-        if (!self.playing or !std.math.isFinite(dt_s) or dt_s <= 0.0) return;
+        if (!self.playing or !std.math.isFinite(dt_s) or !std.math.isFinite(self.speed) or dt_s <= 0.0) return;
         const dur = self.timeline.duration_s;
         if (dur <= 1e-6) {
             if (self.started_emit_pending) {
@@ -403,48 +453,102 @@ pub const TimelinePlayer = struct {
         const inc_start = self.started_emit_pending;
         self.started_emit_pending = false;
         const delta = dt_s * self.speed;
+        if (!std.math.isFinite(delta)) return;
 
         switch (self.timeline.wrap) {
             .clamp => {
                 const next_t = std.math.clamp(prev_t + delta, 0.0, dur);
                 if (out_events) |ev| {
-                    try self.timeline.collectEventsInRange(gpa, prev_t, next_t, inc_start, ev);
+                    if (delta >= 0.0) {
+                        try self.timeline.collectEventsInRange(gpa, prev_t, next_t, inc_start, ev);
+                    } else {
+                        for (self.timeline.events.items) |event| {
+                            if (event.time_s < prev_t and event.time_s >= next_t) {
+                                try ev.append(gpa, event);
+                            }
+                        }
+                    }
                 }
                 self.time_s = next_t;
-                if (next_t >= dur and delta > 0.0) {
+                if ((next_t >= dur and delta > 0.0) or (next_t <= 0.0 and delta < 0.0)) {
                     self.playing = false;
                 }
             },
             .loop => {
-                var rem = delta;
-                var cur = prev_t;
-                var first = inc_start;
-                while (rem > 0.0) {
-                    const space = dur - cur;
-                    if (rem < space) {
-                        const nxt = cur + rem;
-                        if (out_events) |ev| {
-                            try self.timeline.collectEventsInRange(gpa, cur, nxt, first, ev);
+                if (delta == 0.0) return;
+                // Cap full loop event emissions for astronomically large deltas to avoid hangs.
+                const max_loops: usize = 64;
+                if (delta > 0.0) {
+                    var rem = delta;
+                    if (rem > dur * @as(f32, @floatFromInt(max_loops))) rem = @mod(rem, dur) + dur;
+                    var cur = prev_t;
+                    var first = inc_start;
+                    var iters: usize = 0;
+                    while (rem > 0.0 and iters < max_loops + 2) : (iters += 1) {
+                        const space = dur - cur;
+                        if (rem < space) {
+                            const nxt = cur + rem;
+                            if (out_events) |ev| {
+                                try self.timeline.collectEventsInRange(gpa, cur, nxt, first, ev);
+                            }
+                            cur = nxt;
+                            rem = 0.0;
+                        } else {
+                            if (out_events) |ev| {
+                                try self.timeline.collectEventsInRange(gpa, cur, dur, first, ev);
+                            }
+                            rem -= space;
+                            cur = 0.0;
+                            first = true;
                         }
-                        cur = nxt;
-                        rem = 0.0;
-                    } else {
-                        if (out_events) |ev| {
-                            try self.timeline.collectEventsInRange(gpa, cur, dur, first, ev);
-                        }
-                        rem -= space;
-                        cur = 0.0;
-                        first = true;
                     }
+                    self.time_s = @mod(cur, dur);
+                } else {
+                    var rem = -delta;
+                    if (rem > dur * @as(f32, @floatFromInt(max_loops))) rem = @mod(rem, dur) + dur;
+                    var cur = prev_t;
+                    var iters: usize = 0;
+                    while (rem > 0.0 and iters < max_loops + 2) : (iters += 1) {
+                        const space = cur;
+                        if (rem < space) {
+                            const nxt = cur - rem;
+                            if (out_events) |ev| {
+                                for (self.timeline.events.items) |event| {
+                                    if (event.time_s < cur and event.time_s >= nxt) {
+                                        try ev.append(gpa, event);
+                                    }
+                                }
+                            }
+                            cur = nxt;
+                            rem = 0.0;
+                        } else {
+                            if (out_events) |ev| {
+                                for (self.timeline.events.items) |event| {
+                                    if (event.time_s < cur and event.time_s >= 0.0) {
+                                        try ev.append(gpa, event);
+                                    }
+                                }
+                            }
+                            rem -= space;
+                            cur = dur;
+                        }
+                    }
+                    self.time_s = if (cur >= dur) dur else @max(cur, 0.0);
                 }
-                self.time_s = cur;
             },
             .ping_pong => {
-                var rem = delta;
+                if (delta == 0.0) return;
+                const period = dur * 2.0;
+                const max_legs: usize = 128;
+                var rem = @abs(delta);
+                var dir = if (delta >= 0.0) self.direction else -self.direction;
+                if (rem > period * @as(f32, @floatFromInt(max_legs / 2))) {
+                    rem = @mod(rem, period) + period;
+                }
                 var cur = prev_t;
-                var dir = self.direction;
                 var first = inc_start;
-                while (rem > 0.0) {
+                var iters: usize = 0;
+                while (rem > 0.0 and iters < max_legs + 2) : (iters += 1) {
                     if (dir >= 0.0) {
                         const space = dur - cur;
                         if (rem < space) {
@@ -488,7 +592,7 @@ pub const TimelinePlayer = struct {
                     }
                 }
                 self.time_s = cur;
-                self.direction = dir;
+                self.direction = if (delta >= 0.0) dir else -dir;
             },
         }
     }

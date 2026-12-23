@@ -157,4 +157,5 @@ pub fn main(init: std.process.Init) !void {
 
     const mem = tracker.snapshot();
     try core.compat.printStdout(io, "Peak heap: {d} B | Live leaked bytes: {d} B\n", .{ mem.peak_bytes, mem.live_bytes });
+    if (mem.live_bytes != 0) return error.MemoryLeakDetected;
 }

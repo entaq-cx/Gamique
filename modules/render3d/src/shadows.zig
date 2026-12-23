@@ -83,7 +83,10 @@ pub fn computeCsmCascades(
         for (corners) |c| center = center.add(c);
         center = center.scale(1.0 / 8.0);
 
-        const h_far = cur_split * tan_half_fov;
+        const h_far = if (cam.projection == .orthographic)
+            @max(cam.ortho_half_height, 0.001)
+        else
+            cur_split * tan_half_fov;
         const w_far = h_far * safe_aspect;
         const half_len = (cur_split - prev_split) * 0.5;
         const raw_radius = @sqrt(w_far * w_far + h_far * h_far + half_len * half_len);
@@ -599,4 +602,32 @@ test "ShadowSystem.allocTile and allocatePointShadow keep atlas state atomic on 
     try std.testing.expectEqual(@as(u32, 7), ss.next_tile);
     try std.testing.expectEqual(@as(usize, 7), ss.atlas_entries.items.len);
     try std.testing.expectEqual(@as(usize, 7), ss.atlas_tasks.items.len);
+}
+
+test "computeCsmCascades covers full orthographic frustum corners" {
+    const cam: Camera3D = .{
+        .position = math.Vec3.init(0.0, 10.0, 20.0),
+        .target = math.Vec3.init(0.0, 0.0, 0.0),
+        .projection = .orthographic,
+        .ortho_half_height = 20.0,
+        .fov_y_degrees = 10.0,
+        .near = 0.1,
+        .far = 200.0,
+    };
+    const aspect: f32 = 16.0 / 9.0;
+    const sun_dir = math.Vec3.init(0.4, 0.85, 0.35).normalize();
+    const cascades = computeCsmCascades(cam, aspect, sun_dir, .{ .csm_resolution = 1024, .csm_max_distance = 200.0 });
+
+    var prev_split: f32 = @max(cam.near, 0.05);
+    for (cascades) |c| {
+        const corners = cam.frustumCornersWorld(aspect, prev_split, c.split_depth);
+        for (corners) |p| {
+            const clip = c.view_proj.mulVec4(p.extend(1.0));
+            const ndc = clip.xyz().scale(1.0 / clip.w);
+            try std.testing.expect(ndc.x >= -1.001 and ndc.x <= 1.001);
+            try std.testing.expect(ndc.y >= -1.001 and ndc.y <= 1.001);
+            try std.testing.expect(ndc.z >= -0.001 and ndc.z <= 1.001);
+        }
+        prev_split = c.split_depth;
+    }
 }

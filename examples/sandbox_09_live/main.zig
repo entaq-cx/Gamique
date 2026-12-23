@@ -140,6 +140,7 @@ pub fn main(init: std.process.Init) !void {
         var clock = gq.platform.FrameClock.init(io, 60);
         var input_state: gq.platform.InputState = .{};
         var frame_index: u64 = 0;
+        defer dev.waitIdle();
 
         while (true) {
             frame_arena.reset();
@@ -254,5 +255,11 @@ pub fn main(init: std.process.Init) !void {
                 if (frame_index >= limit) break;
             }
         }
+    }
+
+    const snap = tracker.snapshot();
+    if (snap.live_bytes != 0) {
+        gq.core.log.app.err("sandbox_09_live leaked {d} bytes ({d} live allocations)", .{ snap.live_bytes, snap.live_allocations });
+        return error.MemoryLeakDetected;
     }
 }

@@ -443,9 +443,15 @@ test "Production texture formats (HDR, KTX2 BC7/ASTC, Baseline JPEG) round-trip 
     var hdr_tex = try decodeTexture(gpa, hdr_bytes);
     defer TextureAsset.deinit(gpa, &hdr_tex);
     try std.testing.expectEqual(PixelFormat.rgba32_float, hdr_tex.format);
-    const out_f32: [*]const f32 = @ptrCast(@alignCast(hdr_tex.mips[0].data.ptr));
-    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out_f32[0], 0.05);
-    try std.testing.expectApproxEqAbs(@as(f32, 4.0), out_f32[5], 0.05);
+    const readF32 = struct {
+        fn at(buf: []const u8, idx: usize) f32 {
+            var v: f32 = undefined;
+            @memcpy(std.mem.asBytes(&v), buf[idx * 4 ..][0..4]);
+            return v;
+        }
+    }.at;
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), readF32(hdr_tex.mips[0].data, 0), 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), readF32(hdr_tex.mips[0].data, 5), 0.05);
 
     // 2. KTX2 BC7_SRGB mip chain round-trip
     const mip0: [64]u8 = @splat(0x77);
@@ -468,4 +474,340 @@ test "Production texture formats (HDR, KTX2 BC7/ASTC, Baseline JPEG) round-trip 
     try std.testing.expectEqual(@as(u32, 8), jpg_tex.height);
     const got_luma: i32 = jpg_tex.mips[0].data[0];
     try std.testing.expect(@abs(got_luma - 200) <= 3);
+}
+
+test "AssetDatabase.registerOrUpdate and moveAsset are double-free safe under OOM" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    const fgpa = failing.allocator();
+
+    var db = AssetDatabase.init(fgpa);
+    defer db.deinit();
+
+    var saw_oom = false;
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        const uid = AssetUuid.fromSeed(100 + i);
+        var path_buf: [64]u8 = undefined;
+        const p = try std.fmt.bufPrint(&path_buf, "assets/item_{d}.txt", .{i});
+
+        var step: usize = 0;
+        while (step < 12) : (step += 1) {
+            var meta: AssetMeta = .{ .uuid = uid, .importer = .generic, .source_hash = 0xABC0 + i };
+            try meta.setSetting(fgpa, "key", "val");
+            failing.fail_index = failing.alloc_index + step;
+            const res = db.registerOrUpdate(p, meta);
+            failing.fail_index = std.math.maxInt(usize);
+            if (res) |_| {
+                break;
+            } else |err| {
+                meta.deinit(fgpa);
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+            }
+        }
+        try std.testing.expect(db.resolvePath(uid) != null);
+        try std.testing.expect(db.uuidForPath(p) != null);
+    }
+
+    // Update existing UUID with new path and settings under OOM sweep
+    const update_uid = AssetUuid.fromSeed(100);
+    var ustep: usize = 0;
+    while (ustep < 12) : (ustep += 1) {
+        var meta: AssetMeta = .{ .uuid = update_uid, .importer = .texture, .source_hash = 0xDEAD_BEEF };
+        try meta.setSetting(fgpa, "srgb", "true");
+        failing.fail_index = failing.alloc_index + ustep;
+        const res = db.registerOrUpdate("assets/renamed_0.png", meta);
+        failing.fail_index = std.math.maxInt(usize);
+        if (res) |_| {
+            break;
+        } else |err| {
+            meta.deinit(fgpa);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expectEqualStrings("assets/renamed_0.png", db.resolvePath(update_uid).?);
+    try std.testing.expect(db.uuidForPath("assets/renamed_0.png").?.eql(update_uid));
+
+    // moveAsset under OOM sweep
+    var mstep: usize = 0;
+    while (mstep < 12) : (mstep += 1) {
+        failing.fail_index = failing.alloc_index + mstep;
+        const res = db.moveAsset("assets/renamed_0.png", "assets/moved_0.png");
+        failing.fail_index = std.math.maxInt(usize);
+        if (res) |moved| {
+            try std.testing.expect(moved);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expectEqualStrings("assets/moved_0.png", db.resolvePath(update_uid).?);
+    try std.testing.expect(db.uuidForPath("assets/moved_0.png").?.eql(update_uid));
+    try std.testing.expect(saw_oom);
+}
+
+test "decodeHdr works on unaligned byte-aligned arena allocations" {
+    const gpa = std.testing.allocator;
+    const hdr_px = [_]f32{
+        1.5, 0.25, 0.75, 1.0,
+        3.0, 2.0,  0.5,  1.0,
+    };
+    const hdr_bytes = try encodeHdr(gpa, 2, 1, &hdr_px);
+    defer gpa.free(hdr_bytes);
+
+    var arena = core.FrameArena.init(gpa);
+    defer arena.deinit();
+    // Force a non-4-byte-aligned allocation cursor inside the arena.
+    const pad = try arena.allocator().alloc(u8, 1);
+    _ = pad;
+
+    var tex = try decodeHdr(arena.allocator(), hdr_bytes);
+    try std.testing.expectEqual(@as(u32, 2), tex.width);
+    try std.testing.expectEqual(@as(u32, 1), tex.height);
+    var px0: [4]f32 = undefined;
+    @memcpy(std.mem.asBytes(&px0), tex.mips[0].data[0..16]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), px0[0], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), px0[1], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), px0[2], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), px0[3], 0.05);
+    TextureAsset.deinit(arena.allocator(), &tex);
+}
+
+test "Untrusted .gpak, LZ4, KTX2, JPEG, and PNG parsers reject malformed/overflow inputs safely" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. .gpak invalid compression enum (>= 2) returns error.InvalidPak instead of panicking.
+    {
+        var writer = PakWriter.init(gpa);
+        defer writer.deinit();
+        try writer.addFile("data.bin", "0123456789abcdefghijklmnopqrstuvwxyz0123456789", false);
+        const pak_bytes = try writer.finishBytes(gpa);
+        defer gpa.free(pak_bytes);
+
+        // Patch entry compression byte (using @offsetOf for exact layout)
+        var bad = try gpa.dupe(u8, pak_bytes);
+        defer gpa.free(bad);
+        const entry_off = bad.len - @sizeOf(PakEntry);
+        bad[entry_off + @offsetOf(PakEntry, "compression")] = 99;
+        // Recompute table checksum so openMemory succeeds and readFile hits the enum check
+        const new_crc = std.hash.XxHash64.hash(0, bad[entry_off..]);
+        std.mem.writeInt(u64, bad[24..32], new_crc, .little);
+
+        var pak = try PakArchive.openMemory(gpa, bad, false);
+        defer pak.deinit();
+        try std.testing.expectError(error.InvalidPak, pak.readFile(gpa, "data.bin"));
+
+        // 2. Vfs.readFileAlloc enforces max_bytes on mounted .gpak archives
+        var good_pak = try PakArchive.openMemory(gpa, pak_bytes, false);
+        defer good_pak.deinit();
+        var my_vfs = Vfs.init(gpa, io);
+        defer my_vfs.deinit();
+        try my_vfs.mountPakRef("assets", &good_pak, 10);
+        try std.testing.expectError(error.FileTooBig, my_vfs.readFileAlloc(gpa, "assets/data.bin", 16));
+    }
+
+    // 3. LZ4 overflow/truncated extension bytes fail cleanly
+    {
+        const bad_lz4 = [_]u8{ 0xF0, 0xFF, 0xFF, 0xFF, 0xFF };
+        try std.testing.expectError(error.CorruptCompressedData, lz4Decompress(gpa, &bad_lz4, 32));
+    }
+
+    // 4. KTX2 huge uncomp_len & offset overflow fail cleanly before allocation
+    {
+        var ktx: [80 + 24]u8 = @splat(0);
+        @memcpy(ktx[0..12], &formats.ktx2_identifier);
+        std.mem.writeInt(u32, ktx[12..16], 37, .little); // rgba8_unorm
+        std.mem.writeInt(u32, ktx[20..24], 4, .little);
+        std.mem.writeInt(u32, ktx[24..28], 4, .little);
+        std.mem.writeInt(u32, ktx[36..40], 1, .little); // faceCount
+        std.mem.writeInt(u32, ktx[40..44], 1, .little); // levelCount
+        std.mem.writeInt(u32, ktx[44..48], 3, .little); // zlib
+        std.mem.writeInt(u64, ktx[80..88], 104, .little);
+        std.mem.writeInt(u64, ktx[88..96], 0, .little);
+        std.mem.writeInt(u64, ktx[96..104], 1024 * 1024 * 1024, .little); // 1 GiB claim on 4x4 tex
+        try std.testing.expectError(error.InvalidKtx2, decodeKtx2(gpa, &ktx));
+
+        // Offset + length overflow
+        std.mem.writeInt(u64, ktx[80..88], std.math.maxInt(u64) - 4, .little);
+        std.mem.writeInt(u64, ktx[88..96], 16, .little);
+        try std.testing.expectError(error.InvalidKtx2, decodeKtx2(gpa, &ktx));
+    }
+
+    // 5. JPEG rejects > 16384 dimensions cleanly (and wraps dc_pred on maximal DC diffs)
+    {
+        var bad_jpg: [21]u8 = .{
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x0B, 8, 0xFF, 0xFF, 0xFF, 0xFF, 1, 1, 0x11, 0,
+            0xFF, 0xDA, 0x00, 0x03, 0, 0xFF,
+        };
+        try std.testing.expectError(error.InvalidJpeg, decodeJpeg(gpa, &bad_jpg));
+    }
+
+    // 6. PNG missing IHDR and interlaced PNG must be rejected cleanly
+    {
+        const png_sig = [_]u8{ 137, 80, 78, 71, 13, 10, 26, 10 };
+        var no_ihdr: std.ArrayList(u8) = .empty;
+        defer no_ihdr.deinit(gpa);
+        try no_ihdr.appendSlice(gpa, &png_sig);
+        try no_ihdr.appendSlice(gpa, &.{ 0, 0, 0, 0, 'I', 'D', 'A', 'T', 0, 0, 0, 0 });
+        try std.testing.expectError(error.InvalidPng, decodePngAsset(gpa, no_ihdr.items));
+
+        var interlaced: std.ArrayList(u8) = .empty;
+        defer interlaced.deinit(gpa);
+        try interlaced.appendSlice(gpa, &png_sig);
+        // IHDR: 1x1, depth=8, color=6, comp=0, filter=0, interlace=1 (Adam7)
+        try interlaced.appendSlice(gpa, &.{
+            0, 0, 0, 13, 'I', 'H', 'D', 'R',
+            0, 0, 0, 1,  0,   0,   0,   1,
+            8, 6, 0, 0,  1,   0,   0,   0, 0,
+        });
+        try std.testing.expectError(error.UnsupportedPng, decodePngAsset(gpa, interlaced.items));
+    }
+}
+
+test "assets P2 regressions: KTX2 cubemap mipCount, HDR +Inf/old-RLE, JPEG subsampling, absolute recursive scan, VFS hot-reload, ManifestAsset OOM" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. KTX2 cubemap (faceCount=6, levelCount=2) reports logical mipCount() == 2.
+    {
+        const mip0_bytes = 2 * 2 * 4 * 6;
+        const mip1_bytes = 1 * 1 * 4 * 6;
+        const data_off: usize = 80 + 2 * 24;
+        var ktx = try gpa.alloc(u8, data_off + mip0_bytes + mip1_bytes);
+        defer gpa.free(ktx);
+        @memset(ktx, 0);
+        @memcpy(ktx[0..12], &formats.ktx2_identifier);
+        std.mem.writeInt(u32, ktx[12..16], 37, .little); // rgba8_unorm
+        std.mem.writeInt(u32, ktx[20..24], 2, .little); // width
+        std.mem.writeInt(u32, ktx[24..28], 2, .little); // height
+        std.mem.writeInt(u32, ktx[36..40], 6, .little); // faceCount
+        std.mem.writeInt(u32, ktx[40..44], 2, .little); // levelCount
+        std.mem.writeInt(u32, ktx[44..48], 0, .little); // scheme none
+        std.mem.writeInt(u64, ktx[80..88], data_off, .little);
+        std.mem.writeInt(u64, ktx[88..96], mip0_bytes, .little);
+        std.mem.writeInt(u64, ktx[96..104], mip0_bytes, .little);
+        std.mem.writeInt(u64, ktx[104..112], data_off + mip0_bytes, .little);
+        std.mem.writeInt(u64, ktx[112..120], mip1_bytes, .little);
+        std.mem.writeInt(u64, ktx[120..128], mip1_bytes, .little);
+        var tex = try decodeKtx2(gpa, ktx);
+        defer TextureAsset.deinit(gpa, &tex);
+        try std.testing.expectEqual(@as(usize, 2), tex.mipCount());
+    }
+
+    // 2. encodeHdr sanitizes +Inf and NaN without panicking; decodeHdr handles old-style RLE.
+    {
+        const hdr_px = [_]f32{
+            std.math.inf(f32), std.math.nan(f32), 1.0, 1.0,
+            0.5,               1.5,               0.2, 1.0,
+        };
+        const enc = try encodeHdr(gpa, 2, 1, &hdr_px);
+        defer gpa.free(enc);
+        var dec = try decodeHdr(gpa, enc);
+        defer TextureAsset.deinit(gpa, &dec);
+        try std.testing.expectEqual(@as(u32, 2), dec.width);
+
+        // Old-style Radiance RLE: pixel (128,64,32,128) repeated 3 more times via (1,1,1,3).
+        const old_rle = "#?RADIANCE\n\n-Y 1 +X 4\n" ++ [_]u8{
+            128, 64, 32, 128,
+            1,   1,  1,  3,
+        };
+        var dec_rle = try decodeHdr(gpa, old_rle);
+        defer TextureAsset.deinit(gpa, &dec_rle);
+        const f0 = std.mem.bytesToValue([4]f32, dec_rle.mips[0].data[0..16]);
+        const f3 = std.mem.bytesToValue([4]f32, dec_rle.mips[0].data[48..64]);
+        try std.testing.expectApproxEqAbs(f0[0], f3[0], 1e-6);
+        try std.testing.expectApproxEqAbs(f0[1], f3[1], 1e-6);
+        try std.testing.expectApproxEqAbs(f0[2], f3[2], 1e-6);
+    }
+
+    // 3. decodeJpeg rejects unsupported 4:1:1 / cb.h=2 subsampling factors.
+    {
+        const jpg_411 = [_]u8{
+            0xFF, 0xD8,
+            0xFF, 0xC0, 0x00, 0x11, 8, 0x00, 0x08, 0x00, 0x08, 3,
+            1, 0x41, 0, // Y h=4, v=1
+            2, 0x11, 1, // Cb
+            3, 0x11, 1, // Cr
+            0xFF, 0xDA, 0x00, 0x03, 0, 0xFF,
+        };
+        try std.testing.expectError(error.UnsupportedJpeg, decodeJpeg(gpa, &jpg_411));
+    }
+
+    // 4. Vfs.exists, AssetDatabase.scanDirectory (recursive + absolute), and VFS hot-reload.
+    {
+        std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};
+        const base = ".zig-cache/tmp_assets_p2";
+        std.Io.Dir.cwd().deleteTree(io, base) catch {};
+        defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+        try std.Io.Dir.cwd().createDir(io, base, .default_dir);
+        try std.Io.Dir.cwd().createDir(io, base ++ "/nested", .default_dir);
+        try core.compat.writeFileAll(io, base ++ "/nested/item.txt", "hello-v1");
+
+        const abs_base = try std.Io.Dir.cwd().realPathFileAlloc(io, base, gpa);
+        defer gpa.free(abs_base);
+
+        var db = AssetDatabase.init(gpa);
+        defer db.deinit();
+        const found = try db.scanDirectory(io, abs_base);
+        try std.testing.expectEqual(@as(usize, 1), found);
+
+        var test_vfs = Vfs.init(gpa, io);
+        defer test_vfs.deinit();
+        try test_vfs.mountDirectory("assets", abs_base, 10);
+        try std.testing.expect(test_vfs.exists("assets/nested/item.txt"));
+
+        var srv = try AssetServer.init(gpa, io, .{
+            .worker_count = 0,
+            .vfs = &test_vfs,
+            .enable_hot_reload = true,
+            .hot_reload_poll_interval_s = 0.05,
+        });
+        defer srv.deinit();
+
+        const txt_handle = try srv.load(TextAsset, "assets/nested/item.txt");
+        try srv.update(0.0);
+        try std.testing.expectEqualStrings("hello-v1", srv.get(TextAsset, txt_handle).?.text);
+
+        // Modify underlying file and bump mtime so VFS hot-reload triggers.
+        const abs_file = try std.fmt.allocPrint(gpa, "{s}/nested/item.txt", .{abs_base});
+        defer gpa.free(abs_file);
+        try core.compat.writeFileAll(io, abs_file, "hello-v2");
+        {
+            var f = try std.Io.Dir.openFileAbsolute(io, abs_file, .{ .mode = .read_write });
+            defer f.close(io);
+            const cur = try core.compat.fileMtimeNs(io, abs_file);
+            try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = cur + 2_000_000_000 } } });
+        }
+        try srv.update(0.1);
+        try srv.update(0.0);
+        try std.testing.expectEqualStrings("hello-v2", srv.get(TextAsset, txt_handle).?.text);
+    }
+
+    // 5. ManifestAsset.loadFn leaks zero bytes under every OOM failure point.
+    const OomCtx = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const vtable = ManifestAsset.loader();
+            var deps: std.ArrayList([]u8) = .empty;
+            defer {
+                for (deps.items) |d| alloc.free(d);
+                deps.deinit(alloc);
+            }
+            var ctx: LoadContext = .{
+                .gpa = alloc,
+                .io = std.testing.io,
+                .path = "m.manifest",
+                .raw_bytes = "name=hero\nversion=2\ndep=tex.png\n",
+                .discovered_deps = &deps,
+            };
+            const ptr = try vtable.loadFn(vtable.ctx, &ctx);
+            vtable.destroyFn(alloc, ptr);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, OomCtx.run, .{});
 }

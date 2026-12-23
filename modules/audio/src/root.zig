@@ -526,3 +526,476 @@ test "FLAC and Ogg Vorbis decoders decode valid streams and auto-detect via deco
     var mix_out: [128 * 2]f32 = undefined;
     audio.renderFrames(&mix_out);
 }
+
+test "FLAC decoder/encoder handle wasted_bits, overflow, 32-bit stereo, shrunk block_size, >127 frames, and NaN/Inf" {
+    const gpa = std.testing.allocator;
+
+    const crc8 = struct {
+        fn calc(bytes: []const u8) u8 {
+            var crc: u8 = 0;
+            for (bytes) |b| {
+                crc ^= b;
+                for (0..8) |_| crc = if ((crc & 0x80) != 0) (crc << 1) ^ 0x07 else crc << 1;
+            }
+            return crc;
+        }
+    }.calc;
+
+    const crc16 = struct {
+        fn calc(bytes: []const u8) u16 {
+            var crc: u16 = 0;
+            for (bytes) |b| {
+                crc ^= @as(u16, b) << 8;
+                for (0..8) |_| crc = if ((crc & 0x8000) != 0) (crc << 1) ^ 0x8005 else crc << 1;
+            }
+            return crc;
+        }
+    }.calc;
+
+    const BitWriterMsb = struct {
+        list: std.ArrayList(u8) = .empty,
+        buf: u64 = 0,
+        bits: u6 = 0,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.list.deinit(alloc);
+        }
+
+        fn writeBits(self: *@This(), alloc: std.mem.Allocator, val: u64, count: u6) !void {
+            var i: u6 = count;
+            while (i > 0) {
+                i -= 1;
+                const bit: u64 = (val >> @intCast(i)) & 1;
+                self.buf = (self.buf << 1) | bit;
+                self.bits += 1;
+                if (self.bits == 8) {
+                    try self.list.append(alloc, @intCast(self.buf & 0xFF));
+                    self.buf = 0;
+                    self.bits = 0;
+                }
+            }
+        }
+
+        fn alignByte(self: *@This(), alloc: std.mem.Allocator) !void {
+            if (self.bits > 0) {
+                const shift: u3 = @intCast(8 - self.bits);
+                try self.list.append(alloc, @intCast((self.buf << shift) & 0xFF));
+                self.buf = 0;
+                self.bits = 0;
+            }
+        }
+    };
+
+    const appendStreamInfo = struct {
+        fn push(out: *std.ArrayList(u8), alloc: std.mem.Allocator, sr: u32, ch: u8, bps: u8, total: u64) !void {
+            try out.appendSlice(alloc, "fLaC");
+            try out.appendSlice(alloc, &.{ 0x80, 0x00, 0x00, 34 });
+            var si: [34]u8 = @splat(0);
+            si[10] = @intCast((sr >> 12) & 0xFF);
+            si[11] = @intCast((sr >> 4) & 0xFF);
+            si[12] = @intCast(((sr & 0x0F) << 4) | (@as(u32, ch - 1) << 1) | ((@as(u32, bps - 1) >> 4) & 1));
+            si[13] = @intCast((((bps - 1) & 0x0F) << 4) | @as(u32, @intCast((total >> 32) & 0x0F)));
+            std.mem.writeInt(u32, si[14..18], @intCast(total & 0xFFFFFFFF), .big);
+            try out.appendSlice(alloc, &si);
+        }
+    }.push;
+
+    // 1. Corrupt FLAC with wasted_bits >= 64 -> error.InvalidFlacStream (no @intCast panic)
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try appendStreamInfo(&out, gpa, 48_000, 1, 16, 4);
+        const f_start = out.items.len;
+        // sync=0xFFF8, bs_code=7 (16-bit), sr_code=0, ch_assign=0 (1ch), bps=0, frame=0, bs-1=3
+        try out.appendSlice(gpa, &.{ 0xFF, 0xF8, 0x70, 0x00, 0x00, 0x00, 0x03 });
+        try out.append(gpa, crc8(out.items[f_start..]));
+        // Subframe: 0 pad | type=0 (CONSTANT) | wasted_flag=1 | 70 zeros + 1 stop bit
+        try out.append(gpa, 0x01); // 0_000000_1
+        try out.appendNTimes(gpa, 0x00, 9); // 72 zeros
+        try out.append(gpa, 0x80); // stop bit + pad
+        try std.testing.expectError(error.InvalidFlacStream, decodeFlac(gpa, out.items));
+    }
+
+    // 2. Corrupt FLAC with FIXED order 2 prediction overflow -> error.InvalidFlacStream
+    {
+        var bw: BitWriterMsb = .{};
+        defer bw.deinit(gpa);
+        try appendStreamInfo(&bw.list, gpa, 48_000, 1, 8, 4);
+        const f_start = bw.list.items.len;
+        try bw.list.appendSlice(gpa, &.{ 0xFF, 0xF8, 0x70, 0x00, 0x00, 0x00, 0x03 });
+        try bw.list.append(gpa, crc8(bw.list.items[f_start..]));
+        // Subframe: 0 pad | type=10 (FIXED order 2) | wasted=0
+        try bw.writeBits(gpa, 0, 1);
+        try bw.writeBits(gpa, 10, 6);
+        try bw.writeBits(gpa, 0, 1);
+        // Warmup samples: -128, +127 (8-bit signed) -> pred = 2*127 - (-128) = 382 (overflows 8-bit)
+        try bw.writeBits(gpa, 0x80, 8);
+        try bw.writeBits(gpa, 0x7F, 8);
+        // RICE method 0, part_order 0 (part_size=4, count=2), rice_param=0, residuals=0, 0
+        try bw.writeBits(gpa, 0, 2);
+        try bw.writeBits(gpa, 0, 4);
+        try bw.writeBits(gpa, 0, 4);
+        try bw.writeBits(gpa, 1, 1);
+        try bw.writeBits(gpa, 1, 1);
+        try bw.alignByte(gpa);
+        try std.testing.expectError(error.InvalidFlacStream, decodeFlac(gpa, bw.list.items));
+    }
+
+    // 3. Valid 32-bit stereo left-side frame (33-bit side channel) decodes cleanly
+    {
+        var bw: BitWriterMsb = .{};
+        defer bw.deinit(gpa);
+        try appendStreamInfo(&bw.list, gpa, 48_000, 2, 32, 2);
+        const f_start = bw.list.items.len;
+        // ch_assign = 8 (left/side), bps_code = 0 (32-bit)
+        try bw.list.appendSlice(gpa, &.{ 0xFF, 0xF8, 0x70, 0x80, 0x00, 0x00, 0x01 });
+        try bw.list.append(gpa, crc8(bw.list.items[f_start..]));
+        // Subframe 0 (left, 32-bit CONSTANT): +0x40000000 (0.5)
+        try bw.writeBits(gpa, 0, 8);
+        try bw.writeBits(gpa, 0x4000_0000, 32);
+        // Subframe 1 (side = L - R, 33-bit CONSTANT): +0x60000000 (so R = L - side = -0x20000000 = -0.25)
+        try bw.writeBits(gpa, 0, 8);
+        try bw.writeBits(gpa, 0x6000_0000, 33);
+        try bw.alignByte(gpa);
+        const c16 = crc16(bw.list.items[f_start..]);
+        try bw.list.appendSlice(gpa, &.{ @intCast(c16 >> 8), @intCast(c16 & 0xFF) });
+
+        var decoded = try decodeFlac(gpa, bw.list.items);
+        defer decoded.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), decoded.frame_count);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), decoded.samples[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, -0.25), decoded.samples[1], 1e-5);
+    }
+
+    // 4. Shrunk block_size with part_size < predictor_order -> error.InvalidFlacStream
+    {
+        var bw: BitWriterMsb = .{};
+        defer bw.deinit(gpa);
+        try appendStreamInfo(&bw.list, gpa, 48_000, 1, 8, 6);
+        // Frame 0: block_size = 4, CONSTANT 0
+        {
+            const fs = bw.list.items.len;
+            try bw.list.appendSlice(gpa, &.{ 0xFF, 0xF8, 0x70, 0x00, 0x00, 0x00, 0x03 });
+            try bw.list.append(gpa, crc8(bw.list.items[fs..]));
+            try bw.writeBits(gpa, 0, 8);
+            try bw.writeBits(gpa, 0, 8);
+            try bw.alignByte(gpa);
+            const c16 = crc16(bw.list.items[fs..]);
+            try bw.list.appendSlice(gpa, &.{ @intCast(c16 >> 8), @intCast(c16 & 0xFF) });
+        }
+        // Frame 1: block_size = 2, FIXED order 2, part_order = 1 (num_parts=2, part_size=1 < order=2!)
+        {
+            const fs = bw.list.items.len;
+            try bw.list.appendSlice(gpa, &.{ 0xFF, 0xF8, 0x70, 0x00, 0x01, 0x00, 0x01 });
+            try bw.list.append(gpa, crc8(bw.list.items[fs..]));
+            try bw.writeBits(gpa, 0, 1);
+            try bw.writeBits(gpa, 10, 6); // FIXED order 2
+            try bw.writeBits(gpa, 0, 1);
+            try bw.writeBits(gpa, 0, 8);
+            try bw.writeBits(gpa, 0, 8);
+            try bw.writeBits(gpa, 0, 2); // RICE
+            try bw.writeBits(gpa, 1, 4); // part_order = 1 -> part_size = 1 < 2
+            try bw.alignByte(gpa);
+        }
+        try std.testing.expectError(error.InvalidFlacStream, decodeFlac(gpa, bw.list.items));
+    }
+
+    // 5. encodeFlacVerbatim16 with >127 frames (34,000 samples) & NaN/Inf round-trips cleanly
+    {
+        const n: usize = 34_000;
+        const samples = try gpa.alloc(f32, n);
+        defer gpa.free(samples);
+        for (samples, 0..) |*s, i| {
+            if (i == 100) {
+                s.* = std.math.nan(f32);
+            } else if (i == 101) {
+                s.* = std.math.inf(f32);
+            } else if (i == 102) {
+                s.* = -std.math.inf(f32);
+            } else {
+                s.* = 0.25 * @sin(@as(f32, @floatFromInt(i)) * 0.05);
+            }
+        }
+        const encoded = try encodeFlacVerbatim16(gpa, samples, 48_000, 1);
+        defer gpa.free(encoded);
+        var decoded = try decodeFlac(gpa, encoded);
+        defer decoded.deinit(gpa);
+        try std.testing.expectEqual(n, decoded.frame_count);
+        try std.testing.expectEqual(@as(f32, 0.0), decoded.samples[100]);
+        try std.testing.expectEqual(@as(f32, 0.0), decoded.samples[101]);
+        try std.testing.expectEqual(@as(f32, 0.0), decoded.samples[102]);
+        try std.testing.expectApproxEqAbs(samples[33_900], decoded.samples[33_900], 0.001);
+    }
+}
+
+test "Ogg Vorbis setup parser handles coupling_steps=256 and rejects overflow/infinite-loop headers" {
+    const gpa = std.testing.allocator;
+
+    const oggCrc = struct {
+        fn calc(bytes: []const u8) u32 {
+            var crc: u32 = 0;
+            for (bytes) |b| {
+                crc ^= @as(u32, b) << 24;
+                for (0..8) |_| crc = if ((crc & 0x8000_0000) != 0) (crc << 1) ^ 0x04C11DB7 else crc << 1;
+            }
+            return crc;
+        }
+    }.calc;
+
+    const appendPage = struct {
+        fn push(list: *std.ArrayList(u8), alloc: std.mem.Allocator, p_seq: *u32, header_type: u8, payload: []const u8) !void {
+            const p_start = list.items.len;
+            try list.appendSlice(alloc, "OggS");
+            try list.append(alloc, 0);
+            try list.append(alloc, header_type);
+            var gran: [8]u8 = @splat(0);
+            try list.appendSlice(alloc, &gran);
+            var ser: [4]u8 = undefined;
+            std.mem.writeInt(u32, &ser, 0x11223344, .little);
+            try list.appendSlice(alloc, &ser);
+            var seq_b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &seq_b, p_seq.*, .little);
+            p_seq.* += 1;
+            try list.appendSlice(alloc, &seq_b);
+            try list.appendSlice(alloc, &.{ 0, 0, 0, 0 });
+            var rem = payload.len;
+            var segs: std.ArrayList(u8) = .empty;
+            defer segs.deinit(alloc);
+            while (rem >= 255) : (rem -= 255) try segs.append(alloc, 255);
+            try segs.append(alloc, @intCast(rem));
+            try list.append(alloc, @intCast(segs.items.len));
+            try list.appendSlice(alloc, segs.items);
+            try list.appendSlice(alloc, payload);
+            const crc = oggCrc(list.items[p_start..]);
+            std.mem.writeInt(u32, list.items[p_start + 22 ..][0..4], crc, .little);
+        }
+    }.push;
+
+    const BitWriterLsb = struct {
+        list: std.ArrayList(u8) = .empty,
+        buf: u64 = 0,
+        bits: u6 = 0,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.list.deinit(alloc);
+        }
+        fn write(self: *@This(), alloc: std.mem.Allocator, val: u32, count: u6) !void {
+            self.buf |= @as(u64, val) << self.bits;
+            self.bits += count;
+            while (self.bits >= 8) {
+                try self.list.append(alloc, @intCast(self.buf & 0xFF));
+                self.buf >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn flush(self: *@This(), alloc: std.mem.Allocator) !void {
+            if (self.bits > 0) {
+                try self.list.append(alloc, @intCast(self.buf & 0xFF));
+                self.buf = 0;
+                self.bits = 0;
+            }
+        }
+    };
+
+    const makeIdAndComment = struct {
+        fn push(out: *std.ArrayList(u8), alloc: std.mem.Allocator, seq: *u32, ch: u8) !void {
+            var id_pkt: [30]u8 = @splat(0);
+            id_pkt[0] = 1;
+            @memcpy(id_pkt[1..7], "vorbis");
+            id_pkt[11] = ch;
+            std.mem.writeInt(u32, id_pkt[12..16], 44_100, .little);
+            id_pkt[28] = (7 << 4) | 6;
+            id_pkt[29] = 1;
+            try appendPage(out, alloc, seq, 0x02, &id_pkt);
+            const cmt_pkt = [_]u8{ 3, 'v', 'o', 'r', 'b', 'i', 's', 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+            try appendPage(out, alloc, seq, 0x00, &cmt_pkt);
+        }
+    }.push;
+
+    // 1. coupling_steps = 256 (raw byte 255) on 2-channel stream parses cleanly without panic
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var seq: u32 = 0;
+        try makeIdAndComment(&out, gpa, &seq, 2);
+        var bw: BitWriterLsb = .{};
+        defer bw.deinit(gpa);
+        try bw.list.appendSlice(gpa, &.{ 5, 'v', 'o', 'r', 'b', 'i', 's' });
+        try bw.write(gpa, 0, 8); // 1 codebook
+        try bw.write(gpa, 0x564342, 24);
+        try bw.write(gpa, 1, 16); // dim
+        try bw.write(gpa, 1, 24); // entries
+        try bw.write(gpa, 1, 1); // ordered
+        try bw.write(gpa, 0, 5); // cur_len=1
+        try bw.write(gpa, 1, 1); // n=1
+        try bw.write(gpa, 0, 4); // lookup_type=0
+        try bw.write(gpa, 0, 6); // 1 time
+        try bw.write(gpa, 0, 16);
+        try bw.write(gpa, 0, 6); // 1 floor
+        try bw.write(gpa, 1, 16);
+        try bw.write(gpa, 0, 5); // 0 partitions
+        try bw.write(gpa, 0, 2); // mult=1
+        try bw.write(gpa, 7, 4); // rangebits
+        try bw.write(gpa, 0, 6); // 1 residue
+        try bw.write(gpa, 0, 16);
+        try bw.write(gpa, 0, 24);
+        try bw.write(gpa, 32, 24);
+        try bw.write(gpa, 31, 24);
+        try bw.write(gpa, 0, 6);
+        try bw.write(gpa, 0, 8);
+        try bw.write(gpa, 0, 3);
+        try bw.write(gpa, 0, 1);
+        try bw.write(gpa, 0, 6); // 1 mapping
+        try bw.write(gpa, 0, 16);
+        try bw.write(gpa, 0, 1); // 1 submap
+        try bw.write(gpa, 1, 1); // coupling_flag = 1
+        try bw.write(gpa, 255, 8); // coupling_steps = 256!
+        for (0..256) |_| {
+            try bw.write(gpa, 0, 1); // mag
+            try bw.write(gpa, 1, 1); // ang
+        }
+        try bw.write(gpa, 0, 2); // reserved
+        try bw.write(gpa, 0, 8); // time
+        try bw.write(gpa, 0, 8); // floor
+        try bw.write(gpa, 0, 8); // res
+        try bw.write(gpa, 0, 6); // 1 mode
+        try bw.write(gpa, 0, 1);
+        try bw.write(gpa, 0, 16);
+        try bw.write(gpa, 0, 16);
+        try bw.write(gpa, 0, 8);
+        try bw.write(gpa, 1, 1); // framing
+        try bw.flush(gpa);
+        try appendPage(&out, gpa, &seq, 0x04, bw.list.items);
+
+        var decoded = try decodeOggVorbis(gpa, out.items);
+        defer decoded.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), decoded.channels);
+    }
+
+    // 2. Codebook with lookup_type=2 and overflowing entries * dim -> error.InvalidVorbisStream
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var seq: u32 = 0;
+        try makeIdAndComment(&out, gpa, &seq, 1);
+        var bw: BitWriterLsb = .{};
+        defer bw.deinit(gpa);
+        try bw.list.appendSlice(gpa, &.{ 5, 'v', 'o', 'r', 'b', 'i', 's' });
+        try bw.write(gpa, 0, 8); // 1 codebook
+        try bw.write(gpa, 0x564342, 24);
+        try bw.write(gpa, 65535, 16); // dim = 65535
+        try bw.write(gpa, 100_000, 24); // entries = 100,000 -> entries * dim > u32 max
+        try bw.write(gpa, 1, 1); // ordered
+        try bw.write(gpa, 0, 5); // cur_len=1
+        try bw.write(gpa, 100_000, 17); // n = 100,000 (ilog(100000)=17)
+        try bw.write(gpa, 2, 4); // lookup_type = 2
+        try bw.write(gpa, 0, 32); // min_val
+        try bw.write(gpa, 0, 32); // delta_val
+        try bw.write(gpa, 0, 4); // val_bits
+        try bw.write(gpa, 0, 1); // seq_p
+        try bw.flush(gpa);
+        try appendPage(&out, gpa, &seq, 0x04, bw.list.items);
+        try std.testing.expectError(error.InvalidVorbisStream, decodeOggVorbis(gpa, out.items));
+    }
+
+    // 3. Ordered codebook with repeated n=0 pushing cur_len > 32 -> error.InvalidVorbisStream
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var seq: u32 = 0;
+        try makeIdAndComment(&out, gpa, &seq, 1);
+        var bw: BitWriterLsb = .{};
+        defer bw.deinit(gpa);
+        try bw.list.appendSlice(gpa, &.{ 5, 'v', 'o', 'r', 'b', 'i', 's' });
+        try bw.write(gpa, 0, 8); // 1 codebook
+        try bw.write(gpa, 0x564342, 24);
+        try bw.write(gpa, 1, 16); // dim
+        try bw.write(gpa, 1, 24); // entries
+        try bw.write(gpa, 1, 1); // ordered
+        try bw.write(gpa, 31, 5); // cur_len = 32
+        try bw.write(gpa, 0, 1); // n = 0 -> cur_len becomes 33 > 32!
+        try bw.flush(gpa);
+        try appendPage(&out, gpa, &seq, 0x04, bw.list.items);
+        try std.testing.expectError(error.InvalidVorbisStream, decodeOggVorbis(gpa, out.items));
+    }
+}
+
+test "FLAC per-frame bps scaling, sr_code=15 rejection, and corrupt first sync rejection" {
+    const gpa = std.testing.allocator;
+
+    const crc8 = struct {
+        fn calc(bytes: []const u8) u8 {
+            var crc: u8 = 0;
+            for (bytes) |b| {
+                crc ^= b;
+                for (0..8) |_| crc = if ((crc & 0x80) != 0) (crc << 1) ^ 0x07 else crc << 1;
+            }
+            return crc;
+        }
+    }.calc;
+
+    const crc16 = struct {
+        fn calc(bytes: []const u8) u16 {
+            var crc: u16 = 0;
+            for (bytes) |b| {
+                crc ^= @as(u16, b) << 8;
+                for (0..8) |_| crc = if ((crc & 0x8000) != 0) (crc << 1) ^ 0x8005 else crc << 1;
+            }
+            return crc;
+        }
+    }.calc;
+
+    const appendStreamInfo = struct {
+        fn push(out: *std.ArrayList(u8), alloc: std.mem.Allocator, sr: u32, ch: u8, bps: u8, total: u64) !void {
+            try out.appendSlice(alloc, "fLaC");
+            try out.appendSlice(alloc, &.{ 0x80, 0x00, 0x00, 34 });
+            var si: [34]u8 = @splat(0);
+            si[10] = @intCast((sr >> 12) & 0xFF);
+            si[11] = @intCast((sr >> 4) & 0xFF);
+            si[12] = @intCast(((sr & 0x0F) << 4) | (@as(u32, ch - 1) << 1) | ((@as(u32, bps - 1) >> 4) & 1));
+            si[13] = @intCast((((bps - 1) & 0x0F) << 4) | @as(u32, @intCast((total >> 32) & 0x0F)));
+            std.mem.writeInt(u32, si[14..18], @intCast(total & 0xFFFFFFFF), .big);
+            try out.appendSlice(alloc, &si);
+        }
+    }.push;
+
+    // 1. STREAMINFO says 16-bit, frame overrides bps_code=1 (8-bit) with CONSTANT +64 -> 0.5
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try appendStreamInfo(&out, gpa, 48_000, 1, 16, 4);
+        const fs = out.items.len;
+        // bps_code=1 -> byte 3 = (0 << 4) | (1 << 1) = 0x02
+        try out.appendSlice(gpa, &.{ 0xFF, 0xF8, 0x70, 0x02, 0x00, 0x00, 0x03 });
+        try out.append(gpa, crc8(out.items[fs..]));
+        try out.appendSlice(gpa, &.{ 0x00, 64 }); // CONSTANT 64 in 8-bit = +0.5
+        const c16 = crc16(out.items[fs..]);
+        try out.appendSlice(gpa, &.{ @intCast(c16 >> 8), @intCast(c16 & 0xFF) });
+
+        var decoded = try decodeFlac(gpa, out.items);
+        defer decoded.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 4), decoded.frame_count);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), decoded.samples[0], 1e-4);
+    }
+
+    // 2. Forbidden sr_code == 15 -> error.InvalidFlacStream
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try appendStreamInfo(&out, gpa, 48_000, 1, 16, 4);
+        const fs = out.items.len;
+        try out.appendSlice(gpa, &.{ 0xFF, 0xF8, 0x7F, 0x00, 0x00, 0x00, 0x03 });
+        try out.append(gpa, crc8(out.items[fs..]));
+        try out.appendSlice(gpa, &.{ 0, 0, 0, 0 });
+        try std.testing.expectError(error.InvalidFlacStream, decodeFlac(gpa, out.items));
+    }
+
+    // 3. Corrupt first sync word -> error.InvalidFlacStream (never silently 0 frames)
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try appendStreamInfo(&out, gpa, 48_000, 1, 16, 4);
+        try out.appendSlice(gpa, &.{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22 });
+        try std.testing.expectError(error.InvalidFlacStream, decodeFlac(gpa, out.items));
+    }
+}

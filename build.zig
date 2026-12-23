@@ -131,7 +131,6 @@ fn buildModuleGraph(
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "gamique_core", .module = core_mod },
             .{ .name = "gamique_math", .module = math_mod },
         },
     });
@@ -346,7 +345,6 @@ fn buildModuleGraph(
             .{ .name = "gamique_math", .module = math_mod },
             .{ .name = "gamique_ecs", .module = ecs_mod },
             .{ .name = "gamique_reflect", .module = reflect_mod },
-            .{ .name = "gamique_assets", .module = assets_mod },
             .{ .name = "gamique_render2d", .module = render2d_mod },
             .{ .name = "gamique_render3d", .module = render3d_mod },
             .{ .name = "gamique_audio", .module = audio_mod },
@@ -1020,6 +1018,7 @@ fn linkSdl3(
     install_sdl3_dll: ?*std.Build.Step.InstallFile,
 ) void {
     exe.root_module.link_libc = true;
+    const os_tag = if (exe.root_module.resolved_target) |t| t.result.os.tag else b.graph.host.result.os.tag;
 
     if (resolved_prefix) |pfx| {
         const lib_path = b.pathJoin(&.{ pfx, "lib" });
@@ -1030,6 +1029,24 @@ fn linkSdl3(
         if (anyDirExists(b, lib64_path)) exe.root_module.addLibraryPath(makeLazyPath(b, lib64_path));
         if (anyDirExists(b, bin_path)) exe.root_module.addLibraryPath(makeLazyPath(b, bin_path));
         if (anyDirExists(b, inc_path)) exe.root_module.addIncludePath(makeLazyPath(b, inc_path));
+    }
+
+    if (os_tag == .linux) {
+        exe.root_module.addRPathSpecial("$ORIGIN");
+        exe.root_module.addRPathSpecial("$ORIGIN/../lib");
+        if (resolved_prefix) |pfx| {
+            const lib_path = b.pathJoin(&.{ pfx, "lib" });
+            const lib64_path = b.pathJoin(&.{ pfx, "lib64" });
+            if (anyDirExists(b, lib_path)) exe.root_module.addRPath(makeLazyPath(b, lib_path));
+            if (anyDirExists(b, lib64_path)) exe.root_module.addRPath(makeLazyPath(b, lib64_path));
+        }
+    } else if (os_tag == .macos) {
+        exe.root_module.addRPathSpecial("@loader_path");
+        exe.root_module.addRPathSpecial("@loader_path/../lib");
+        if (resolved_prefix) |pfx| {
+            const lib_path = b.pathJoin(&.{ pfx, "lib" });
+            if (anyDirExists(b, lib_path)) exe.root_module.addRPath(makeLazyPath(b, lib_path));
+        }
     }
 
     if (run_step) |rs| {
@@ -1151,7 +1168,14 @@ pub fn build(b: *std.Build) void {
         null;
 
     const install_sdl3_dll: ?*std.Build.Step.InstallFile = if ((rhi_backend == .sdl3 or audio_backend == .sdl3) and target.result.os.tag == .windows and resolved_sdl3_prefix != null) blk: {
-        const dll_path = b.pathJoin(&.{ resolved_sdl3_prefix.?, "bin", "SDL3.dll" });
+        const bin_dll = b.pathJoin(&.{ resolved_sdl3_prefix.?, "bin", "SDL3.dll" });
+        const lib_dll = b.pathJoin(&.{ resolved_sdl3_prefix.?, "lib", "SDL3.dll" });
+        const dll_path = if (anyFileExists(b, bin_dll))
+            bin_dll
+        else if (anyFileExists(b, lib_dll))
+            lib_dll
+        else
+            break :blk null;
         const inst = b.addInstallBinFile(makeLazyPath(b, dll_path), "SDL3.dll");
         b.getInstallStep().dependOn(&inst.step);
         break :blk inst;
@@ -1628,7 +1652,8 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_sdl3_abi_tests.step);
     }
 
-    // Box2D v3.2.0 ABI parity + live conformance tests (when Box2D sources are present)
+    // Box2D v3.2.0 ABI parity + live conformance tests (step always registered)
+    const b2_abi_step = b.step("test-box2d-abi", "Verify box2d_c_api.zig against <box2d/box2d.h>");
     if (box2d_lib) |b2_lib| {
         const b2_abi_mod = b.createModule(.{
             .root_source_file = b.path("modules/physics2d/src/abi_parity_test.zig"),
@@ -1646,7 +1671,6 @@ pub fn build(b: *std.Build) void {
             .root_module = b2_abi_mod,
         });
         const run_b2_abi = b.addRunArtifact(b2_abi_tests);
-        const b2_abi_step = b.step("test-box2d-abi", "Verify box2d_c_api.zig against <box2d/box2d.h>");
         b2_abi_step.dependOn(&run_b2_abi.step);
 
         const b2_live_mods = buildModuleGraph(b, target, optimize, .null, .null, .box2d, .builtin, enable_profile, false, false);
@@ -1661,29 +1685,34 @@ pub fn build(b: *std.Build) void {
             test_step.dependOn(&run_b2_abi.step);
             test_step.dependOn(&run_b2_live.step);
         }
+    } else {
+        b2_abi_step.dependOn(&b.addFail("Box2D v3 headers not found. Run scripts/fetch_deps.ps1 (or scripts/fetch_deps.sh) or pass -Dbox2d-prefix=<path> to run test-box2d-abi.").step);
     }
 
-    // Jolt Physics v5.7.0 ABI parity + live conformance tests (when Jolt sources are present)
-    if (jolt_lib) |j_lib| {
-        const jolt_abi_mod = b.createModule(.{
-            .root_source_file = b.path("modules/physics3d/src/abi_parity_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        jolt_abi_mod.addIncludePath(b.path("modules/physics3d/src"));
-        jolt_abi_mod.addCSourceFile(.{
-            .file = b.path("modules/physics3d/src/abi_parity.c"),
-            .flags = &.{"-std=c11"},
-        });
-        const jolt_abi_tests = b.addTest(.{
-            .name = "test_jolt_header_abi",
-            .root_module = jolt_abi_mod,
-        });
-        const run_jolt_abi = b.addRunArtifact(jolt_abi_tests);
-        const jolt_abi_step = b.step("test-jolt-abi", "Verify jolt_c_api.zig against jolt_c_bridge.h");
-        jolt_abi_step.dependOn(&run_jolt_abi.step);
+    // Jolt Physics v5.7.0 ABI parity (always registered; uses local jolt_c_bridge.h) + live conformance tests
+    const jolt_abi_step = b.step("test-jolt-abi", "Verify jolt_c_api.zig against jolt_c_bridge.h");
+    const jolt_abi_mod = b.createModule(.{
+        .root_source_file = b.path("modules/physics3d/src/abi_parity_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    jolt_abi_mod.addIncludePath(b.path("modules/physics3d/src"));
+    jolt_abi_mod.addCSourceFile(.{
+        .file = b.path("modules/physics3d/src/abi_parity.c"),
+        .flags = &.{"-std=c11"},
+    });
+    const jolt_abi_tests = b.addTest(.{
+        .name = "test_jolt_header_abi",
+        .root_module = jolt_abi_mod,
+    });
+    const run_jolt_abi = b.addRunArtifact(jolt_abi_tests);
+    jolt_abi_step.dependOn(&run_jolt_abi.step);
+    if (target.query.isNative()) {
+        test_step.dependOn(&run_jolt_abi.step);
+    }
 
+    if (jolt_lib) |j_lib| {
         const jolt_live_mods = buildModuleGraph(b, target, optimize, .null, .null, .builtin, .jolt, enable_profile, false, false);
         const jolt_live_tests = b.addTest(.{
             .name = "test_gamique_physics3d_jolt",
@@ -1694,7 +1723,6 @@ pub fn build(b: *std.Build) void {
         const run_jolt_live = b.addRunArtifact(jolt_live_tests);
 
         if (target.query.isNative() and physics3d_opt != .builtin) {
-            test_step.dependOn(&run_jolt_abi.step);
             test_step.dependOn(&run_jolt_live.step);
         }
     }
@@ -2348,19 +2376,32 @@ pub fn build(b: *std.Build) void {
         \\    touchDecls(gq.anim.AnimationGraphInstance, &sink);
         \\    touchDecls(gq.anim.Timeline, &sink);
         \\    touchDecls(gq.anim.SpriteAnimator, &sink);
+        \\    touchDecls(gq.anim.ik, &sink);
+        \\    touchDecls(gq.anim.sprite2d, &sink);
+        \\    touchDecls(gq.anim.CutoutClip2D, &sink);
+        \\    touchDecls(gq.anim.Skeleton2DPose, &sink);
         \\    touchDecls(gq.particles.CpuParticleEmitter, &sink);
         \\    touchDecls(gq.particles.GpuParticleEmitter, &sink);
         \\    touchDecls(gq.particles.RibbonTrail, &sink);
         \\    touchDecls(gq.nav.NavGrid2D, &sink);
         \\    touchDecls(gq.nav.NavMesh, &sink);
+        \\    touchDecls(gq.nav.NavMeshBuilder, &sink);
+        \\    touchDecls(gq.nav.FlowField2D, &sink);
         \\    touchDecls(gq.nav.CrowdManager, &sink);
         \\    touchDecls(gq.assets.AssetDatabase, &sink);
         \\    touchDecls(gq.assets.Vfs, &sink);
+        \\    touchDecls(gq.audio.codecs, &sink);
+        \\    touchDecls(gq.scene.camera_controllers, &sink);
+        \\    touchDecls(gq.scene.CameraController2D, &sink);
+        \\    touchDecls(gq.scene.FpsCameraController, &sink);
         \\    touchDecls(gq.scene.TpsSpringArmController, &sink);
+        \\    touchDecls(gq.scene.CameraBlendStack2D, &sink);
+        \\    touchDecls(gq.scene.CameraBlendStack3D, &sink);
         \\    touchDecls(gq.ui.UiContext, &sink);
         \\    touchDecls(gq.ui.UiRenderer, &sink);
         \\    touchDecls(gq.ui.UiCanvas, &sink);
         \\    touchDecls(gq.ui.FontSystem, &sink);
+        \\    touchDecls(gq.ui.widgets, &sink);
         \\    touchDecls(gq.assets.AssetServer, &sink);
         \\    touchDecls(gq.audio.AudioEngine, &sink);
         \\    touchDecls(gq.physics2d.backend_builtin.BuiltinWorld, &sink);
@@ -2411,6 +2452,7 @@ pub fn build(b: *std.Build) void {
         const cross_target = b.resolveTargetQuery(dt.query);
         const cross_null = buildModuleGraph(b, cross_target, optimize, .null, .null, .builtin, .builtin, enable_profile, false, false);
         const cross_sdl = buildModuleGraph(b, cross_target, optimize, .sdl3, .sdl3, .builtin, .builtin, enable_profile, false, false);
+        const cross_webgpu = buildModuleGraph(b, cross_target, optimize, .webgpu, .null, .builtin, .builtin, enable_profile, false, false);
 
         const umb_mod = b.createModule(.{
             .root_source_file = umbrella_check_src,
@@ -2442,5 +2484,21 @@ pub fn build(b: *std.Build) void {
             .root_module = sdl_mod,
         });
         check_platforms_step.dependOn(&sdl_obj.step);
+
+        const webgpu_mod = b.createModule(.{
+            .root_source_file = webgpu_check_src,
+            .target = cross_target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "gamique_rhi", .module = cross_webgpu.rhi },
+                .{ .name = "gamique_platform", .module = cross_webgpu.platform },
+            },
+        });
+        const webgpu_obj = b.addObject(.{
+            .name = b.fmt("check_webgpu_{s}", .{dt.label}),
+            .root_module = webgpu_mod,
+        });
+        check_platforms_step.dependOn(&webgpu_obj.step);
     }
 }

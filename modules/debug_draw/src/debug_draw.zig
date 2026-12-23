@@ -552,12 +552,20 @@ pub const DebugDraw = struct {
         self.line3D(origin, origin.add(math.Vec3.init(0, 0, length)), math.Color.blue);
     }
 
+    pub const max_grid3d_half_count: u32 = 2048;
+
     pub fn grid3D(self: *DebugDraw, center: math.Vec3, half_count: u32, step: f32, color: math.Color) void {
-        const extent = @as(f32, @floatFromInt(half_count)) * step;
-        const hc: i32 = @intCast(half_count);
-        var i: i32 = -hc;
-        while (i <= hc) : (i += 1) {
-            const off = @as(f32, @floatFromInt(i)) * step;
+        if (!std.math.isFinite(center.x) or !std.math.isFinite(center.y) or !std.math.isFinite(center.z)) return;
+        if (!std.math.isFinite(step) or step <= 0.0) return;
+
+        const hc: u32 = @min(half_count, max_grid3d_half_count);
+        const extent = @as(f32, @floatFromInt(hc)) * step;
+        if (!std.math.isFinite(extent)) return;
+
+        const total: usize = @as(usize, hc) * 2 + 1;
+        const hc_i: isize = @intCast(hc);
+        for (0..total) |idx| {
+            const off = @as(f32, @floatFromInt(@as(isize, @intCast(idx)) - hc_i)) * step;
             self.line3D(
                 math.Vec3.init(center.x - extent, center.y, center.z + off),
                 math.Vec3.init(center.x + extent, center.y, center.z + off),
@@ -833,4 +841,41 @@ test "DebugDraw.grid2D guards non-finite, negative, overflowing, sub-ULP, and hu
     dd.beginFrame();
     dd.grid2D(math.Rect.init(0, 0, 1.0e30, 1.0e30), 1.0, math.Color.white);
     try std.testing.expectEqual(2 * DebugDraw.max_grid_lines_per_axis * 2, dd.vertexCount2D());
+}
+
+test "DebugDraw.grid3D guards non-finite, non-positive step, and maxInt half_count" {
+    var dd: DebugDraw = .{ .gpa = std.testing.allocator };
+    defer {
+        dd.verts_2d.deinit(dd.gpa);
+        dd.verts_3d.deinit(dd.gpa);
+    }
+
+    // Normal grid: half_count=2 -> 5 lines per axis * 2 axes * 2 verts = 20 verts.
+    dd.grid3D(math.Vec3.zero, 2, 1.0, math.Color.white);
+    try std.testing.expectEqual(@as(usize, 20), dd.vertexCount3D());
+
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const bad_centers = [_]math.Vec3{
+        math.Vec3.init(nan, 0, 0),
+        math.Vec3.init(0, inf, 0),
+        math.Vec3.init(0, 0, -inf),
+    };
+    for (bad_centers) |c| {
+        dd.beginFrame();
+        dd.grid3D(c, 4, 1.0, math.Color.white);
+        try std.testing.expectEqual(@as(usize, 0), dd.vertexCount3D());
+    }
+    const bad_steps = [_]f32{ 0.0, -1.0, nan, inf };
+    for (bad_steps) |s| {
+        dd.beginFrame();
+        dd.grid3D(math.Vec3.zero, 4, s, math.Color.white);
+        try std.testing.expectEqual(@as(usize, 0), dd.vertexCount3D());
+    }
+
+    // maxInt(u32) caps safely at max_grid3d_half_count without overflow or panic.
+    dd.beginFrame();
+    dd.grid3D(math.Vec3.zero, std.math.maxInt(u32), 1.0, math.Color.white);
+    const expected = (@as(usize, DebugDraw.max_grid3d_half_count) * 2 + 1) * 4;
+    try std.testing.expectEqual(expected, dd.vertexCount3D());
 }

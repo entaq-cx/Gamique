@@ -103,12 +103,22 @@ pub const NavGrid2D = struct {
         return self.getCost(x, y) > 0;
     }
 
+    fn floatToCellCoord(v: f32) i32 {
+        if (!std.math.isFinite(v)) return std.math.minInt(i32);
+        const lo: f32 = @floatFromInt(@divTrunc(std.math.minInt(i32), 2));
+        const hi: f32 = @floatFromInt(@divTrunc(std.math.maxInt(i32), 2));
+        return @intFromFloat(std.math.clamp(@floor(v), lo, hi));
+    }
+
     pub fn worldToCell(self: *const NavGrid2D, pos: math.Vec2) CellCoord {
+        if (!std.math.isFinite(self.cell_size) or self.cell_size <= 0.0) {
+            return .{ .x = std.math.minInt(i32), .y = std.math.minInt(i32) };
+        }
         const lx = (pos.x - self.origin.x) / self.cell_size;
         const ly = (pos.y - self.origin.y) / self.cell_size;
         return .{
-            .x = @intFromFloat(@floor(lx)),
-            .y = @intFromFloat(@floor(ly)),
+            .x = floatToCellCoord(lx),
+            .y = floatToCellCoord(ly),
         };
     }
 
@@ -552,6 +562,7 @@ pub const FlowField2D = struct {
     }
 
     pub fn build(self: *FlowField2D, grid: *const NavGrid2D, goals: []const CellCoord) !void {
+        if (self.width != grid.width or self.height != grid.height) return error.GridDimensionMismatch;
         @memset(self.integration, std.math.inf(f32));
         @memset(self.directions, math.Vec2.zero);
 
@@ -625,8 +636,34 @@ pub const FlowField2D = struct {
     }
 
     pub fn sampleDirection(self: *const FlowField2D, world_pos: math.Vec2) math.Vec2 {
-        const cx: i32 = @intFromFloat(@floor((world_pos.x - self.origin.x) / self.cell_size));
-        const cy: i32 = @intFromFloat(@floor((world_pos.y - self.origin.y) / self.cell_size));
+        if (!std.math.isFinite(self.cell_size) or self.cell_size <= 0.0) return math.Vec2.zero;
+        const cx = NavGrid2D.floatToCellCoord((world_pos.x - self.origin.x) / self.cell_size);
+        const cy = NavGrid2D.floatToCellCoord((world_pos.y - self.origin.y) / self.cell_size);
         return self.sampleCell(.{ .x = cx, .y = cy });
     }
 };
+
+test "NavGrid2D and FlowField2D guard non-finite coordinates and dimension mismatch" {
+    var grid = try NavGrid2D.init(std.testing.allocator, 8, 8, 1.0, math.Vec2.zero);
+    defer grid.deinit();
+    var other = try NavGrid2D.init(std.testing.allocator, 4, 4, 1.0, math.Vec2.zero);
+    defer other.deinit();
+
+    var flow = try FlowField2D.init(std.testing.allocator, &grid);
+    defer flow.deinit();
+
+    try std.testing.expectError(error.GridDimensionMismatch, flow.build(&other, &.{.{ .x = 0, .y = 0 }}));
+
+    const bad_coords = [_]math.Vec2{
+        math.Vec2.init(std.math.nan(f32), 0.0),
+        math.Vec2.init(0.0, std.math.inf(f32)),
+        math.Vec2.init(1.0e20, -1.0e20),
+    };
+    for (bad_coords) |p| {
+        const c = grid.worldToCell(p);
+        try std.testing.expect(!grid.inBounds(c.x, c.y));
+        const d = flow.sampleDirection(p);
+        try std.testing.expectEqual(@as(f32, 0.0), d.x);
+        try std.testing.expectEqual(@as(f32, 0.0), d.y);
+    }
+}

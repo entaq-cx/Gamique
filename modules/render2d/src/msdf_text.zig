@@ -837,6 +837,138 @@ pub const MsdfTextRenderer = struct {
             pass.drawIndexed(6, batch.instance_count, 0, 0, batch.first_instance);
         }
     }
+
+    /// Appends MSDF glyph instances for `text` directly into `out_instances` using `gpa`,
+    /// returning the number of instances emitted.
+    pub fn layoutTextInstances(
+        self: *MsdfTextRenderer,
+        gpa: Allocator,
+        font: *const MsdfFont,
+        text: []const u8,
+        pos: math.Vec2,
+        style: TextStyle,
+        out_instances: *std.ArrayList(GlyphInstance),
+    ) !u32 {
+        if (text.len == 0) return 0;
+        self.line_ranges_scratch.clearRetainingCapacity();
+        try layoutLines(self.gpa, font, text, style, &self.line_ranges_scratch);
+        if (self.line_ranges_scratch.items.len == 0) return 0;
+
+        const start_len = out_instances.items.len;
+        const fs = style.font_size;
+        const line_h = font.metrics.line_height * fs * style.line_height_scale;
+        const y_sign: f32 = if (style.y_down) 1.0 else -1.0;
+
+        for (self.line_ranges_scratch.items, 0..) |line, line_idx| {
+            const align_off: f32 = switch (style.align_mode) {
+                .left => 0.0,
+                .center => -line.width * 0.5,
+                .right => -line.width,
+            };
+            const base_y = pos.y + y_sign * (@as(f32, @floatFromInt(line_idx)) * line_h + font.metrics.ascender * fs);
+            var pen_x = pos.x + align_off;
+            var prev_cp: ?u21 = null;
+
+            const slice = text[line.start..line.end];
+            var idx: usize = 0;
+            while (idx < slice.len) {
+                const decoded = nextUtf8Codepoint(slice, idx);
+                const cp = decoded.cp;
+                idx = decoded.next_idx;
+                if (cp == '\r') continue;
+                if (cp == '\t') {
+                    pen_x += tabAdvance(font, style);
+                    prev_cp = null;
+                    continue;
+                }
+                if (prev_cp) |p| pen_x += font.getKerning(p, cp) * fs;
+                const g = font.getGlyph(cp) orelse {
+                    prev_cp = cp;
+                    continue;
+                };
+                const pl = g.plane_bounds[0];
+                const pb = g.plane_bounds[1];
+                const pr = g.plane_bounds[2];
+                const pt = g.plane_bounds[3];
+                if (pr > pl and pt > pb) {
+                    const x0 = pen_x + pl * fs;
+                    const x1 = pen_x + pr * fs;
+                    const y0 = if (style.y_down) base_y - pt * fs else base_y + pb * fs;
+                    const y1 = if (style.y_down) base_y - pb * fs else base_y + pt * fs;
+                    const uv_rect = if (style.y_down) g.uv_rect else g.uv_rect.flipY();
+                    try out_instances.append(gpa, .{
+                        .pos_size = .{ x0, y0, x1 - x0, y1 - y0 },
+                        .uv_rect = uv_rect.toArray(),
+                        .color = style.color,
+                        .outline_color = style.outline_color,
+                    });
+                }
+                pen_x += g.advance * fs + style.letter_spacing;
+                prev_cp = cp;
+            }
+        }
+        return @intCast(out_instances.items.len - start_len);
+    }
+
+    pub fn uploadExternalInstances(
+        self: *MsdfTextRenderer,
+        device: *rhi.Device,
+        copy_pass: *rhi.CopyPass,
+        instances: []const GlyphInstance,
+    ) !void {
+        if (!self.quad_uploaded) {
+            try copy_pass.uploadBuffer(self.quad_vb, 0, std.mem.sliceAsBytes(&unit_quad_verts));
+            try copy_pass.uploadBuffer(self.quad_ib, 0, std.mem.sliceAsBytes(&unit_quad_indices));
+            self.quad_uploaded = true;
+        }
+        if (instances.len == 0) return;
+        try self.ensureInstanceCapacity(device, @intCast(instances.len));
+        try copy_pass.uploadBufferWithCycle(
+            self.instance_vb,
+            0,
+            std.mem.sliceAsBytes(instances),
+            true,
+        );
+    }
+
+    /// Renders an external MSDF batch without modifying the caller's active scissor rectangle.
+    pub fn renderExternalBatch(
+        self: *const MsdfTextRenderer,
+        pass: *rhi.RenderPass,
+        view_proj: math.Mat4,
+        texture: rhi.TextureHandle,
+        atlas_w: f32,
+        atlas_h: f32,
+        px_range: f32,
+        outline_width: f32,
+        first_instance: u32,
+        instance_count: u32,
+        bind_pipeline: bool,
+    ) void {
+        if (!self.pipeline.isValid() or instance_count == 0) return;
+        if (bind_pipeline) {
+            pass.bindPipeline(self.pipeline);
+            const bindings = [_]rhi.BufferBinding{
+                .{ .buffer = self.quad_vb, .offset = 0 },
+                .{ .buffer = self.instance_vb, .offset = 0 },
+            };
+            pass.bindVertexBuffers(0, &bindings);
+            pass.bindIndexBuffer(.{ .buffer = self.quad_ib, .offset = 0 }, .u16);
+            const vu: MsdfUniformVert = .{ .view_proj = view_proj };
+            pass.pushVertexUniform(0, std.mem.asBytes(&vu));
+        }
+        const fu: MsdfUniformFrag = .{
+            .params = .{
+                atlas_w,
+                atlas_h,
+                px_range,
+                std.math.clamp(outline_width, 0.0, 0.45),
+            },
+        };
+        pass.pushFragmentUniform(0, std.mem.asBytes(&fu));
+        pass.bindFragmentSamplers(0, &.{.{ .texture = texture, .sampler = self.sampler }});
+        pass.drawIndexed(6, instance_count, 0, 0, first_instance);
+    }
 };
 
 const LineSpan = struct {

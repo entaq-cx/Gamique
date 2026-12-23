@@ -276,16 +276,39 @@ pub fn setParent(world: *ecs.World, child: ecs.Entity, parent: ecs.Entity) !void
     const current_parent = getParent(world, child);
     if (current_parent.eql(parent)) return;
 
-    try detachParent(world, child);
-
-    const parent_link = try ensureLink(world, parent);
-    const parent_depth = parent_link.depth;
-    const old_last = parent_link.last_child;
-
-    // Ensure child has HierarchyLink (may reallocate HierarchyLink store, so fetch fresh pointers after).
+    // Perform all fallible component insertions before mutating any intrusive links.
+    _ = try ensureLink(world, parent);
     _ = try ensureLink(world, child);
+    if (world.get(Parent, child) == null) {
+        try world.set(child, Parent{ .entity = .invalid });
+    }
+
+    // Infallibly unlink child from its previous parent (if any).
+    if (current_parent.isValid()) {
+        const c_old = world.get(HierarchyLink, child).?;
+        const prev_sib = c_old.prev_sibling;
+        const next_sib = c_old.next_sibling;
+        if (prev_sib.isValid()) {
+            if (world.get(HierarchyLink, prev_sib)) |pl| pl.next_sibling = next_sib;
+        }
+        if (next_sib.isValid()) {
+            if (world.get(HierarchyLink, next_sib)) |nl| nl.prev_sibling = prev_sib;
+        }
+        if (world.isAlive(current_parent)) {
+            if (world.get(HierarchyLink, current_parent)) |old_pl| {
+                if (old_pl.first_child.eql(child)) old_pl.first_child = next_sib;
+                if (old_pl.last_child.eql(child)) old_pl.last_child = prev_sib;
+                if (old_pl.child_count > 0) old_pl.child_count -= 1;
+            }
+        }
+        c_old.prev_sibling = .invalid;
+        c_old.next_sibling = .invalid;
+    }
+
     const p_link = world.get(HierarchyLink, parent).?;
     const c_link = world.get(HierarchyLink, child).?;
+    const parent_depth = p_link.depth;
+    const old_last = p_link.last_child;
 
     c_link.prev_sibling = old_last;
     c_link.next_sibling = .invalid;
@@ -298,7 +321,7 @@ pub fn setParent(world: *ecs.World, child: ecs.Entity, parent: ecs.Entity) !void
     p_link.last_child = child;
     p_link.child_count += 1;
 
-    try world.set(child, Parent{ .entity = parent });
+    world.get(Parent, child).?.entity = parent;
     updateSubtreeDepth(world, child, parent_depth +| 1);
 }
 
@@ -504,3 +527,37 @@ pub const TransformPropagator = struct {
         }
     }
 };
+
+test "setParent preserves intrusive links under OOM" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    var world = ecs.World.init(failing.allocator());
+    defer world.deinit();
+
+    const p1 = try world.spawn();
+    const c = try world.spawn();
+    try setParent(&world, c, p1);
+    try std.testing.expect(getParent(&world, c).eql(p1));
+    try std.testing.expectEqual(@as(u32, 1), world.get(HierarchyLink, p1).?.child_count);
+
+    // Fail the allocation needed to create HierarchyLink on a fresh target parent; c must remain attached to p1.
+    var saw_oom = false;
+    for (0..32) |_| {
+        const fresh_p = try world.spawn();
+        failing.fail_index = failing.alloc_index;
+        const res = setParent(&world, c, fresh_p);
+        failing.fail_index = std.math.maxInt(usize);
+        if (res) |_| {
+            try setParent(&world, c, p1);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(getParent(&world, c).eql(p1));
+            try std.testing.expectEqual(@as(u32, 1), world.get(HierarchyLink, p1).?.child_count);
+            try std.testing.expect(world.get(HierarchyLink, p1).?.first_child.eql(c));
+            saw_oom = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}

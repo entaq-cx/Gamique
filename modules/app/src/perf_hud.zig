@@ -180,8 +180,12 @@ pub const PerfHud = struct {
         }
 
         // Compute total panel height cleanly before clamping placement and emitting backdrop quad
+        const safe_graph_h: f32 = if (std.math.isFinite(self.config.graph_height))
+            @max(self.config.graph_height, 0.0)
+        else
+            74.0;
         const header_block_h: f32 = if (self.config.compact) 36.0 else 54.0;
-        const graph_block_h: f32 = self.config.graph_height + 20.0;
+        const graph_block_h: f32 = safe_graph_h + 20.0;
         const alloc_block_h: f32 = if (!self.config.compact)
             20.0 + @as(f32, @floatFromInt(@max(shown_subs, 1))) * 15.0 + 8.0
         else
@@ -268,7 +272,7 @@ pub const PerfHud = struct {
         const gx = x0 + pad;
         const gy = cursor_y;
         const gw = inner_w;
-        const gh = self.config.graph_height;
+        const gh = safe_graph_h;
 
         self.r2d.drawQuad(.{
             .pos = math.Vec2.init(gx, gy),
@@ -307,7 +311,7 @@ pub const PerfHud = struct {
             for (0..n_hist) |i| {
                 const sample = history.getChronological(i);
                 const norm = std.math.clamp(@as(f32, @floatCast(sample.frame_ms / ceil_ms)), 0.02, 1.0);
-                const bh = norm * (gh - 2.0);
+                const bh = norm * @max(gh - 2.0, 0.0);
                 const bx = gx + @as(f32, @floatFromInt(start_slot + i)) * bar_slot_w;
                 const by = gy + gh - bh;
                 self.r2d.drawQuad(.{
@@ -634,6 +638,20 @@ test "PerfHud shows all 12+ subsystems by default, prioritizes active/over-budge
             }
         }
         try std.testing.expect(saw_over_budget_bar);
+
+        // Negative / zero / NaN / Inf graph_height must produce strictly finite non-negative quads.
+        const bad_heights = [_]f32{ -50.0, 0.0, std.math.nan(f32), std.math.inf(f32) };
+        for (bad_heights) |bh| {
+            hud.config.graph_height = bh;
+            hud.config.position = math.Vec2.init(12.0, 12.0);
+            hud.beginFrame();
+            hud.build(1280, 720, stats, &hist, &prof, &registry, .{});
+            for (hud.r2d.raw_instances.items) |inst| {
+                for (inst.pos_size) |v| try std.testing.expect(std.math.isFinite(v));
+                try std.testing.expect(inst.pos_size[2] >= 0.0);
+                try std.testing.expect(inst.pos_size[3] >= 0.0);
+            }
+        }
     }
 
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);

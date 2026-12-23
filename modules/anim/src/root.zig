@@ -139,13 +139,13 @@ test "SpriteAnimator variable frame timings, events, and 2D cutout skeleton with
 
         var ev: std.ArrayList(SpriteEvent) = .empty;
         defer ev.deinit(gpa);
-        try anim.update(0.15, &ev);
+        try anim.update(gpa, 0.15, &ev);
         try std.testing.expectEqual(@as(usize, 1), anim.currentFrameIndex());
         try std.testing.expectEqual(@as(usize, 1), ev.items.len);
         try std.testing.expectEqualStrings("step_l", ev.items[0].name);
 
         ev.clearRetainingCapacity();
-        try anim.update(0.2, &ev);
+        try anim.update(gpa, 0.2, &ev);
         try std.testing.expectEqual(@as(usize, 2), anim.currentFrameIndex());
         try std.testing.expectEqual(@as(usize, 1), ev.items.len);
         try std.testing.expectEqualStrings("step_r", ev.items[0].name);
@@ -210,19 +210,19 @@ test "3D AnimationGraph cross-fade, blend space, bone mask, additive layer, noti
 
         inst.setFloat("speed", 0.5);
         const dur = @max(scene.animations[0].duration, 0.1);
-        _ = try inst.update(&scene, dur * 0.6, &out_pose, &notifies);
+        _ = try inst.update(gpa, &scene, dur * 0.6, &out_pose, &notifies);
         try std.testing.expectEqual(@as(usize, 1), notifies.items.len);
         try std.testing.expectEqualStrings("footstep", notifies.items[0].name);
 
         // Trigger transition -> smooth cross-fade starts and trigger auto-resets
         inst.setTrigger("jump");
-        _ = try inst.update(&scene, 0.05, &out_pose, &notifies);
+        _ = try inst.update(gpa, &scene, 0.05, &out_pose, &notifies);
         try std.testing.expectEqual(s_jump, inst.currentState(0).?);
         try std.testing.expect(inst.isTransitioning(0));
         try std.testing.expect(!inst.params[p_jump].trigger);
 
         // Advance past cross-fade duration
-        _ = try inst.update(&scene, 0.25, &out_pose, &notifies);
+        _ = try inst.update(gpa, &scene, 0.25, &out_pose, &notifies);
         try std.testing.expect(!inst.isTransitioning(0));
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
@@ -269,4 +269,184 @@ test "3D Two-Bone IK and multi-bone FABRIK reach targets accurately" {
         try std.testing.expect(eff_pos2.sub(target2).length() < 0.03);
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
+}
+
+test "Timeline.addEvent and StateNode.addNotify are double-free safe under OOM" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    const fgpa = failing.allocator();
+
+    // 1. Timeline.addEvent across repeated growth boundaries
+    var saw_event_oom = false;
+    {
+        var tl = try Timeline.init(std.testing.allocator, "oom_tl", .clamp);
+        defer tl.deinit(fgpa);
+        // Copy name into fgpa so deinit frees via fgpa cleanly
+        std.testing.allocator.free(tl.name);
+        tl.name = try fgpa.dupe(u8, "oom_tl");
+
+        // Pre-seed owned_event_names slightly ahead of events to force asymmetric growth
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            var step: usize = 0;
+            while (step < 8) : (step += 1) {
+                failing.fail_index = failing.alloc_index + step;
+                const res = tl.addEvent(fgpa, @floatFromInt(i), "evt_name", @intCast(i), 1.0);
+                failing.fail_index = std.math.maxInt(usize);
+                if (res) |_| {
+                    break;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    saw_event_oom = true;
+                }
+            }
+            try std.testing.expectEqual(tl.owned_event_names.items.len, tl.events.items.len);
+        }
+    }
+    try std.testing.expect(saw_event_oom);
+
+    // 2. StateNode.addNotify across repeated growth boundaries
+    var saw_notify_oom = false;
+    {
+        var node: StateNode = .{
+            .name = try fgpa.dupe(u8, "oom_state"),
+            .source = .{ .clip = 0 },
+        };
+        defer node.deinit(fgpa);
+
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            var step: usize = 0;
+            while (step < 8) : (step += 1) {
+                failing.fail_index = failing.alloc_index + step;
+                const res = node.addNotify(fgpa, 0.5, "footstep", @intCast(i), 1.0);
+                failing.fail_index = std.math.maxInt(usize);
+                if (res) |_| {
+                    break;
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    saw_notify_oom = true;
+                }
+            }
+            try std.testing.expectEqual(node.owned_notify_names.items.len, node.notifies.items.len);
+        }
+    }
+    try std.testing.expect(saw_notify_oom);
+}
+
+test "Animation P1 fixes: type-safe applyToComponent, +Inf/negative speed, cross-allocator lists, t=0 notify, non-+X 2D IK & out-of-order parents" {
+    const gpa = std.testing.allocator;
+
+    // 1. Type-safe applyToComponent rejects mismatched kinds and handles NaN/Inf/u32 safely
+    {
+        const Sample = struct {
+            pub const reflect_name: []const u8 = "gamique.test.AnimP1Sample";
+            tag: u32 = 123,
+            flag_vec: [3]f32 = .{ 1, 2, 3 },
+            v3: math.Vec3 = math.Vec3.zero,
+            count: u32 = 0,
+        };
+        var reg = reflect.TypeRegistry.init(gpa);
+        defer reg.deinit();
+        const th = try reg.register(Sample);
+
+        var tl = try Timeline.init(gpa, "safe_tl", .clamp);
+        defer tl.deinit(gpa);
+        // Wrong channel kind for [3]f32 array field -> must NOT write!
+        const tr_bad = try tl.addPropertyTrack(gpa, th, "flag_vec", .vec3);
+        try tr_bad.curves[0].addKey(gpa, .{ .time = 0.0, .value = 99.0 });
+        // Valid vec3
+        const tr_ok = try tl.addPropertyTrack(gpa, th, "v3", .vec3);
+        try tr_ok.curves[0].addKey(gpa, .{ .time = 0.0, .value = 5.0 });
+        // Unsigned int with negative/NaN value -> clamped safely to 0 without panic
+        const tr_u = try tl.addPropertyTrack(gpa, th, "count", .scalar);
+        try tr_u.curves[0].addKey(gpa, .{ .time = 0.0, .value = -42.0 });
+        try tr_u.curves[0].addKey(gpa, .{ .time = 1.0, .value = std.math.nan(f32) });
+        tl.recomputeDuration();
+
+        var s: Sample = .{};
+        const wrote = tl.applyToComponent(0.0, &reg, th, @ptrCast(&s));
+        try std.testing.expectEqual(@as(usize, 2), wrote);
+        try std.testing.expectEqual(@as(f32, 1.0), s.flag_vec[0]);
+        try std.testing.expectEqual(@as(f32, 5.0), s.v3.x);
+        try std.testing.expectEqual(@as(u32, 0), s.count);
+        _ = tl.applyToComponent(1.0, &reg, th, @ptrCast(&s));
+    }
+
+    // 2. +Inf speed returns cleanly without hanging; negative speed wraps backward
+    {
+        var tl = try Timeline.init(gpa, "speed_tl", .loop);
+        defer tl.deinit(gpa);
+        tl.duration_s = 1.0;
+        var player = TimelinePlayer.init(&tl);
+        player.play();
+        player.speed = std.math.inf(f32);
+        try player.step(gpa, 0.1, null);
+        player.speed = -1.0;
+        player.time_s = 0.2;
+        try player.step(gpa, 0.5, null);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.7), player.time_s, 1e-4);
+    }
+
+    // 3. SpriteAnimator accepts separate out_gpa, guards +Inf, wraps backward on negative speed
+    {
+        var anim = SpriteAnimator.init(gpa);
+        defer anim.deinit();
+        var clip = try SpriteClip.init(gpa, "walk", .loop);
+        try clip.addFrame(gpa, .{ .region_id = 0, .duration_s = 0.2, .event_name = "f0" });
+        try clip.addFrame(gpa, .{ .region_id = 1, .duration_s = 0.2, .event_name = "f1" });
+        _ = try anim.addClip(clip);
+        _ = anim.play("walk", true);
+
+        var arena = core.FrameArena.init(gpa);
+        defer arena.deinit();
+        var evs: std.ArrayList(SpriteEvent) = .empty;
+        anim.speed = std.math.inf(f32);
+        try anim.update(arena.allocator(), 0.1, &evs);
+        anim.speed = -1.0;
+        try anim.update(arena.allocator(), 0.1, &evs);
+        try std.testing.expect(anim.time_s > 0.2);
+    }
+
+    // 4. AnimationGraphInstance: t==0.0 notify fires on first pass, out_gpa works, bind_r preserved
+    {
+        const glb = try render3d.gltf.buildTestSkinnedGlb(gpa, 4, 4);
+        defer gpa.free(glb);
+        var scene = try render3d.gltf.loadGlb(gpa, glb, null, null);
+        defer scene.deinit();
+
+        var graph = AnimationGraph.init(gpa);
+        defer graph.deinit();
+        const base = try graph.addLayer("Base", .override, 1.0, null);
+        const s0 = try base.addState(gpa, "Idle", .{ .clip = 0 }, 1.0, true);
+        try base.states.items[s0].addNotify(gpa, 0.0, "start_evt", 9, 0.0);
+
+        var inst = try AnimationGraphInstance.init(gpa, &graph, &scene);
+        defer inst.deinit();
+        var out_pose = try render3d.gltf.SkeletonPose.init(gpa, &scene);
+        defer out_pose.deinit();
+        var arena = core.FrameArena.init(gpa);
+        defer arena.deinit();
+        var notifies: std.ArrayList(AnimNotify) = .empty;
+        _ = try inst.update(arena.allocator(), &scene, 0.05, &out_pose, &notifies);
+        try std.testing.expectEqual(@as(usize, 1), notifies.items.len);
+        try std.testing.expectEqualStrings("start_evt", notifies.items[0].name);
+    }
+
+    // 5. 2D skeleton out-of-order parent indices and non-+X (+Y) two-bone IK
+    {
+        const bones = [_]Bone2D{
+            // Child listed BEFORE parent!
+            .{ .name = "hand", .parent = 1, .rest_pos = math.Vec2.init(0.0, 10.0), .length = 0.0 },
+            .{ .name = "elbow", .parent = 2, .rest_pos = math.Vec2.init(0.0, 10.0), .length = 10.0 },
+            .{ .name = "shoulder", .parent = null, .rest_pos = math.Vec2.zero, .length = 10.0 },
+        };
+        var pose = try Skeleton2DPose.init(gpa, &bones);
+        defer pose.deinit();
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), pose.world_pos[0].y, 1e-4);
+        const target = math.Vec2.init(10.0, 8.0);
+        pose.solveTwoBoneIK2D(&bones, 2, 1, 0, target, 1.0, 1.0);
+        try std.testing.expect(pose.world_pos[0].sub(target).length() < 0.05);
+    }
 }

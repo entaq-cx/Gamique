@@ -44,6 +44,8 @@ pub const RetainedState = struct {
     text_edit_active: bool = false,
     last_rect: math.Rect = .{},
     last_clip_rect: math.Rect = .{},
+    last_parent_clip_rect: math.Rect = .{},
+    last_effective_z: i16 = style_mod.ZLayer.base,
     text_edit: ?text_edit_mod.TextEditState = null,
     cached_draw: ?renderer_mod.CachedDrawSlice = null,
     last_touched_frame: u64 = 0,
@@ -140,11 +142,14 @@ pub const UiCurveRequest = struct {
 pub const UiOverlayRect = struct {
     box_idx: BoxIdx,
     z_layer: i16,
-    rect_rel: math.Rect, // relative to box.rect.xy
+    rect_rel: math.Rect, // relative to box.rect.xy (or x/w in [0..1] when normalized_x is true)
     color: math.Color,
+    color_end: ?math.Color = null,
+    gradient_angle_rad: f32 = 0.0,
     border_color: math.Color = math.Color.transparent,
     border_width: f32 = 0.0,
     corner_radius: f32 = 0.0,
+    normalized_x: bool = false,
 };
 
 pub const UiFrameStats = struct {
@@ -190,6 +195,7 @@ pub const UiContext = struct {
     logical_h: f32 = 720.0,
     active_scroll_stack: [32]UiId = @splat(.none),
     active_scroll_depth: usize = 0,
+    active_popup_menu_id: UiId = .none,
     root_idx: BoxIdx = null_box,
     last_stats: UiFrameStats = .{},
 
@@ -240,10 +246,50 @@ pub const UiContext = struct {
 
     pub fn setDpiScaleOverride(self: *UiContext, scale: ?f32) void {
         if (scale) |s| {
-            self.dpi_scale_override = std.math.clamp(s, 0.5, 4.0);
+            self.dpi_scale_override = std.math.clamp(s, 0.1, 16.0);
         } else {
             self.dpi_scale_override = null;
         }
+    }
+
+    /// Updates the active frame's logical scale and re-projects pointer coordinates.
+    pub fn applyFrameScale(self: *UiContext, scale: f32) void {
+        const s = std.math.clamp(if (std.math.isFinite(scale) and scale > 0.0) scale else 1.0, 0.1, 16.0);
+        self.pixel_scale_x = s;
+        self.pixel_scale_y = s;
+        self.logical_w = @as(f32, @floatFromInt(self.viewport_px_w)) / s;
+        self.logical_h = @as(f32, @floatFromInt(self.viewport_px_h)) / s;
+        if (self.root_idx != null_box and self.root_idx < self.boxes.items.len) {
+            self.boxes.items[self.root_idx].layout.width = .{ .fixed = self.logical_w };
+            self.boxes.items[self.root_idx].layout.height = .{ .fixed = self.logical_h };
+        }
+        self.router.rescalePointer(self.input, self.pixel_scale_x, self.pixel_scale_y);
+    }
+
+    pub fn beginFrameWithScale(
+        self: *UiContext,
+        arena: Allocator,
+        window: *platform.Window,
+        input: *const platform.InputState,
+        dt: f32,
+        scale_x: f32,
+        scale_y: f32,
+    ) !void {
+        const prev = self.dpi_scale_override;
+        self.dpi_scale_override = null;
+        try self.beginFrame(arena, window, input, dt);
+        self.dpi_scale_override = prev;
+        const sx = std.math.clamp(if (std.math.isFinite(scale_x) and scale_x > 0.0) scale_x else 1.0, 0.1, 16.0);
+        const sy = std.math.clamp(if (std.math.isFinite(scale_y) and scale_y > 0.0) scale_y else 1.0, 0.1, 16.0);
+        self.pixel_scale_x = sx;
+        self.pixel_scale_y = sy;
+        self.logical_w = @as(f32, @floatFromInt(self.viewport_px_w)) / sx;
+        self.logical_h = @as(f32, @floatFromInt(self.viewport_px_h)) / sy;
+        if (self.root_idx != null_box and self.root_idx < self.boxes.items.len) {
+            self.boxes.items[self.root_idx].layout.width = .{ .fixed = self.logical_w };
+            self.boxes.items[self.root_idx].layout.height = .{ .fixed = self.logical_h };
+        }
+        self.router.rescalePointer(self.input, sx, sy);
     }
 
     pub inline fn effectiveScaleX(self: *const UiContext) f32 {
@@ -292,6 +338,7 @@ pub const UiContext = struct {
         self.overlay_rects = .empty;
         self.id_stack.reset();
         self.active_scroll_depth = 0;
+        self.active_popup_menu_id = .none;
 
         self.fonts.beginFrame(self.frame_index);
         self.draw_list.clear();
@@ -351,6 +398,9 @@ pub const UiContext = struct {
     }
 
     pub fn openBox(self: *UiContext, desc: UiBox) !BoxIdx {
+        try self.boxes.ensureUnusedCapacity(self.frame_arena, 1);
+        try self.parent_stack.ensureUnusedCapacity(self.frame_arena, 1);
+
         const idx: BoxIdx = @intCast(self.boxes.items.len);
         var box = desc;
         box.parent = self.currentParent();
@@ -372,8 +422,12 @@ pub const UiContext = struct {
             p.child_count += 1;
         }
 
-        try self.boxes.append(self.frame_arena, box);
-        try self.parent_stack.append(self.frame_arena, idx);
+        self.boxes.appendAssumeCapacity(box);
+        self.parent_stack.appendAssumeCapacity(idx);
+        if (box.flags.is_modal) {
+            const parent_z: i16 = if (box.parent != null_box) self.boxes.items[box.parent].layout.z_layer else style_mod.ZLayer.base;
+            self.router.notifyModalLayer(@max(parent_z, box.layout.z_layer));
+        }
         if ((box.flags.scrollable_x or box.flags.scrollable_y) and box.id.isValid() and self.active_scroll_depth < self.active_scroll_stack.len) {
             self.active_scroll_stack[self.active_scroll_depth] = box.id;
             self.active_scroll_depth += 1;
@@ -558,6 +612,11 @@ pub const UiContext = struct {
                 const st = try self.retained.getOrCreate(box.id, self.frame_index);
                 st.last_rect = box.rect;
                 st.last_clip_rect = box.clip_rect;
+                st.last_parent_clip_rect = if (box.parent != null_box)
+                    self.boxes.items[box.parent].clip_rect
+                else
+                    math.Rect.init(0, 0, self.logical_w, self.logical_h);
+                st.last_effective_z = box.effective_z;
                 if (box.flags.clickable or box.flags.draggable or box.flags.focusable or
                     box.flags.scrollable_x or box.flags.scrollable_y or box.flags.drop_target or
                     box.flags.is_popup or box.flags.is_modal)
@@ -577,99 +636,114 @@ pub const UiContext = struct {
         }
         try self.router.replaceHitRecords(self.hit_records_scratch.items);
 
-        // 3. Emit DrawList (converting logical coords to physical pixels)
-        if (self.root_idx != null_box) {
-            try self.emitSubtree(self.root_idx);
-        }
-
-        // Emit custom curves attached to boxes (PlotLines, CurveEditor, connectors)
-        const sx = self.pixel_scale_x;
-        const sy = self.pixel_scale_y;
-        const sc_avg = (sx + sy) * 0.5;
-        for (self.curve_requests.items) |req| {
-            if (req.box_idx >= self.boxes.items.len) continue;
-            const b = &self.boxes.items[req.box_idx];
-            const clip_px = scaleRect(b.clip_rect, sx, sy);
-            const origin_x = b.rect.x;
-            const origin_y = b.rect.y;
-            const toPx = struct {
-                fn f(p: math.Vec2, rect: math.Rect, ox: f32, oy: f32, psx: f32, psy: f32, norm: bool) math.Vec2 {
-                    if (norm) {
-                        return math.Vec2.init((rect.x + p.x * rect.w) * psx, (rect.y + p.y * rect.h) * psy);
-                    }
-                    return math.Vec2.init((ox + p.x) * psx, (oy + p.y) * psy);
-                }
-            }.f;
-            const p0 = toPx(req.p0, b.rect, origin_x, origin_y, sx, sy, req.normalized);
-            const p1 = toPx(req.p1, b.rect, origin_x, origin_y, sx, sy, req.normalized);
-            if (req.is_bezier) {
-                const p2 = toPx(req.p2, b.rect, origin_x, origin_y, sx, sy, req.normalized);
-                const p3 = toPx(req.p3, b.rect, origin_x, origin_y, sx, sy, req.normalized);
-                try self.draw_list.addCubicBezier(req.z_layer, clip_px, p0, p1, p2, p3, req.color_start, req.color_end, req.thickness * sc_avg, req.segments);
-            } else {
-                try self.draw_list.addCurveSegment(req.z_layer, clip_px, p0, p1, req.color_start, req.color_end, req.thickness * sc_avg, req.dash_period * sc_avg, 0.0);
+        // 3. Emit DrawList (converting logical coords to physical pixels).
+        // If DynamicFontAtlas evicted/cleared mid-frame, re-emit once so every UV in
+        // this frame references the fresh atlas layout.
+        var emit_pass: u8 = 0;
+        while (emit_pass < 2) : (emit_pass += 1) {
+            const atlas_gen_before = self.fonts.atlas.eviction_count;
+            if (emit_pass > 0) {
+                self.draw_list.clear();
             }
-        }
+            if (self.root_idx != null_box) {
+                try self.emitSubtree(self.root_idx);
+            }
 
-        // Emit custom widget overlay rects (selection highlight, caret, scrollbar thumbs, swatches)
-        for (self.overlay_rects.items) |ov| {
-            if (ov.box_idx >= self.boxes.items.len) continue;
-            const b = &self.boxes.items[ov.box_idx];
-            const r_log = math.Rect.init(b.rect.x + ov.rect_rel.x, b.rect.y + ov.rect_rel.y, ov.rect_rel.w, ov.rect_rel.h);
-            const r_px = scaleRect(r_log, sx, sy);
-            const c_px = scaleRect(b.clip_rect, sx, sy);
-            try self.draw_list.addRect(
-                ov.z_layer,
-                r_px,
-                c_px,
-                ov.color,
-                ov.color,
-                0.0,
-                ov.border_color,
-                ov.border_width * sc_avg,
-                style_mod.radiiUniform(ov.corner_radius * sc_avg),
-                1.0,
-            );
-        }
+            // Emit custom curves attached to boxes (PlotLines, CurveEditor, connectors)
+            const sx = self.pixel_scale_x;
+            const sy = self.pixel_scale_y;
+            const sc_avg = (sx + sy) * 0.5;
+            for (self.curve_requests.items) |req| {
+                if (req.box_idx >= self.boxes.items.len) continue;
+                const b = &self.boxes.items[req.box_idx];
+                const clip_px = scaleRect(b.clip_rect, sx, sy);
+                const origin_x = b.rect.x;
+                const origin_y = b.rect.y;
+                const z_eff = b.effective_z +| req.z_layer;
+                const toPx = struct {
+                    fn f(p: math.Vec2, rect: math.Rect, ox: f32, oy: f32, psx: f32, psy: f32, norm: bool) math.Vec2 {
+                        if (norm) {
+                            return math.Vec2.init((rect.x + p.x * rect.w) * psx, (rect.y + p.y * rect.h) * psy);
+                        }
+                        return math.Vec2.init((ox + p.x) * psx, (oy + p.y) * psy);
+                    }
+                }.f;
+                const p0 = toPx(req.p0, b.rect, origin_x, origin_y, sx, sy, req.normalized);
+                const p1 = toPx(req.p1, b.rect, origin_x, origin_y, sx, sy, req.normalized);
+                if (req.is_bezier) {
+                    const p2 = toPx(req.p2, b.rect, origin_x, origin_y, sx, sy, req.normalized);
+                    const p3 = toPx(req.p3, b.rect, origin_x, origin_y, sx, sy, req.normalized);
+                    try self.draw_list.addCubicBezier(z_eff, clip_px, p0, p1, p2, p3, req.color_start, req.color_end, req.thickness * sc_avg, req.segments);
+                } else {
+                    try self.draw_list.addCurveSegment(z_eff, clip_px, p0, p1, req.color_start, req.color_end, req.thickness * sc_avg, req.dash_period * sc_avg, 0.0);
+                }
+            }
 
-        // Render keyboard/gamepad focus ring when navigating without pointer
-        if (self.router.focus_nav_active and self.router.focused_id.isValid()) {
-            if (self.retained.get(self.router.focused_id)) |st| {
-                const fr = math.Rect.init(st.last_rect.x - 2.0, st.last_rect.y - 2.0, st.last_rect.w + 4.0, st.last_rect.h + 4.0);
+            // Emit custom widget overlay rects (selection highlight, caret, swatches, gradient stops)
+            for (self.overlay_rects.items) |ov| {
+                if (ov.box_idx >= self.boxes.items.len) continue;
+                const b = &self.boxes.items[ov.box_idx];
+                const rel_x = if (ov.normalized_x) ov.rect_rel.x * b.rect.w else ov.rect_rel.x;
+                const rel_w = if (ov.normalized_x) ov.rect_rel.w * b.rect.w else ov.rect_rel.w;
+                const r_log = math.Rect.init(b.rect.x + rel_x, b.rect.y + ov.rect_rel.y, rel_w, ov.rect_rel.h);
+                const r_px = scaleRect(r_log, sx, sy);
+                const c_px = scaleRect(b.clip_rect, sx, sy);
+                const z_eff = b.effective_z +| ov.z_layer;
                 try self.draw_list.addRect(
-                    style_mod.ZLayer.floating + 50,
-                    scaleRect(fr, sx, sy),
-                    math.Rect.init(0, 0, @floatFromInt(self.viewport_px_w), @floatFromInt(self.viewport_px_h)),
-                    math.Color.transparent,
-                    math.Color.transparent,
-                    0.0,
-                    self.theme.focus_ring,
-                    2.0 * sc_avg,
-                    style_mod.radiiUniform((self.theme.corner_sm + 2.0) * sc_avg),
+                    z_eff,
+                    r_px,
+                    c_px,
+                    ov.color,
+                    ov.color_end orelse ov.color,
+                    ov.gradient_angle_rad,
+                    ov.border_color,
+                    ov.border_width * sc_avg,
+                    style_mod.radiiUniform(ov.corner_radius * sc_avg),
                     1.0,
                 );
             }
-        }
 
-        // Render drag-and-drop preview pill on Tooltip Z-layer
-        if (self.router.drag_drop.active and self.router.drag_drop.previewLabel().len > 0) {
-            const lbl = self.router.drag_drop.previewLabel();
-            const tw = self.fonts.measureSingleLine(lbl, 0, self.theme.font_size_small, false);
-            const pill = math.Rect.init(self.router.mouse_pos.x + 14.0, self.router.mouse_pos.y + 12.0, tw + 18.0, 24.0);
-            const full_clip = math.Rect.init(0, 0, @floatFromInt(self.viewport_px_w), @floatFromInt(self.viewport_px_h));
-            try self.draw_list.addRect(
-                style_mod.ZLayer.tooltip,
-                scaleRect(pill, sx, sy),
-                full_clip,
-                self.theme.bg_elevated,
-                self.theme.bg_elevated,
-                0.0,
-                self.theme.accent,
-                1.0 * sc_avg,
-                style_mod.radiiUniform(self.theme.corner_sm * sc_avg),
-                0.95,
-            );
-            try self.emitTextRaw(lbl, pill.x + 9.0, pill.y + 16.0, 0, self.theme.font_size_small, self.theme.text_primary, full_clip, style_mod.ZLayer.tooltip, 1.0);
+            // Render keyboard/gamepad focus ring at widget's effective Z and parent clip rect
+            if (self.router.focus_nav_active and self.router.focused_id.isValid()) {
+                if (self.retained.get(self.router.focused_id)) |st| {
+                    const fr = math.Rect.init(st.last_rect.x - 2.0, st.last_rect.y - 2.0, st.last_rect.w + 4.0, st.last_rect.h + 4.0);
+                    try self.draw_list.addRect(
+                        st.last_effective_z +| 1,
+                        scaleRect(fr, sx, sy),
+                        scaleRect(st.last_parent_clip_rect, sx, sy),
+                        math.Color.transparent,
+                        math.Color.transparent,
+                        0.0,
+                        self.theme.focus_ring,
+                        2.0 * sc_avg,
+                        style_mod.radiiUniform((self.theme.corner_sm + 2.0) * sc_avg),
+                        1.0,
+                    );
+                }
+            }
+
+            // Render drag-and-drop preview pill on Tooltip Z-layer
+            if (self.router.drag_drop.active and self.router.drag_drop.previewLabel().len > 0) {
+                const lbl = self.router.drag_drop.previewLabel();
+                const tw = self.fonts.measureSingleLine(lbl, 0, self.theme.font_size_small, false);
+                const pill = math.Rect.init(self.router.mouse_pos.x + 14.0, self.router.mouse_pos.y + 12.0, tw + 18.0, 24.0);
+                const full_clip = math.Rect.init(0, 0, @floatFromInt(self.viewport_px_w), @floatFromInt(self.viewport_px_h));
+                try self.draw_list.addRect(
+                    style_mod.ZLayer.tooltip,
+                    scaleRect(pill, sx, sy),
+                    full_clip,
+                    self.theme.bg_elevated,
+                    self.theme.bg_elevated,
+                    0.0,
+                    self.theme.accent,
+                    1.0 * sc_avg,
+                    style_mod.radiiUniform(self.theme.corner_sm * sc_avg),
+                    0.95,
+                );
+                try self.emitTextRaw(lbl, pill.x + 9.0, pill.y + 16.0, 0, self.theme.font_size_small, self.theme.text_primary, full_clip, style_mod.ZLayer.tooltip, 1.0);
+            }
+
+            if (self.fonts.atlas.eviction_count == atlas_gen_before) break;
         }
 
         try self.draw_list.finalize();
@@ -695,6 +769,7 @@ pub const UiContext = struct {
         const use_cache = box.flags.cache_draw_commands and box.id.isValid();
         var cache_rect_start: usize = 0;
         var cache_curve_start: usize = 0;
+        var cache_msdf_start: usize = 0;
         var cache_cmd_start: usize = 0;
 
         if (use_cache) {
@@ -702,12 +777,17 @@ pub const UiContext = struct {
                 if (st.cached_draw) |*cd| {
                     if (cd.hash == box.cache_hash and
                         cd.theme_version == self.theme.version and
+                        cd.atlas_eviction_count == self.fonts.atlas.eviction_count and
                         @abs(cd.scale_x - self.pixel_scale_x) < 1e-4 and
                         @abs(cd.scale_y - self.pixel_scale_y) < 1e-4 and
                         @abs(cd.rect_bounds.x - box.rect.x) < 0.5 and
                         @abs(cd.rect_bounds.y - box.rect.y) < 0.5 and
                         @abs(cd.rect_bounds.w - box.rect.w) < 0.5 and
-                        @abs(cd.rect_bounds.h - box.rect.h) < 0.5)
+                        @abs(cd.rect_bounds.h - box.rect.h) < 0.5 and
+                        @abs(cd.clip_bounds.x - box.clip_rect.x) < 0.5 and
+                        @abs(cd.clip_bounds.y - box.clip_rect.y) < 0.5 and
+                        @abs(cd.clip_bounds.w - box.clip_rect.w) < 0.5 and
+                        @abs(cd.clip_bounds.h - box.clip_rect.h) < 0.5)
                     {
                         try self.draw_list.replayCached(cd, box.effective_z);
                         return;
@@ -717,6 +797,7 @@ pub const UiContext = struct {
             self.draw_list.breakBatch();
             cache_rect_start = self.draw_list.rects.items.len;
             cache_curve_start = self.draw_list.curves.items.len;
+            cache_msdf_start = self.draw_list.msdf_instances.items.len;
             cache_cmd_start = self.draw_list.cmds.items.len;
         }
 
@@ -729,26 +810,38 @@ pub const UiContext = struct {
 
         if (use_cache) {
             const st = try self.retained.getOrCreate(box.id, self.frame_index);
-            if (st.cached_draw) |*old| old.deinit(self.gpa);
+            if (st.cached_draw) |*old| {
+                old.deinit(self.gpa);
+                st.cached_draw = null;
+            }
             const rects_slice = self.draw_list.rects.items[cache_rect_start..];
             const curves_slice = self.draw_list.curves.items[cache_curve_start..];
+            const msdf_slice = self.draw_list.msdf_instances.items[cache_msdf_start..];
             const cmds_slice = self.draw_list.cmds.items[cache_cmd_start..];
             var rel_cmds = try self.gpa.alloc(renderer_mod.DrawCmd, cmds_slice.len);
             defer self.gpa.free(rel_cmds);
             for (cmds_slice, 0..) |c, ci| {
                 var rc = c;
-                rc.first_instance -= @intCast(if (c.kind == .rect) cache_rect_start else cache_curve_start);
+                rc.z_layer = c.z_layer -| box.effective_z;
+                rc.first_instance -= @intCast(switch (c.kind) {
+                    .rect => cache_rect_start,
+                    .curve => cache_curve_start,
+                    .msdf => cache_msdf_start,
+                });
                 rel_cmds[ci] = rc;
             }
             st.cached_draw = try renderer_mod.CachedDrawSlice.cloneFrom(
                 self.gpa,
                 box.cache_hash,
                 self.theme.version,
+                self.fonts.atlas.eviction_count,
                 self.pixel_scale_x,
                 self.pixel_scale_y,
                 box.rect,
+                box.clip_rect,
                 rects_slice,
                 curves_slice,
+                msdf_slice,
                 rel_cmds,
             );
             self.draw_list.breakBatch();
@@ -770,7 +863,7 @@ pub const UiContext = struct {
         const z = box.effective_z;
         const op = box.paint.opacity;
 
-        // Shadow behind box
+        // Shadow behind box (clipped strictly to parent clip rect so it stays inside scroll areas)
         if (box.paint.shadow_blur > 0.01 and box.paint.shadow_color.a > 0.001) {
             const sr = math.Rect.init(
                 box.rect.x + box.paint.shadow_offset.x,
@@ -779,11 +872,12 @@ pub const UiContext = struct {
                 box.rect.h,
             );
             const pad = box.paint.shadow_blur * 2.5 + 4.0;
-            const sx0 = @max(0.0, @min(box.clip_rect.x, sr.x - pad));
-            const sy0 = @max(0.0, @min(box.clip_rect.y, sr.y - pad));
-            const sx1 = @min(self.logical_w, @max(box.clip_rect.x + box.clip_rect.w, sr.x + sr.w + pad));
-            const sy1 = @min(self.logical_h, @max(box.clip_rect.y + box.clip_rect.h, sr.y + sr.h + pad));
-            const shadow_clip = scaleRect(math.Rect.init(sx0, sy0, @max(0.0, sx1 - sx0), @max(0.0, sy1 - sy0)), sx, sy);
+            const parent_clip = if (box.parent != null_box and box.parent < self.boxes.items.len)
+                self.boxes.items[box.parent].clip_rect
+            else
+                math.Rect.init(0, 0, self.logical_w, self.logical_h);
+            const shadow_bounds = math.Rect.init(sr.x - pad, sr.y - pad, sr.w + pad * 2.0, sr.h + pad * 2.0);
+            const shadow_clip = scaleRect(style_mod.intersectRect(parent_clip, shadow_bounds), sx, sy);
             try self.draw_list.addShadow(
                 z,
                 scaleRect(sr, sx, sy),
@@ -814,7 +908,8 @@ pub const UiContext = struct {
                     .bottom = ns.bottom * sy,
                     .left = ns.left * sx,
                 };
-                try self.draw_list.addNineSlice(z, rect_px, clip_px, box.paint.texture, box.paint.uv_rect, scaled_ns, math.Color.white, box.paint.nearest_sampler, op);
+                const scaled_tex_size = math.Vec2.init(box.paint.texture_size.x * sx, box.paint.texture_size.y * sy);
+                try self.draw_list.addNineSlice(z, rect_px, clip_px, box.paint.texture, box.paint.uv_rect, scaled_ns, scaled_tex_size, math.Color.white, box.paint.nearest_sampler, op);
             } else {
                 const bc = if (box.flags.draw_border) box.paint.border_color else math.Color.transparent;
                 const bw = if (box.flags.draw_border) box.paint.border_width * sc_avg else 0.0;
@@ -839,29 +934,58 @@ pub const UiContext = struct {
             text_x_offset = box.icon_size + box.layout.gap;
         }
 
-        // Text (Dynamic HiDPI atlas or MSDF bridge)
+        // Text (Dynamic HiDPI atlas or interleaved Z-ordered & clipped MSDF bridge)
         if (box.flags.draw_text and box.text.text.len > 0) {
+            const inner_w = @max(0.0, box.rect.w - box.layout.padding.horizontal() - text_x_offset);
             if (box.text.use_msdf and self.fonts.msdf_font != null and self.renderer.msdf_renderer != null) {
                 const mf = self.fonts.msdf_font.?;
                 const mr = &self.renderer.msdf_renderer.?;
-                const tx = (box.rect.x + box.layout.padding.left + text_x_offset) * sx;
-                const ty = (box.rect.y + box.layout.padding.top) * sy;
-                mr.drawText(mf, box.text.text, math.Vec2.init(tx, ty), .{
-                    .font_size = box.text.font_size * sc_avg,
-                    .color = box.text.color,
-                    .outline_color = box.text.outline_color,
-                    .outline_width = box.text.outline_width,
-                    .align_mode = switch (box.text.align_mode) {
-                        .left => .left,
-                        .center => .center,
-                        .right => .right,
+                const tx_log = switch (box.text.align_mode) {
+                    .left => box.rect.x + box.layout.padding.left + text_x_offset,
+                    .center => box.rect.x + box.layout.padding.left + text_x_offset + inner_w * 0.5,
+                    .right => box.rect.x + box.layout.padding.left + text_x_offset + inner_w,
+                };
+                const ty_log = box.rect.y + box.layout.padding.top;
+                const first_inst: u32 = @intCast(self.draw_list.msdf_instances.items.len);
+                const count = try mr.layoutTextInstances(
+                    self.draw_list.gpa,
+                    mf,
+                    box.text.text,
+                    math.Vec2.init(tx_log * sx, ty_log * sy),
+                    .{
+                        .font_size = box.text.font_size * sc_avg,
+                        .color = box.text.color,
+                        .outline_color = box.text.outline_color,
+                        .outline_width = box.text.outline_width,
+                        .align_mode = switch (box.text.align_mode) {
+                            .left => .left,
+                            .center => .center,
+                            .right => .right,
+                        },
+                        .max_width = if (box.text.wrap != .none) inner_w * sx else null,
+                        .y_down = true,
                     },
-                });
+                    &self.draw_list.msdf_instances,
+                );
+                if (count > 0) {
+                    try self.draw_list.addMsdfCmd(
+                        z,
+                        mf.texture,
+                        clip_px,
+                        .{
+                            @floatFromInt(mf.metrics.atlas_width),
+                            @floatFromInt(mf.metrics.atlas_height),
+                            mf.metrics.px_range,
+                            box.text.outline_width,
+                        },
+                        first_inst,
+                        count,
+                    );
+                }
                 return;
             }
 
             const slot: font_mod.FontSlotIdx = @intFromEnum(box.text.font_slot);
-            const inner_w = @max(0.0, box.rect.w - box.layout.padding.horizontal() - text_x_offset);
             const inner_h = @max(0.0, box.rect.h - box.layout.padding.vertical());
             const line_h = box.text.font_size * box.text.line_height_scale;
             const asc = self.fonts.ascenderNormalized(slot) * box.text.font_size;

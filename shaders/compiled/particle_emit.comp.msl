@@ -39,210 +39,229 @@ kernel void main0(constant type_EmitUniform& EmitUniform [[buffer(0)]], device t
 {
     do
     {
-        bool _80;
+        bool _83;
         if (gl_GlobalInvocationID.x < EmitUniform.counts_seed.x)
         {
-            _80 = EmitUniform.counts_seed.y == 0u;
+            _83 = EmitUniform.counts_seed.y == 0u;
         }
         else
         {
-            _80 = true;
+            _83 = true;
         }
-        if (_80)
+        if (_83)
         {
             break;
         }
-        uint _84 = atomic_fetch_add_explicit((device atomic_uint*)&emit_cursor._m0[0u], 1u, memory_order_relaxed);
-        uint _85 = _84 % EmitUniform.counts_seed.y;
-        uint _92 = EmitUniform.counts_seed.z ^ (((gl_GlobalInvocationID.x * 9781u) + (_85 * 6271u)) + 1u);
-        uint _96 = as_type<uint>(EmitUniform.emitter_pos_shape.w);
-        float3 _109;
+        uint _87 = atomic_fetch_add_explicit((device atomic_uint*)&emit_cursor._m0[0u], 1u, memory_order_relaxed);
+        uint _88 = _87 % EmitUniform.counts_seed.y;
+        uint _95 = EmitUniform.counts_seed.z ^ (((gl_GlobalInvocationID.x * 9781u) + (_88 * 6271u)) + 1u);
+        uint _99 = as_type<uint>(EmitUniform.emitter_pos_shape.w);
+        float3 _112;
         if (dot(EmitUniform.base_vel_speed.xyz, EmitUniform.base_vel_speed.xyz) < 9.9999999747524270787835121154785e-07)
         {
-            _109 = float3(0.0, 1.0, 0.0);
+            _112 = float3(0.0, 1.0, 0.0);
         }
         else
         {
-            _109 = fast::normalize(EmitUniform.base_vel_speed.xyz);
+            _112 = fast::normalize(EmitUniform.base_vel_speed.xyz);
         }
-        float3 _438;
-        float3 _439;
-        uint _440;
-        if (_96 == 1u)
+        float3 _452;
+        float3 _453;
+        uint _454;
+        if (_99 == 1u)
         {
-            uint _115 = (_92 * 747796405u) + 2891336453u;
-            uint _121 = ((_115 >> (((_115 >> 28u) + 4u) & 31u)) ^ _115) * 277803737u;
-            float _127 = mix(-1.0, 1.0, float(((_121 >> 22u) ^ _121) & 16777215u) * 5.9604644775390625e-08);
-            uint _129 = (_115 * 747796405u) + 2891336453u;
-            uint _135 = ((_129 >> (((_129 >> 28u) + 4u) & 31u)) ^ _129) * 277803737u;
-            float _141 = mix(0.0, 6.283185482025146484375, float(((_135 >> 22u) ^ _135) & 16777215u) * 5.9604644775390625e-08);
-            float _145 = sqrt(precise::max(0.0, 1.0 - (_127 * _127)));
-            float3 _150 = float3(_145 * cos(_141), _145 * sin(_141), _127);
-            uint _152 = (_129 * 747796405u) + 2891336453u;
-            uint _158 = ((_152 >> (((_152 >> 28u) + 4u) & 31u)) ^ _152) * 277803737u;
-            _438 = _150;
-            _439 = _150 * (powr(float(((_158 >> 22u) ^ _158) & 16777215u) * 5.9604644775390625e-08, 0.333333313465118408203125) * EmitUniform.shape_extents_angle.x);
-            _440 = _152;
+            uint _118 = (_95 * 747796405u) + 2891336453u;
+            uint _124 = ((_118 >> (((_118 >> 28u) + 4u) & 31u)) ^ _118) * 277803737u;
+            float _130 = mix(-1.0, 1.0, float(((_124 >> 22u) ^ _124) & 16777215u) * 5.9604644775390625e-08);
+            uint _132 = (_118 * 747796405u) + 2891336453u;
+            uint _138 = ((_132 >> (((_132 >> 28u) + 4u) & 31u)) ^ _132) * 277803737u;
+            float _144 = mix(0.0, 6.283185482025146484375, float(((_138 >> 22u) ^ _138) & 16777215u) * 5.9604644775390625e-08);
+            float _148 = sqrt(precise::max(0.0, 1.0 - (_130 * _130)));
+            float3 _153 = float3(_148 * cos(_144), _148 * sin(_144), _130);
+            uint _155 = (_132 * 747796405u) + 2891336453u;
+            uint _161 = ((_155 >> (((_155 >> 28u) + 4u) & 31u)) ^ _155) * 277803737u;
+            _452 = _153;
+            _453 = _153 * (powr(float(((_161 >> 22u) ^ _161) & 16777215u) * 5.9604644775390625e-08, 0.333333313465118408203125) * EmitUniform.shape_extents_angle.x);
+            _454 = _155;
         }
         else
         {
-            float3 _435;
-            float3 _436;
-            uint _437;
-            if (_96 == 2u)
+            float3 _449;
+            float3 _450;
+            uint _451;
+            if (_99 == 2u)
             {
-                uint _173 = (_92 * 747796405u) + 2891336453u;
-                uint _179 = ((_173 >> (((_173 >> 28u) + 4u) & 31u)) ^ _173) * 277803737u;
-                float _185 = mix(-1.0, 1.0, float(((_179 >> 22u) ^ _179) & 16777215u) * 5.9604644775390625e-08);
-                uint _187 = (_173 * 747796405u) + 2891336453u;
-                uint _193 = ((_187 >> (((_187 >> 28u) + 4u) & 31u)) ^ _187) * 277803737u;
-                float _199 = mix(0.0, 6.283185482025146484375, float(((_193 >> 22u) ^ _193) & 16777215u) * 5.9604644775390625e-08);
-                float _203 = sqrt(precise::max(0.0, 1.0 - (_185 * _185)));
-                float _207 = _203 * sin(_199);
-                float3 _208 = float3(_203 * cos(_199), _207, _185);
-                _208.y = abs(_207);
-                uint _212 = (_187 * 747796405u) + 2891336453u;
-                uint _218 = ((_212 >> (((_212 >> 28u) + 4u) & 31u)) ^ _212) * 277803737u;
-                _435 = _208;
-                _436 = _208 * (powr(float(((_218 >> 22u) ^ _218) & 16777215u) * 5.9604644775390625e-08, 0.333333313465118408203125) * EmitUniform.shape_extents_angle.x);
-                _437 = _212;
+                uint _176 = (_95 * 747796405u) + 2891336453u;
+                uint _182 = ((_176 >> (((_176 >> 28u) + 4u) & 31u)) ^ _176) * 277803737u;
+                float _188 = mix(-1.0, 1.0, float(((_182 >> 22u) ^ _182) & 16777215u) * 5.9604644775390625e-08);
+                uint _190 = (_176 * 747796405u) + 2891336453u;
+                uint _196 = ((_190 >> (((_190 >> 28u) + 4u) & 31u)) ^ _190) * 277803737u;
+                float _202 = mix(0.0, 6.283185482025146484375, float(((_196 >> 22u) ^ _196) & 16777215u) * 5.9604644775390625e-08);
+                float _206 = sqrt(precise::max(0.0, 1.0 - (_188 * _188)));
+                float _210 = _206 * sin(_202);
+                float3 _211 = float3(_206 * cos(_202), _210, _188);
+                _211.y = abs(_210);
+                uint _215 = (_190 * 747796405u) + 2891336453u;
+                uint _221 = ((_215 >> (((_215 >> 28u) + 4u) & 31u)) ^ _215) * 277803737u;
+                _449 = _211;
+                _450 = _211 * (powr(float(((_221 >> 22u) ^ _221) & 16777215u) * 5.9604644775390625e-08, 0.333333313465118408203125) * EmitUniform.shape_extents_angle.x);
+                _451 = _215;
             }
             else
             {
-                float3 _432;
-                float3 _433;
-                uint _434;
-                if (_96 == 3u)
+                float3 _446;
+                float3 _447;
+                uint _448;
+                if (_99 == 3u)
                 {
-                    uint _235 = (_92 * 747796405u) + 2891336453u;
-                    uint _241 = ((_235 >> (((_235 >> 28u) + 4u) & 31u)) ^ _235) * 277803737u;
-                    uint _251 = (_235 * 747796405u) + 2891336453u;
-                    uint _257 = ((_251 >> (((_251 >> 28u) + 4u) & 31u)) ^ _251) * 277803737u;
-                    uint _286;
-                    float _287;
+                    uint _238 = (_95 * 747796405u) + 2891336453u;
+                    uint _244 = ((_238 >> (((_238 >> 28u) + 4u) & 31u)) ^ _238) * 277803737u;
+                    uint _254 = (_238 * 747796405u) + 2891336453u;
+                    uint _260 = ((_254 >> (((_254 >> 28u) + 4u) & 31u)) ^ _254) * 277803737u;
+                    uint _289;
+                    float _290;
                     if (EmitUniform.counts_seed.w != 0u)
                     {
-                        _286 = _251;
-                        _287 = 0.0;
+                        _289 = _254;
+                        _290 = 0.0;
                     }
                     else
                     {
-                        uint _273 = (_251 * 747796405u) + 2891336453u;
-                        uint _279 = ((_273 >> (((_273 >> 28u) + 4u) & 31u)) ^ _273) * 277803737u;
-                        _286 = _273;
-                        _287 = mix(-EmitUniform.shape_extents_angle.z, EmitUniform.shape_extents_angle.z, float(((_279 >> 22u) ^ _279) & 16777215u) * 5.9604644775390625e-08);
+                        uint _276 = (_254 * 747796405u) + 2891336453u;
+                        uint _282 = ((_276 >> (((_276 >> 28u) + 4u) & 31u)) ^ _276) * 277803737u;
+                        _289 = _276;
+                        _290 = mix(-EmitUniform.shape_extents_angle.z, EmitUniform.shape_extents_angle.z, float(((_282 >> 22u) ^ _282) & 16777215u) * 5.9604644775390625e-08);
                     }
-                    _432 = _109;
-                    _433 = float3(mix(-EmitUniform.shape_extents_angle.x, EmitUniform.shape_extents_angle.x, float(((_241 >> 22u) ^ _241) & 16777215u) * 5.9604644775390625e-08), mix(-EmitUniform.shape_extents_angle.y, EmitUniform.shape_extents_angle.y, float(((_257 >> 22u) ^ _257) & 16777215u) * 5.9604644775390625e-08), _287);
-                    _434 = _286;
+                    _446 = _112;
+                    _447 = float3(mix(-EmitUniform.shape_extents_angle.x, EmitUniform.shape_extents_angle.x, float(((_244 >> 22u) ^ _244) & 16777215u) * 5.9604644775390625e-08), mix(-EmitUniform.shape_extents_angle.y, EmitUniform.shape_extents_angle.y, float(((_260 >> 22u) ^ _260) & 16777215u) * 5.9604644775390625e-08), _290);
+                    _448 = _289;
                 }
                 else
                 {
-                    float3 _429;
-                    float3 _430;
-                    uint _431;
-                    if (_96 == 4u)
+                    float3 _443;
+                    float3 _444;
+                    uint _445;
+                    if (_99 == 4u)
                     {
-                        uint _298 = (_92 * 747796405u) + 2891336453u;
-                        uint _304 = ((_298 >> (((_298 >> 28u) + 4u) & 31u)) ^ _298) * 277803737u;
-                        float _310 = mix(cos(precise::max(EmitUniform.shape_extents_angle.w, 0.001000000047497451305389404296875)), 1.0, float(((_304 >> 22u) ^ _304) & 16777215u) * 5.9604644775390625e-08);
-                        float _314 = sqrt(precise::max(0.0, 1.0 - (_310 * _310)));
-                        uint _316 = (_298 * 747796405u) + 2891336453u;
-                        uint _322 = ((_316 >> (((_316 >> 28u) + 4u) & 31u)) ^ _316) * 277803737u;
-                        float _328 = mix(0.0, 6.283185482025146484375, float(((_322 >> 22u) ^ _322) & 16777215u) * 5.9604644775390625e-08);
-                        float _330 = _314 * cos(_328);
-                        float _332 = _314 * sin(_328);
-                        _429 = float3(_330, _310, _332);
-                        _430 = float3(_330 * EmitUniform.shape_extents_angle.x, 0.0, _332 * EmitUniform.shape_extents_angle.x);
-                        _431 = _316;
+                        uint _301 = (_95 * 747796405u) + 2891336453u;
+                        uint _307 = ((_301 >> (((_301 >> 28u) + 4u) & 31u)) ^ _301) * 277803737u;
+                        float _313 = mix(cos(precise::max(EmitUniform.shape_extents_angle.w, 0.001000000047497451305389404296875)), 1.0, float(((_307 >> 22u) ^ _307) & 16777215u) * 5.9604644775390625e-08);
+                        float _317 = sqrt(precise::max(0.0, 1.0 - (_313 * _313)));
+                        uint _319 = (_301 * 747796405u) + 2891336453u;
+                        uint _325 = ((_319 >> (((_319 >> 28u) + 4u) & 31u)) ^ _319) * 277803737u;
+                        float _331 = mix(0.0, 6.283185482025146484375, float(((_325 >> 22u) ^ _325) & 16777215u) * 5.9604644775390625e-08);
+                        float3 _338 = fast::normalize(cross(select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(_112.y) < 0.9900000095367431640625)), _112));
+                        float3 _344 = (_338 * cos(_331)) + (cross(_112, _338) * sin(_331));
+                        _443 = fast::normalize((_112 * _313) + (_344 * _317));
+                        _444 = _344 * (_317 * EmitUniform.shape_extents_angle.x);
+                        _445 = _319;
                     }
                     else
                     {
-                        float3 _426;
-                        float3 _427;
-                        uint _428;
-                        if (_96 == 5u)
+                        float3 _440;
+                        float3 _441;
+                        uint _442;
+                        if (_99 == 5u)
                         {
-                            uint _343 = (_92 * 747796405u) + 2891336453u;
-                            uint _349 = ((_343 >> (((_343 >> 28u) + 4u) & 31u)) ^ _343) * 277803737u;
-                            float _355 = mix(0.0, 6.283185482025146484375, float(((_349 >> 22u) ^ _349) & 16777215u) * 5.9604644775390625e-08);
-                            uint _357 = (_343 * 747796405u) + 2891336453u;
+                            uint _357 = (_95 * 747796405u) + 2891336453u;
                             uint _363 = ((_357 >> (((_357 >> 28u) + 4u) & 31u)) ^ _357) * 277803737u;
-                            float _371 = sqrt(float(((_363 >> 22u) ^ _363) & 16777215u) * 5.9604644775390625e-08) * EmitUniform.shape_extents_angle.x;
-                            float _372 = cos(_355);
-                            float _374 = sin(_355);
-                            _426 = float3(_372, _374, 0.0);
-                            _427 = float3(_372 * _371, _374 * _371, 0.0);
-                            _428 = _357;
+                            float _369 = mix(0.0, 6.283185482025146484375, float(((_363 >> 22u) ^ _363) & 16777215u) * 5.9604644775390625e-08);
+                            uint _371 = (_357 * 747796405u) + 2891336453u;
+                            uint _377 = ((_371 >> (((_371 >> 28u) + 4u) & 31u)) ^ _371) * 277803737u;
+                            float _385 = sqrt(float(((_377 >> 22u) ^ _377) & 16777215u) * 5.9604644775390625e-08) * EmitUniform.shape_extents_angle.x;
+                            float _386 = cos(_369);
+                            float _388 = sin(_369);
+                            _440 = float3(_386, _388, 0.0);
+                            _441 = float3(_386 * _385, _388 * _385, 0.0);
+                            _442 = _371;
                         }
                         else
                         {
-                            float3 _423;
-                            float3 _424;
-                            uint _425;
-                            if (_96 == 6u)
+                            float3 _437;
+                            float3 _438;
+                            uint _439;
+                            if (_99 == 6u)
                             {
-                                uint _383 = (_92 * 747796405u) + 2891336453u;
-                                uint _389 = ((_383 >> (((_383 >> 28u) + 4u) & 31u)) ^ _383) * 277803737u;
-                                float _395 = mix(0.0, 6.283185482025146484375, float(((_389 >> 22u) ^ _389) & 16777215u) * 5.9604644775390625e-08);
-                                float _396 = cos(_395);
-                                float _399 = sin(_395);
-                                _423 = float3(_396, _399, 0.0);
-                                _424 = float3(_396 * EmitUniform.shape_extents_angle.x, _399 * EmitUniform.shape_extents_angle.x, 0.0);
-                                _425 = _383;
+                                uint _397 = (_95 * 747796405u) + 2891336453u;
+                                uint _403 = ((_397 >> (((_397 >> 28u) + 4u) & 31u)) ^ _397) * 277803737u;
+                                float _409 = mix(0.0, 6.283185482025146484375, float(((_403 >> 22u) ^ _403) & 16777215u) * 5.9604644775390625e-08);
+                                float _410 = cos(_409);
+                                float _413 = sin(_409);
+                                _437 = float3(_410, _413, 0.0);
+                                _438 = float3(_410 * EmitUniform.shape_extents_angle.x, _413 * EmitUniform.shape_extents_angle.x, 0.0);
+                                _439 = _397;
                             }
                             else
                             {
-                                float3 _421;
-                                uint _422;
-                                if (_96 == 7u)
+                                float3 _435;
+                                uint _436;
+                                if (_99 == 7u)
                                 {
-                                    uint _407 = (_92 * 747796405u) + 2891336453u;
-                                    uint _413 = ((_407 >> (((_407 >> 28u) + 4u) & 31u)) ^ _407) * 277803737u;
-                                    _421 = EmitUniform.shape_extents_angle.xyz * mix(-1.0, 1.0, float(((_413 >> 22u) ^ _413) & 16777215u) * 5.9604644775390625e-08);
-                                    _422 = _407;
+                                    uint _421 = (_95 * 747796405u) + 2891336453u;
+                                    uint _427 = ((_421 >> (((_421 >> 28u) + 4u) & 31u)) ^ _421) * 277803737u;
+                                    _435 = EmitUniform.shape_extents_angle.xyz * mix(-1.0, 1.0, float(((_427 >> 22u) ^ _427) & 16777215u) * 5.9604644775390625e-08);
+                                    _436 = _421;
                                 }
                                 else
                                 {
-                                    _421 = float3(0.0);
-                                    _422 = _92;
+                                    _435 = float3(0.0);
+                                    _436 = _95;
                                 }
-                                _423 = _109;
-                                _424 = _421;
-                                _425 = _422;
+                                _437 = _112;
+                                _438 = _435;
+                                _439 = _436;
                             }
-                            _426 = _423;
-                            _427 = _424;
-                            _428 = _425;
+                            _440 = _437;
+                            _441 = _438;
+                            _442 = _439;
                         }
-                        _429 = _426;
-                        _430 = _427;
-                        _431 = _428;
+                        _443 = _440;
+                        _444 = _441;
+                        _445 = _442;
                     }
-                    _432 = _429;
-                    _433 = _430;
-                    _434 = _431;
+                    _446 = _443;
+                    _447 = _444;
+                    _448 = _445;
                 }
-                _435 = _432;
-                _436 = _433;
-                _437 = _434;
+                _449 = _446;
+                _450 = _447;
+                _451 = _448;
             }
-            _438 = _435;
-            _439 = _436;
-            _440 = _437;
+            _452 = _449;
+            _453 = _450;
+            _454 = _451;
         }
-        uint _447 = (_440 * 747796405u) + 2891336453u;
-        uint _453 = ((_447 >> (((_447 >> 28u) + 4u) & 31u)) ^ _447) * 277803737u;
-        uint _466 = (_447 * 747796405u) + 2891336453u;
-        uint _472 = ((_466 >> (((_466 >> 28u) + 4u) & 31u)) ^ _466) * 277803737u;
-        uint _486 = (_466 * 747796405u) + 2891336453u;
-        uint _492 = ((_486 >> (((_486 >> 28u) + 4u) & 31u)) ^ _486) * 277803737u;
-        uint _506 = (_486 * 747796405u) + 2891336453u;
-        uint _512 = ((_506 >> (((_506 >> 28u) + 4u) & 31u)) ^ _506) * 277803737u;
-        float _521 = abs(EmitUniform.rot_speed_extra.z);
-        uint _524 = (_506 * 747796405u) + 2891336453u;
-        uint _530 = ((_524 >> (((_524 >> 28u) + 4u) & 31u)) ^ _524) * 277803737u;
-        particles._m0[_85] = GpuParticle{ float4(EmitUniform.emitter_pos_shape.xyz + _439, 0.0), float4(_438 * mix(EmitUniform.base_vel_speed.w, precise::max(EmitUniform.rot_speed_extra.w, EmitUniform.base_vel_speed.w), float(((_453 >> 22u) ^ _453) & 16777215u) * 5.9604644775390625e-08), precise::max(mix(EmitUniform.life_size_range.x, precise::max(EmitUniform.life_size_range.y, EmitUniform.life_size_range.x), float(((_472 >> 22u) ^ _472) & 16777215u) * 5.9604644775390625e-08), 0.001000000047497451305389404296875)), EmitUniform.spawn_color, float4(precise::max(mix(EmitUniform.life_size_range.z, precise::max(EmitUniform.life_size_range.w, EmitUniform.life_size_range.z), float(((_492 >> 22u) ^ _492) & 16777215u) * 5.9604644775390625e-08), 0.001000000047497451305389404296875), mix(EmitUniform.rot_speed_extra.x, precise::max(EmitUniform.rot_speed_extra.y, EmitUniform.rot_speed_extra.x), float(((_512 >> 22u) ^ _512) & 16777215u) * 5.9604644775390625e-08), mix(-_521, _521, float(((_530 >> 22u) ^ _530) & 16777215u) * 5.9604644775390625e-08), 0.0) };
+        uint _461 = (_454 * 747796405u) + 2891336453u;
+        uint _467 = ((_461 >> (((_461 >> 28u) + 4u) & 31u)) ^ _461) * 277803737u;
+        uint _480 = (_461 * 747796405u) + 2891336453u;
+        uint _486 = ((_480 >> (((_480 >> 28u) + 4u) & 31u)) ^ _480) * 277803737u;
+        uint _500 = (_480 * 747796405u) + 2891336453u;
+        uint _506 = ((_500 >> (((_500 >> 28u) + 4u) & 31u)) ^ _500) * 277803737u;
+        float _513 = precise::max(mix(EmitUniform.life_size_range.z, precise::max(EmitUniform.life_size_range.w, EmitUniform.life_size_range.z), float(((_506 >> 22u) ^ _506) & 16777215u) * 5.9604644775390625e-08), 0.001000000047497451305389404296875);
+        uint _520 = (_500 * 747796405u) + 2891336453u;
+        uint _526 = ((_520 >> (((_520 >> 28u) + 4u) & 31u)) ^ _520) * 277803737u;
+        float _535 = abs(EmitUniform.rot_speed_extra.z);
+        uint _538 = (_520 * 747796405u) + 2891336453u;
+        uint _544 = ((_538 >> (((_538 >> 28u) + 4u) & 31u)) ^ _538) * 277803737u;
+        float3 _553 = EmitUniform.emitter_pos_shape.xyz + _453;
+        float3 _554 = _452 * mix(EmitUniform.base_vel_speed.w, precise::max(EmitUniform.rot_speed_extra.w, EmitUniform.base_vel_speed.w), float(((_467 >> 22u) ^ _467) & 16777215u) * 5.9604644775390625e-08);
+        float3 _562;
+        float3 _563;
+        if (EmitUniform.counts_seed.w != 0u)
+        {
+            float3 _560 = _553;
+            _560.z = 0.0;
+            float3 _561 = _554;
+            _561.z = 0.0;
+            _562 = _561;
+            _563 = _560;
+        }
+        else
+        {
+            _562 = _554;
+            _563 = _553;
+        }
+        particles._m0[_88] = GpuParticle{ float4(_563, 0.0), float4(_562, precise::max(mix(EmitUniform.life_size_range.x, precise::max(EmitUniform.life_size_range.y, EmitUniform.life_size_range.x), float(((_486 >> 22u) ^ _486) & 16777215u) * 5.9604644775390625e-08), 0.001000000047497451305389404296875)), EmitUniform.spawn_color, float4(_513, mix(EmitUniform.rot_speed_extra.x, precise::max(EmitUniform.rot_speed_extra.y, EmitUniform.rot_speed_extra.x), float(((_526 >> 22u) ^ _526) & 16777215u) * 5.9604644775390625e-08), mix(-_535, _535, float(((_544 >> 22u) ^ _544) & 16777215u) * 5.9604644775390625e-08), _513) };
         break;
     } while(false);
 }

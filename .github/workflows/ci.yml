@@ -63,11 +63,19 @@ jobs:
       - name: Run tests with profiler stripped (-Dprofile=false)
         run: zig build test -Dprofile=false
 
+      - name: Run tests in ReleaseSafe (-Doptimize=safe)
+        run: zig build test -Doptimize=safe
+
       - name: Run tests in ReleaseFast (-Doptimize=fast)
         run: zig build test -Doptimize=fast
 
       - name: Verify SDL3 header ABI parity
         run: zig build test-sdl3-abi
+
+      - name: Verify Box2D & Jolt C-ABI parity
+        run: |
+          zig build test-box2d-abi
+          zig build test-jolt-abi
 
       - name: Verify Tracy C-ABI parity
         run: zig build test-tracy-abi
@@ -79,6 +87,11 @@ jobs:
 
       - name: Run Milestone 0.7 scene, reflection, prefab & input showcase
         run: zig build run-07-scene
+
+      - name: Run Milestone 0.9 showcase (Anim, Particles, Nav, Assets, Audio, Cameras)
+        run: |
+          zig build run-09-demo
+          zig build run-09-demo -Dphysics2d=builtin -Dphysics3d=builtin
 
       - name: Run headless ECS & Sprite benchmarks
         run: |
@@ -105,6 +118,11 @@ jobs:
 
       - name: Cross-compile Windows, Linux, macOS, and WASM32 targets
         run: zig build check-platforms
+
+      - name: Build null RHI and exploratory WebGPU backend
+        run: |
+          zig build -Drhi=null
+          zig build -Drhi=webgpu
 
       - name: Build wasm32-freestanding spike
         run: |

@@ -16,6 +16,10 @@ fn smoothFactor(smoothing: f32, dt: f32) f32 {
     return 1.0 - @exp(-smoothing * @max(dt, 0.0));
 }
 
+fn finiteOr(v: f32, fallback: f32) f32 {
+    return if (std.math.isFinite(v)) v else fallback;
+}
+
 pub const BlendEase = enum(u8) {
     linear = 0,
     smoothstep = 1,
@@ -187,6 +191,7 @@ pub const FpsCameraController = struct {
     bob_frequency_hz: f32 = 9.0,
     bob_amplitude_y: f32 = 0.05,
     bob_phase: f32 = 0.0,
+    bob_offset_y: f32 = 0.0,
     trauma: CameraTrauma = .{},
 
     pub fn addLookDelta(self: *FpsCameraController, delta_yaw: f32, delta_pitch: f32) void {
@@ -209,6 +214,13 @@ pub const FpsCameraController = struct {
 
         if (move_speed_norm > 0.05) {
             self.bob_phase += dt * self.bob_frequency_hz * std.math.clamp(move_speed_norm, 0.25, 2.0);
+            self.bob_offset_y = @sin(self.bob_phase) * self.bob_amplitude_y;
+        } else {
+            self.bob_offset_y += (0.0 - self.bob_offset_y) * smoothFactor(10.0, dt);
+            if (@abs(self.bob_offset_y) < 1e-4) {
+                self.bob_offset_y = 0.0;
+                self.bob_phase = 0.0;
+            }
         }
     }
 
@@ -218,8 +230,7 @@ pub const FpsCameraController = struct {
         const pitch = std.math.clamp(self.pitch_rad + shake.pitch, self.min_pitch_rad, self.max_pitch_rad);
         const cp = @cos(pitch);
         const fwd = math.Vec3.init(@sin(yaw) * cp, @sin(pitch), -@cos(yaw) * cp).normalize();
-        const bob_y = @sin(self.bob_phase) * self.bob_amplitude_y;
-        const eye = self.position.add(math.Vec3.init(shake.offset.x, shake.offset.y + bob_y, shake.offset.z));
+        const eye = self.position.add(math.Vec3.init(shake.offset.x, shake.offset.y + self.bob_offset_y, shake.offset.z));
         cam.position = eye;
         cam.target = eye.add(fwd);
         cam.fov_y_degrees = self.current_fov_deg;
@@ -257,7 +268,9 @@ pub const TpsSpringArmController = struct {
     }
 
     pub fn setArmLength(self: *TpsSpringArmController, length: f32) void {
-        self.target_arm_length = std.math.clamp(length, self.min_arm_length, self.max_arm_length);
+        const min_arm = @max(finiteOr(self.min_arm_length, 0.6), 0.0);
+        const max_arm = @max(finiteOr(self.max_arm_length, 12.0), min_arm);
+        self.target_arm_length = std.math.clamp(finiteOr(length, min_arm), min_arm, max_arm);
     }
 
     pub fn updateWithPhysics(
@@ -269,10 +282,14 @@ pub const TpsSpringArmController = struct {
         const dt = if (std.math.isFinite(dt_s) and dt_s > 0.0) dt_s else 0.0;
         self.trauma.update(dt);
 
+        const min_arm = @max(finiteOr(self.min_arm_length, 0.6), 0.0);
+        const max_arm = @max(finiteOr(self.max_arm_length, 12.0), min_arm);
+        const target_arm = std.math.clamp(finiteOr(self.target_arm_length, min_arm), min_arm, max_arm);
+
         const desired_pivot = target_pos.add(self.pivot_offset);
         if (!self.initialized) {
             self.smoothed_pivot = desired_pivot;
-            self.current_arm_length = self.target_arm_length;
+            self.current_arm_length = target_arm;
             self.initialized = true;
         } else {
             self.smoothed_pivot = self.smoothed_pivot.lerp(desired_pivot, smoothFactor(self.follow_smoothing, dt));
@@ -286,12 +303,12 @@ pub const TpsSpringArmController = struct {
             @cos(self.yaw_rad) * cp,
         ).normalize();
 
-        var allowed_len = self.target_arm_length;
+        var allowed_len = target_arm;
         if (phys_world) |pw| {
-            const ray_dir = back_dir.scale(self.target_arm_length + self.probe_margin);
+            const ray_dir = back_dir.scale(target_arm + self.probe_margin);
             if (pw.castRayClosest(self.smoothed_pivot, ray_dir)) |hit| {
                 const hit_dist = hit.point.sub(self.smoothed_pivot).length();
-                allowed_len = std.math.clamp(hit_dist - self.probe_margin, self.min_arm_length, self.target_arm_length);
+                allowed_len = std.math.clamp(hit_dist - self.probe_margin, min_arm, target_arm);
             }
         }
 
@@ -370,7 +387,12 @@ pub const CameraBlendStack2D = struct {
                 if (best == null or c.priority > best.?.priority) best = c;
             }
         }
-        const target = best orelse return;
+        const target = best orelse {
+            self.active_id = null;
+            self.blend_elapsed = 0.0;
+            self.blend_duration = 0.0;
+            return;
+        };
         if (self.active_id == null) {
             self.active_id = target.id;
             self.current = target;
@@ -392,12 +414,13 @@ pub const CameraBlendStack2D = struct {
         }
         self.blend_elapsed = @min(self.blend_duration, self.blend_elapsed + @max(dt_s, 0.0));
         const alpha = self.ease.eval(self.blend_elapsed / self.blend_duration);
+        const rot_diff = @mod(target.rotation - self.from_state.rotation + std.math.pi, std.math.tau) - std.math.pi;
         self.current = .{
             .id = target.id,
             .priority = target.priority,
             .position = self.from_state.position.lerp(target.position, alpha),
             .zoom = self.from_state.zoom + (target.zoom - self.from_state.zoom) * alpha,
-            .rotation = self.from_state.rotation + (target.rotation - self.from_state.rotation) * alpha,
+            .rotation = self.from_state.rotation + rot_diff * alpha,
         };
     }
 
@@ -460,7 +483,12 @@ pub const CameraBlendStack3D = struct {
                 if (best == null or c.priority > best.?.priority) best = c;
             }
         }
-        const target = best orelse return;
+        const target = best orelse {
+            self.active_id = null;
+            self.blend_elapsed = 0.0;
+            self.blend_duration = 0.0;
+            return;
+        };
         if (self.active_id == null) {
             self.active_id = target.id;
             self.current = target;
@@ -501,3 +529,44 @@ pub const CameraBlendStack3D = struct {
         cam.far = self.current.far;
     }
 };
+
+test "camera controllers handle inverted TPS arm, FPS bob decay, and 2D shortest-angle blend + reset" {
+    // 1. TPS spring arm with inverted target < min does not panic against physics geometry.
+    var pw = try physics3d.World.init(std.testing.allocator, std.testing.io, .{});
+    defer pw.deinit();
+    _ = try pw.createBody(.{
+        .motion_type = .static,
+        .position = math.Vec3.init(0.0, 1.6, 2.0),
+        .shape = .{ .box = .{ .half_extents = math.Vec3.splat(1.0) } },
+    });
+    var tps: TpsSpringArmController = .{
+        .min_arm_length = 4.0,
+        .target_arm_length = 1.0, // inverted via direct field edit
+        .max_arm_length = 8.0,
+        .yaw_rad = 0.0,
+        .pitch_rad = 0.0,
+    };
+    tps.updateWithPhysics(1.0 / 60.0, math.Vec3.zero, &pw);
+    try std.testing.expect(tps.current_arm_length >= 4.0);
+
+    // 2. FPS head bob decays cleanly back to 0.0 when stopping mid-stride.
+    var fps: FpsCameraController = .{};
+    for (0..10) |_| fps.update(1.0 / 60.0, math.Vec3.init(0, 1.7, 0), 1.0, false);
+    try std.testing.expect(@abs(fps.bob_offset_y) > 1e-3);
+    for (0..120) |_| fps.update(1.0 / 60.0, math.Vec3.init(0, 1.7, 0), 0.0, false);
+    try std.testing.expectEqual(@as(f32, 0.0), fps.bob_offset_y);
+    try std.testing.expectEqual(@as(f32, 0.0), fps.bob_phase);
+
+    // 3. CameraBlendStack2D interpolates shortest angle across +-pi and resets active_id when empty.
+    var stack: CameraBlendStack2D = .{ .ease = .linear };
+    stack.setCamera(.{ .id = 1, .priority = 1, .rotation = std.math.pi - 0.1 });
+    stack.update(0.016, 1.0);
+    stack.setCamera(.{ .id = 2, .priority = 2, .rotation = -std.math.pi + 0.1 });
+    stack.update(0.5, 1.0);
+    try std.testing.expect(@abs(@abs(stack.current.rotation) - std.math.pi) < 0.05);
+
+    stack.removeCamera(1);
+    stack.removeCamera(2);
+    stack.update(0.016, 1.0);
+    try std.testing.expect(stack.active_id == null);
+}

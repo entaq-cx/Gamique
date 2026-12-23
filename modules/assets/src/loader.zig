@@ -189,9 +189,18 @@ pub const ManifestAsset = struct {
             }
         }
 
+        const owned_entries = try entries.toOwnedSlice(ctx.gpa);
+        errdefer {
+            for (owned_entries) |e| {
+                ctx.gpa.free(e.key);
+                ctx.gpa.free(e.value);
+            }
+            ctx.gpa.free(owned_entries);
+        }
+        const owned_deps = try deps.toOwnedSlice(ctx.gpa);
         return .{
-            .entries = try entries.toOwnedSlice(ctx.gpa),
-            .deps = try deps.toOwnedSlice(ctx.gpa),
+            .entries = owned_entries,
+            .deps = owned_deps,
         };
     }
 };

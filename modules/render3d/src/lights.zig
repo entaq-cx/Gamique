@@ -240,18 +240,19 @@ pub const ClusteredLightGrid = struct {
         const ny = ClusterConfig.tiles_y;
         const nz = ClusterConfig.slices_z;
 
-        const ndcToView = struct {
-            fn f(ip: math.Mat4, ndc_x: f32, ndc_y: f32, nz_val: f32) math.Vec3 {
-                const v = ip.mulVec4(math.Vec4.init(ndc_x, ndc_y, 0.0, 1.0));
-                const p = v.xyz().scale(1.0 / @max(v.w, 1e-6));
-                return p.scale(nz_val / @max(-p.z, 1e-5));
+        const unprojectNdc = struct {
+            fn f(ip: math.Mat4, ndc_x: f32, ndc_y: f32, ndc_z: f32) math.Vec3 {
+                const v = ip.mulVec4(math.Vec4.init(ndc_x, ndc_y, ndc_z, 1.0));
+                const inv_w = if (@abs(v.w) > 1e-6) 1.0 / v.w else 1.0;
+                return v.xyz().scale(inv_w);
             }
         }.f;
 
-        const rayZ = struct {
-            fn f(dir: math.Vec3, target_neg_z: f32) math.Vec3 {
-                const t = target_neg_z / @min(dir.z, -1e-5);
-                return dir.scale(t);
+        const intersectZ = struct {
+            fn f(p_near: math.Vec3, p_far: math.Vec3, target_neg_z: f32) math.Vec3 {
+                const dz = p_far.z - p_near.z;
+                const t = if (@abs(dz) > 1e-5) (target_neg_z - p_near.z) / dz else 0.0;
+                return p_near.lerp(p_far, t);
             }
         }.f;
 
@@ -273,18 +274,18 @@ pub const ClusteredLightGrid = struct {
             const y0 = 1.0 - v1 * 2.0;
             const y1 = 1.0 - v0 * 2.0;
 
-            const rays = [4]math.Vec3{
-                ndcToView(inv_proj, x0, y0, near_z),
-                ndcToView(inv_proj, x1, y0, near_z),
-                ndcToView(inv_proj, x0, y1, near_z),
-                ndcToView(inv_proj, x1, y1, near_z),
+            const corner_rays = [4][2]math.Vec3{
+                .{ unprojectNdc(inv_proj, x0, y0, 0.0), unprojectNdc(inv_proj, x0, y0, 1.0) },
+                .{ unprojectNdc(inv_proj, x1, y0, 0.0), unprojectNdc(inv_proj, x1, y0, 1.0) },
+                .{ unprojectNdc(inv_proj, x0, y1, 0.0), unprojectNdc(inv_proj, x0, y1, 1.0) },
+                .{ unprojectNdc(inv_proj, x1, y1, 0.0), unprojectNdc(inv_proj, x1, y1, 1.0) },
             };
 
-            var bmin = rayZ(rays[0], -z0);
+            var bmin = intersectZ(corner_rays[0][0], corner_rays[0][1], -z0);
             var bmax = bmin;
-            for (rays) |r| {
-                const pn = rayZ(r, -z0);
-                const pf = rayZ(r, -z1);
+            for (corner_rays) |r| {
+                const pn = intersectZ(r[0], r[1], -z0);
+                const pf = intersectZ(r[0], r[1], -z1);
                 bmin = bmin.min(pn).min(pf);
                 bmax = bmax.max(pn).max(pf);
             }
@@ -339,4 +340,44 @@ test "ClusteredLightGrid assigns hundreds of dynamic lights cleanly to intersect
     try std.testing.expect(non_empty_clusters > 0);
     // Ensure lights behind camera did not pollute all clusters (most clusters remain 0)
     try std.testing.expect(non_empty_clusters < ClusterConfig.total_clusters);
+}
+
+test "ClusteredLightGrid assigns near-plane edge light accurately for orthographic camera" {
+    const platform = @import("gamique_platform");
+    var win = try platform.MockWindow.init(.{ .width = 1280, .height = 720 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(std.testing.allocator, &win, .{});
+    defer dev.deinit();
+
+    var grid = try ClusteredLightGrid.init(std.testing.allocator, &dev, .{ .spirv = "cluster_cs" });
+    defer grid.deinit(&dev);
+
+    const cam: Camera3D = .{
+        .position = math.Vec3.init(0, 0, 10),
+        .target = math.Vec3.init(0, 0, 0),
+        .projection = .orthographic,
+        .ortho_half_height = 10.0,
+        .near = 0.1,
+        .far = 100.0,
+    };
+    grid.addPointLight(.{
+        .position = math.Vec3.init(12.0, 0.0, cam.position.z - 1.5),
+        .range = 1.0,
+    }, null);
+
+    var counts: [ClusterConfig.total_clusters]u32 = undefined;
+    grid.assignLightsCpu(cam, 16.0 / 9.0, &counts);
+
+    var right_edge_hits: u32 = 0;
+    var left_edge_hits: u32 = 0;
+    for (0..ClusterConfig.total_clusters) |cid| {
+        const tx = cid % ClusterConfig.tiles_x;
+        if (tx >= ClusterConfig.tiles_x / 2) {
+            right_edge_hits += counts[cid];
+        } else {
+            left_edge_hits += counts[cid];
+        }
+    }
+    try std.testing.expect(right_edge_hits > 0);
+    try std.testing.expectEqual(@as(u32, 0), left_edge_hits);
 }

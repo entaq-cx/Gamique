@@ -160,6 +160,11 @@ pub fn generateProceduralSkyCubemap(gpa: Allocator, size: u32, sun_dir_in: math.
 
 /// Converts a linear HDR equirectangular image (`width x height x 4` floats) into a cubemap.
 pub fn equirectangularToCubemap(gpa: Allocator, eq_width: u32, eq_height: u32, eq_rgba32f: []const f32, cube_size: u32) !CubemapCpu {
+    if (eq_width == 0 or eq_height == 0 or cube_size == 0) return error.InvalidEquirectangular;
+    const px_count = std.math.mul(usize, eq_width, eq_height) catch return error.InvalidEquirectangular;
+    const req_floats = std.math.mul(usize, px_count, 4) catch return error.InvalidEquirectangular;
+    if (eq_rgba32f.len < req_floats) return error.InvalidEquirectangular;
+
     var cube = try CubemapCpu.init(gpa, cube_size);
     errdefer cube.deinit();
 
@@ -680,4 +685,12 @@ test "IBL procedural sky, irradiance, prefiltered specular, and BRDF LUT bake cl
     try ibl.bakeOnGpu(&dev, &gpu_cmd, cs_bundle);
     try dev.submit(&gpu_cmd);
     try std.testing.expect(dev.frameCounters().compute_dispatches > 30);
+}
+
+test "equirectangularToCubemap rejects zero dimensions and truncated buffers" {
+    const eq: [8 * 4 * 4]f32 = @splat(0.5);
+    try std.testing.expectError(error.InvalidEquirectangular, equirectangularToCubemap(std.testing.allocator, 0, 4, &eq, 4));
+    try std.testing.expectError(error.InvalidEquirectangular, equirectangularToCubemap(std.testing.allocator, 8, 0, &eq, 4));
+    try std.testing.expectError(error.InvalidEquirectangular, equirectangularToCubemap(std.testing.allocator, 8, 4, &eq, 0));
+    try std.testing.expectError(error.InvalidEquirectangular, equirectangularToCubemap(std.testing.allocator, 8, 4, eq[0 .. eq.len - 1], 4));
 }

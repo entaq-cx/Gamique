@@ -127,6 +127,7 @@ pub const SpriteAnimator = struct {
 
     pub fn update(
         self: *SpriteAnimator,
+        out_gpa: Allocator,
         dt_s: f32,
         out_events: ?*std.ArrayList(SpriteEvent),
     ) !void {
@@ -140,67 +141,126 @@ pub const SpriteAnimator = struct {
             self.last_frame_idx = first_idx;
             if (out_events) |ev| {
                 if (clip.frames.items[first_idx].event_name) |ename| {
-                    try ev.append(self.gpa, .{ .frame_index = first_idx, .name = ename });
+                    try ev.append(out_gpa, .{ .frame_index = first_idx, .name = ename });
                 }
             }
         }
 
-        if (!self.playing or !std.math.isFinite(dt_s) or dt_s <= 0.0) return;
+        if (!self.playing or !std.math.isFinite(dt_s) or !std.math.isFinite(self.speed) or dt_s <= 0.0) return;
         const dur = clip.total_duration_s;
         if (dur <= 1e-6) return;
 
         const delta = dt_s * self.speed;
+        if (!std.math.isFinite(delta) or delta == 0.0) return;
+
         switch (clip.wrap) {
             .clamp => {
                 self.time_s = std.math.clamp(self.time_s + delta, 0.0, dur);
                 const new_idx = clip.frameIndexAt(self.time_s);
-                try self.emitBetween(clip, self.last_frame_idx.?, new_idx, out_events);
+                try emitBetween(out_gpa, clip, self.last_frame_idx.?, new_idx, out_events);
                 self.last_frame_idx = new_idx;
-                if (self.time_s >= dur) self.playing = false;
+                if ((self.time_s >= dur and delta > 0.0) or (self.time_s <= 0.0 and delta < 0.0)) {
+                    self.playing = false;
+                }
             },
             .loop => {
-                var rem = delta;
-                var cur = self.time_s;
-                var last_idx = self.last_frame_idx.?;
-                while (rem > 0.0) {
-                    const space = dur - cur;
-                    if (rem < space) {
-                        cur += rem;
-                        const new_idx = clip.frameIndexAt(cur);
-                        try self.emitBetween(clip, last_idx, new_idx, out_events);
-                        last_idx = new_idx;
-                        rem = 0.0;
-                    } else {
-                        const end_idx = clip.frames.items.len - 1;
-                        try self.emitBetween(clip, last_idx, end_idx, out_events);
-                        rem -= space;
-                        cur = 0.0;
-                        last_idx = 0;
-                        if (out_events) |ev| {
-                            if (clip.frames.items[0].event_name) |ename| {
-                                try ev.append(self.gpa, .{ .frame_index = 0, .name = ename });
+                const max_loops: usize = 64;
+                if (delta > 0.0) {
+                    var rem = delta;
+                    if (rem > dur * @as(f32, @floatFromInt(max_loops))) rem = @mod(rem, dur) + dur;
+                    var cur = self.time_s;
+                    var last_idx = self.last_frame_idx.?;
+                    var iters: usize = 0;
+                    while (rem > 0.0 and iters < max_loops + 2) : (iters += 1) {
+                        const space = dur - cur;
+                        if (rem < space) {
+                            cur += rem;
+                            const new_idx = clip.frameIndexAt(cur);
+                            try emitBetween(out_gpa, clip, last_idx, new_idx, out_events);
+                            last_idx = new_idx;
+                            rem = 0.0;
+                        } else {
+                            const end_idx = clip.frames.items.len - 1;
+                            try emitBetween(out_gpa, clip, last_idx, end_idx, out_events);
+                            rem -= space;
+                            cur = 0.0;
+                            last_idx = 0;
+                            if (out_events) |ev| {
+                                if (clip.frames.items[0].event_name) |ename| {
+                                    try ev.append(out_gpa, .{ .frame_index = 0, .name = ename });
+                                }
                             }
                         }
                     }
+                    self.time_s = @mod(cur, dur);
+                    self.last_frame_idx = last_idx;
+                } else {
+                    var rem = -delta;
+                    if (rem > dur * @as(f32, @floatFromInt(max_loops))) rem = @mod(rem, dur) + dur;
+                    var cur = self.time_s;
+                    var last_idx = self.last_frame_idx.?;
+                    var iters: usize = 0;
+                    while (rem > 0.0 and iters < max_loops + 2) : (iters += 1) {
+                        const space = cur;
+                        if (rem < space) {
+                            cur -= rem;
+                            const new_idx = clip.frameIndexAt(cur);
+                            try emitBetween(out_gpa, clip, last_idx, new_idx, out_events);
+                            last_idx = new_idx;
+                            rem = 0.0;
+                        } else {
+                            try emitBetween(out_gpa, clip, last_idx, 0, out_events);
+                            rem -= space;
+                            cur = dur;
+                            const end_idx = clip.frames.items.len - 1;
+                            last_idx = end_idx;
+                            if (out_events) |ev| {
+                                if (clip.frames.items[end_idx].event_name) |ename| {
+                                    try ev.append(out_gpa, .{ .frame_index = end_idx, .name = ename });
+                                }
+                            }
+                        }
+                    }
+                    self.time_s = @mod(cur, dur);
+                    self.last_frame_idx = last_idx;
                 }
-                self.time_s = cur;
-                self.last_frame_idx = last_idx;
             },
             .ping_pong => {
-                var next_t = self.time_s + delta * self.direction;
-                if (next_t >= dur) {
-                    next_t = dur;
-                    self.direction = -1.0;
-                } else if (next_t <= 0.0) {
-                    next_t = 0.0;
-                    self.direction = 1.0;
+                var rem = @abs(delta);
+                const period = dur * 2.0;
+                if (rem > period * 32.0) rem = @mod(rem, period);
+                var cur = self.time_s;
+                var dir = if (delta >= 0.0) self.direction else -self.direction;
+                while (rem > 0.0) {
+                    if (dir >= 0.0) {
+                        const space = dur - cur;
+                        if (rem <= space) {
+                            cur += rem;
+                            rem = 0.0;
+                        } else {
+                            rem -= space;
+                            cur = dur;
+                            dir = -1.0;
+                        }
+                    } else {
+                        const space = cur;
+                        if (rem <= space) {
+                            cur -= rem;
+                            rem = 0.0;
+                        } else {
+                            rem -= space;
+                            cur = 0.0;
+                            dir = 1.0;
+                        }
+                    }
                 }
-                self.time_s = next_t;
-                const new_idx = clip.frameIndexAt(next_t);
+                self.direction = if (delta >= 0.0) dir else -dir;
+                self.time_s = cur;
+                const new_idx = clip.frameIndexAt(cur);
                 if (new_idx != self.last_frame_idx.?) {
                     if (out_events) |ev| {
                         if (clip.frames.items[new_idx].event_name) |ename| {
-                            try ev.append(self.gpa, .{ .frame_index = new_idx, .name = ename });
+                            try ev.append(out_gpa, .{ .frame_index = new_idx, .name = ename });
                         }
                     }
                     self.last_frame_idx = new_idx;
@@ -210,18 +270,27 @@ pub const SpriteAnimator = struct {
     }
 
     fn emitBetween(
-        self: *SpriteAnimator,
+        out_gpa: Allocator,
         clip: *const SpriteClip,
         from_idx: usize,
         to_idx: usize,
         out_events: ?*std.ArrayList(SpriteEvent),
     ) !void {
         const ev = out_events orelse return;
-        if (to_idx <= from_idx) return;
-        var i = from_idx + 1;
-        while (i <= to_idx) : (i += 1) {
-            if (clip.frames.items[i].event_name) |ename| {
-                try ev.append(self.gpa, .{ .frame_index = i, .name = ename });
+        if (to_idx > from_idx) {
+            var i = from_idx + 1;
+            while (i <= to_idx) : (i += 1) {
+                if (clip.frames.items[i].event_name) |ename| {
+                    try ev.append(out_gpa, .{ .frame_index = i, .name = ename });
+                }
+            }
+        } else if (to_idx < from_idx) {
+            var i = from_idx;
+            while (i > to_idx) {
+                i -= 1;
+                if (clip.frames.items[i].event_name) |ename| {
+                    try ev.append(out_gpa, .{ .frame_index = i, .name = ename });
+                }
             }
         }
     }
@@ -377,35 +446,53 @@ pub const Skeleton2DPose = struct {
     }
 
     pub fn updateWorldTransforms(self: *Skeleton2DPose, bones: []const Bone2D) void {
-        for (bones, 0..) |b, i| {
-            if (b.parent) |pi| {
-                if (pi < i) {
-                    const pr = self.world_rot[pi];
-                    const c = @cos(pr);
-                    const s = @sin(pr);
-                    const scaled = math.Vec2.init(
-                        self.local_pos[i].x * self.world_scale[pi].x,
-                        self.local_pos[i].y * self.world_scale[pi].y,
-                    );
-                    self.world_pos[i] = self.world_pos[pi].add(math.Vec2.init(
-                        scaled.x * c - scaled.y * s,
-                        scaled.x * s + scaled.y * c,
-                    ));
-                    self.world_rot[i] = pr + self.local_rot[i];
-                    self.world_scale[i] = math.Vec2.init(
-                        self.world_scale[pi].x * self.local_scale[i].x,
-                        self.world_scale[pi].y * self.local_scale[i].y,
-                    );
-                    continue;
+        const n = @min(bones.len, self.world_pos.len);
+        var state_buf: [256]u8 = @splat(0); // 0=unvisited, 1=visiting (cycle guard), 2=done
+        const compute = struct {
+            fn eval(pose: *Skeleton2DPose, bs: []const Bone2D, idx: usize, states: []u8, count: usize) void {
+                if (idx >= count) return;
+                if (idx < states.len) {
+                    if (states[idx] == 2 or states[idx] == 1) return;
+                    states[idx] = 1;
                 }
+                const b = bs[idx];
+                if (b.parent) |pi_u16| {
+                    const pi: usize = pi_u16;
+                    if (pi < count and pi != idx) {
+                        eval(pose, bs, pi, states, count);
+                        const pr = pose.world_rot[pi];
+                        const c = @cos(pr);
+                        const s = @sin(pr);
+                        const scaled = math.Vec2.init(
+                            pose.local_pos[idx].x * pose.world_scale[pi].x,
+                            pose.local_pos[idx].y * pose.world_scale[pi].y,
+                        );
+                        pose.world_pos[idx] = pose.world_pos[pi].add(math.Vec2.init(
+                            scaled.x * c - scaled.y * s,
+                            scaled.x * s + scaled.y * c,
+                        ));
+                        pose.world_rot[idx] = pr + pose.local_rot[idx];
+                        pose.world_scale[idx] = math.Vec2.init(
+                            pose.world_scale[pi].x * pose.local_scale[idx].x,
+                            pose.world_scale[pi].y * pose.local_scale[idx].y,
+                        );
+                        if (idx < states.len) states[idx] = 2;
+                        return;
+                    }
+                }
+                pose.world_pos[idx] = pose.local_pos[idx];
+                pose.world_rot[idx] = pose.local_rot[idx];
+                pose.world_scale[idx] = pose.local_scale[idx];
+                if (idx < states.len) states[idx] = 2;
             }
-            self.world_pos[i] = self.local_pos[i];
-            self.world_rot[i] = self.local_rot[i];
-            self.world_scale[i] = self.local_scale[i];
+        }.eval;
+
+        for (0..n) |i| {
+            compute(self, bones, i, &state_buf, n);
         }
     }
 
-    /// Analytic 2D two-bone IK solver writing back local rotations for `root_idx` and `mid_idx`.
+    /// Analytic 2D two-bone IK solver supporting arbitrary rest-axis orientations.
     pub fn solveTwoBoneIK2D(
         self: *Skeleton2DPose,
         bones: []const Bone2D,
@@ -425,8 +512,10 @@ pub const Skeleton2DPose = struct {
         const p_mid = self.world_pos[mid_idx];
         const p_eff = self.world_pos[effector_idx];
 
-        const l1 = @max(p_mid.sub(p_root).length(), 1e-4);
-        const l2 = @max(p_eff.sub(p_mid).length(), 1e-4);
+        const upper = p_mid.sub(p_root);
+        const lower = p_eff.sub(p_mid);
+        const l1 = @max(upper.length(), 1e-4);
+        const l2 = @max(lower.length(), 1e-4);
         const to_target = target_world.sub(p_root);
         const raw_dist = to_target.length();
         const min_dist = @max(@abs(l1 - l2) + 1e-4, 1e-4);
@@ -438,24 +527,31 @@ pub const Skeleton2DPose = struct {
         const cos_b = std.math.clamp((l1 * l1 + l2 * l2 - dist * dist) / (2.0 * l1 * l2), -1.0, 1.0);
         const sign_val: f32 = if (bend_sign >= 0.0) 1.0 else -1.0;
 
-        const target_root_rot = base_angle - sign_val * std.math.acos(cos_a);
-        const target_mid_rot = target_root_rot + sign_val * (std.math.pi - std.math.acos(cos_b));
-
-        const parent_root_rot: f32 = if (bones[root_idx].parent) |pi| self.world_rot[pi] else 0.0;
-        const desired_local_root = target_root_rot - parent_root_rot;
-        self.local_rot[root_idx] = lerpAngle(self.local_rot[root_idx], desired_local_root, w);
+        // Rotate root by delta between current upper direction and desired upper direction
+        const desired_upper_angle = base_angle - sign_val * std.math.acos(cos_a);
+        const cur_upper_angle = std.math.atan2(upper.y, upper.x);
+        const root_delta = wrapAngleDiff(desired_upper_angle - cur_upper_angle);
+        self.local_rot[root_idx] = self.local_rot[root_idx] + root_delta * w;
         self.updateWorldTransforms(bones);
 
-        const parent_mid_rot: f32 = if (bones[mid_idx].parent) |pi| self.world_rot[pi] else 0.0;
-        const desired_local_mid = target_mid_rot - parent_mid_rot;
-        self.local_rot[mid_idx] = lerpAngle(self.local_rot[mid_idx], desired_local_mid, w);
+        // Rotate mid by delta between updated lower direction and desired lower direction
+        const p_mid_after = self.world_pos[mid_idx];
+        const p_eff_after = self.world_pos[effector_idx];
+        const lower_after = p_eff_after.sub(p_mid_after);
+        const desired_lower_angle = desired_upper_angle + sign_val * (std.math.pi - std.math.acos(cos_b));
+        const cur_lower_angle = std.math.atan2(lower_after.y, lower_after.x);
+        const mid_delta = wrapAngleDiff(desired_lower_angle - cur_lower_angle);
+        self.local_rot[mid_idx] = self.local_rot[mid_idx] + mid_delta * w;
         self.updateWorldTransforms(bones);
     }
 };
 
-fn lerpAngle(a: f32, b: f32, t: f32) f32 {
-    var diff = @mod(b - a + std.math.pi, std.math.pi * 2.0);
+fn wrapAngleDiff(raw_diff: f32) f32 {
+    var diff = @mod(raw_diff + std.math.pi, std.math.pi * 2.0);
     if (diff < 0.0) diff += std.math.pi * 2.0;
-    diff -= std.math.pi;
-    return a + diff * t;
+    return diff - std.math.pi;
+}
+
+fn lerpAngle(a: f32, b: f32, t: f32) f32 {
+    return a + wrapAngleDiff(b - a) * t;
 }

@@ -98,6 +98,8 @@ pub const UiCanvas = struct {
         window_pixel_scale: f32,
     ) !CanvasMetrics {
         self.last_metrics = self.computeMetrics(viewport_w, viewport_h, window_pixel_scale);
+        self.prev_dpi_override = ui_ctx.dpi_scale_override;
+        ui_ctx.applyFrameScale(self.last_metrics.scale);
         _ = try ui_ctx.openBox(.{
             .id = ui_ctx.makeId("ui_canvas_safe"),
             .layout = .{
@@ -115,6 +117,8 @@ pub const UiCanvas = struct {
     pub fn end(self: *UiCanvas, ui_ctx: *context_mod.UiContext) void {
         ui_ctx.closeBox();
         self.input_consumption = queryInputConsumption(ui_ctx);
+        ui_ctx.dpi_scale_override = self.prev_dpi_override;
+        self.prev_dpi_override = null;
     }
 
     pub fn queryInputConsumption(ui_ctx: *const context_mod.UiContext) InputConsumption {

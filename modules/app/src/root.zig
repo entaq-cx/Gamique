@@ -546,42 +546,77 @@ pub const App = struct {
         const poll: platform.PollResult = if (extra_windows.len == 0)
             self.window.pollEvents(&self.input)
         else blk: {
+            for (extra_results) |*r| r.* = .{};
             const total = 1 + extra_windows.len;
             var stack_wins: [16]*platform.Window = undefined;
             var stack_inps: [16]*platform.InputState = undefined;
             var stack_res: [16]platform.PollResult = undefined;
             const arena = self.frame_arena.allocator();
-            const all_wins: []*platform.Window = if (total <= stack_wins.len)
-                stack_wins[0..total]
-            else
-                arena.alloc(*platform.Window, total) catch {
-                    const r = self.window.pollEvents(&self.input);
-                    break :blk r;
-                };
-            const all_inps: []*platform.InputState = if (total <= stack_inps.len)
-                stack_inps[0..total]
-            else
-                arena.alloc(*platform.InputState, total) catch {
-                    const r = self.window.pollEvents(&self.input);
-                    break :blk r;
-                };
-            const all_res: []platform.PollResult = if (total <= stack_res.len)
-                stack_res[0..total]
-            else
-                arena.alloc(platform.PollResult, total) catch {
-                    const r = self.window.pollEvents(&self.input);
-                    break :blk r;
-                };
+
+            var used_gpa = false;
+            var all_wins: []*platform.Window = &.{};
+            var all_inps: []*platform.InputState = &.{};
+            var all_res: []platform.PollResult = &.{};
+            defer if (used_gpa) {
+                if (all_wins.len > 0) self.parent_gpa.free(all_wins);
+                if (all_inps.len > 0) self.parent_gpa.free(all_inps);
+                if (all_res.len > 0) self.parent_gpa.free(all_res);
+            };
+
+            var count = total;
+            if (total <= stack_wins.len) {
+                all_wins = stack_wins[0..total];
+                all_inps = stack_inps[0..total];
+                all_res = stack_res[0..total];
+            } else if (arena.alloc(*platform.Window, total)) |aw| {
+                const ai = arena.alloc(*platform.InputState, total) catch null;
+                const ar = if (ai != null) arena.alloc(platform.PollResult, total) catch null else null;
+                if (ai != null and ar != null) {
+                    all_wins = aw;
+                    all_inps = ai.?;
+                    all_res = ar.?;
+                } else {
+                    used_gpa = true;
+                }
+            } else |_| {
+                used_gpa = true;
+            }
+
+            if (used_gpa) {
+                const gw = self.parent_gpa.alloc(*platform.Window, total) catch null;
+                const gi = if (gw != null) self.parent_gpa.alloc(*platform.InputState, total) catch null else null;
+                const gr = if (gi != null) self.parent_gpa.alloc(platform.PollResult, total) catch null else null;
+                if (gw != null and gi != null and gr != null) {
+                    all_wins = gw.?;
+                    all_inps = gi.?;
+                    all_res = gr.?;
+                } else {
+                    if (gw) |p| self.parent_gpa.free(p);
+                    if (gi) |p| self.parent_gpa.free(p);
+                    if (gr) |p| self.parent_gpa.free(p);
+                    used_gpa = false;
+                    count = stack_wins.len;
+                    core.log.app.err(
+                        "beginFrameMulti: OOM allocating poll buffers for {d} windows; polling first {d}",
+                        .{ total, count },
+                    );
+                    all_wins = stack_wins[0..count];
+                    all_inps = stack_inps[0..count];
+                    all_res = stack_res[0..count];
+                }
+            }
+
             all_wins[0] = &self.window;
             all_inps[0] = &self.input;
             all_res[0] = .{};
-            for (extra_windows, extra_inputs, 1..) |w, inp, i| {
+            const extra_count = count - 1;
+            for (extra_windows[0..extra_count], extra_inputs[0..extra_count], 1..) |w, inp, i| {
                 all_wins[i] = w;
                 all_inps[i] = inp;
                 all_res[i] = .{};
             }
             platform.pollEventsMulti(all_wins, all_inps, all_res);
-            @memcpy(extra_results, all_res[1..total]);
+            @memcpy(extra_results[0..extra_count], all_res[1..count]);
             break :blk all_res[0];
         };
         if (poll.quit_requested) {
@@ -1927,5 +1962,37 @@ test "App.beginFrameMulti polls secondary window events without dropping" {
     var extra_inps = [_]*platform.InputState{&sec_inp};
     const frame = app.beginFrameMulti(&extra_wins, &extra_inps, &sec_res).?;
     try std.testing.expect(sec_res[0].quit_requested);
+    app.endFrame(frame);
+}
+
+test "App.beginFrameMulti polls more than 15 extra windows via heap path" {
+    var app = try App.init(std.testing.allocator, std.testing.io, .{
+        .title = "Many-Window Poll Test",
+        .width = 320,
+        .height = 240,
+        .postprocess = .{ .enabled = false },
+    });
+    defer app.deinit();
+
+    const extra_n = 18;
+    var wins: [extra_n]platform.Window = undefined;
+    var inps: [extra_n]platform.InputState = undefined;
+    var win_ptrs: [extra_n]*platform.Window = undefined;
+    var inp_ptrs: [extra_n]*platform.InputState = undefined;
+    var res: [extra_n]platform.PollResult = undefined;
+
+    for (0..extra_n) |i| {
+        wins[i] = try platform.Window.init(.{ .width = 160, .height = 120 });
+        wins[i].quit_requested = (i == extra_n - 1);
+        inps[i] = .{};
+        win_ptrs[i] = &wins[i];
+        inp_ptrs[i] = &inps[i];
+        res[i] = .{};
+    }
+    defer for (0..extra_n) |i| wins[i].deinit();
+
+    const frame = app.beginFrameMulti(&win_ptrs, &inp_ptrs, &res).?;
+    try std.testing.expect(res[extra_n - 1].quit_requested);
+    try std.testing.expect(!res[0].quit_requested);
     app.endFrame(frame);
 }

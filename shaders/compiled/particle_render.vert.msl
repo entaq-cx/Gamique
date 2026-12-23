@@ -71,8 +71,8 @@ struct type_ParticleRenderVertUniform
     uint4 flipbook_dims;
 };
 
-constant spvUnsafeArray<float2, 6> _70 = spvUnsafeArray<float2, 6>({ float2(-0.5), float2(0.5, -0.5), float2(0.5), float2(-0.5), float2(0.5), float2(-0.5, 0.5) });
-constant spvUnsafeArray<float2, 6> _71 = spvUnsafeArray<float2, 6>({ float2(0.0, 1.0), float2(1.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 0.0), float2(0.0) });
+constant spvUnsafeArray<float2, 6> _72 = spvUnsafeArray<float2, 6>({ float2(-0.5), float2(0.5, -0.5), float2(0.5), float2(-0.5), float2(0.5), float2(-0.5, 0.5) });
+constant spvUnsafeArray<float2, 6> _73 = spvUnsafeArray<float2, 6>({ float2(0.0, 1.0), float2(1.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 0.0), float2(0.0) });
 
 struct main0_out
 {
@@ -86,50 +86,59 @@ struct main0_out
 vertex main0_out main0(constant type_ParticleRenderVertUniform& ParticleRenderVertUniform [[buffer(0)]], const device type_StructuredBuffer_GpuParticle& particles [[buffer(1)]], const device type_StructuredBuffer_uint& alive_indices [[buffer(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
-    uint _84 = gl_VertexIndex % 6u;
-    float _90 = precise::max(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.x, 0.001000000047497451305389404296875);
-    float _92 = cos(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.y);
-    float _93 = sin(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.y);
-    float _98 = (_70[_84].x * _92) - (_70[_84].y * _93);
-    float _101 = (_70[_84].x * _93) + (_70[_84].y * _92);
-    uint _105 = as_type<uint>(ParticleRenderVertUniform.cam_right_mode.w);
-    float3 _167;
-    if (_105 == 2u)
+    uint _86 = gl_VertexIndex % 6u;
+    float _92 = precise::max(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.x, 0.001000000047497451305389404296875);
+    float _94 = cos(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.y);
+    float _95 = sin(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.y);
+    float _100 = (_72[_86].x * _94) - (_72[_86].y * _95);
+    float _103 = (_72[_86].x * _95) + (_72[_86].y * _94);
+    uint _107 = as_type<uint>(ParticleRenderVertUniform.cam_right_mode.w);
+    float3 _169;
+    if (_107 == 2u)
     {
-        _167 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + float3(_98 * _90, _101 * _90, 0.0);
+        _169 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + float3(_100 * _92, _103 * _92, 0.0);
     }
     else
     {
-        float3 _162;
-        if (_105 == 1u)
+        float3 _164;
+        if (_107 == 1u)
         {
-            float _127 = length(particles._m0[alive_indices._m0[gl_InstanceIndex]].vel_life.xyz);
-            float3 _137;
-            if (_127 > 9.9999997473787516355514526367188e-05)
+            float _129 = length(particles._m0[alive_indices._m0[gl_InstanceIndex]].vel_life.xyz);
+            float3 _139;
+            if (_129 > 9.9999997473787516355514526367188e-05)
             {
-                _137 = particles._m0[alive_indices._m0[gl_InstanceIndex]].vel_life.xyz / float3(_127);
+                _139 = particles._m0[alive_indices._m0[gl_InstanceIndex]].vel_life.xyz / float3(_129);
             }
             else
             {
-                _137 = ParticleRenderVertUniform.cam_up_stretch.xyz;
+                _139 = ParticleRenderVertUniform.cam_up_stretch.xyz;
             }
-            float3 _145 = cross(_137, fast::normalize(cross(ParticleRenderVertUniform.cam_up_stretch.xyz, ParticleRenderVertUniform.cam_right_mode.xyz)));
-            _162 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + ((fast::normalize(select(_145, ParticleRenderVertUniform.cam_right_mode.xyz, bool3(dot(_145, _145) < 9.9999997473787516355514526367188e-06))) * (_70[_84].x * _90)) + (_137 * (_70[_84].y * (_90 + (_127 * precise::max(ParticleRenderVertUniform.cam_up_stretch.w, 0.0))))));
+            float3 _147 = cross(_139, fast::normalize(cross(ParticleRenderVertUniform.cam_up_stretch.xyz, ParticleRenderVertUniform.cam_right_mode.xyz)));
+            _164 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + ((fast::normalize(select(_147, ParticleRenderVertUniform.cam_right_mode.xyz, bool3(dot(_147, _147) < 9.9999997473787516355514526367188e-06))) * (_72[_86].x * _92)) + (_139 * (_72[_86].y * (_92 + (_129 * precise::max(ParticleRenderVertUniform.cam_up_stretch.w, 0.0))))));
         }
         else
         {
-            _162 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + ((ParticleRenderVertUniform.cam_right_mode.xyz * (_98 * _90)) + (ParticleRenderVertUniform.cam_up_stretch.xyz * (_101 * _90)));
+            _164 = particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.xyz + ((ParticleRenderVertUniform.cam_right_mode.xyz * (_100 * _92)) + (ParticleRenderVertUniform.cam_up_stretch.xyz * (_103 * _92)));
         }
-        _167 = _162;
+        _169 = _164;
     }
-    uint _170 = max(ParticleRenderVertUniform.flipbook_dims.x, 1u);
-    uint _181 = min(uint(precise::max(particles._m0[alive_indices._m0[gl_InstanceIndex]].size_rot_aux.w, 0.0)), (max(ParticleRenderVertUniform.flipbook_dims.z, 1u) - 1u));
-    float4 _199 = float4(_167, 1.0);
-    out.gl_Position = ParticleRenderVertUniform.view_proj * _199;
-    out.out_var_TEXCOORD0 = (float2(float(_181 % _170), float(_181 / _170)) + _71[_84]) * float2(1.0 / float(_170), 1.0 / float(max(ParticleRenderVertUniform.flipbook_dims.y, 1u)));
-    out.out_var_TEXCOORD1 = _71[_84];
+    uint _172 = max(ParticleRenderVertUniform.flipbook_dims.x, 1u);
+    uint _178 = max(ParticleRenderVertUniform.flipbook_dims.z, 1u);
+    uint _199;
+    if (_178 > 1u)
+    {
+        _199 = min(uint(floor(fast::clamp(fast::clamp(particles._m0[alive_indices._m0[gl_InstanceIndex]].pos_age.w / precise::max(particles._m0[alive_indices._m0[gl_InstanceIndex]].vel_life.w, 9.9999999747524270787835121154785e-07), 0.0, 1.0) * as_type<float>(ParticleRenderVertUniform.flipbook_dims.w), 0.0, 1.0) * float(_178))), (_178 - 1u));
+    }
+    else
+    {
+        _199 = 0u;
+    }
+    float4 _217 = float4(_169, 1.0);
+    out.gl_Position = ParticleRenderVertUniform.view_proj * _217;
+    out.out_var_TEXCOORD0 = (float2(float(_199 % _172), float(_199 / _172)) + _73[_86]) * float2(1.0 / float(_172), 1.0 / float(max(ParticleRenderVertUniform.flipbook_dims.y, 1u)));
+    out.out_var_TEXCOORD1 = _73[_86];
     out.out_var_TEXCOORD2 = particles._m0[alive_indices._m0[gl_InstanceIndex]].color;
-    out.out_var_TEXCOORD3 = -(ParticleRenderVertUniform.view_mat * _199).z;
+    out.out_var_TEXCOORD3 = -(ParticleRenderVertUniform.view_mat * _217).z;
     return out;
 }
 

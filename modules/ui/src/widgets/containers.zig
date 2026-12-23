@@ -36,19 +36,15 @@ pub fn beginScrollArea(ui: *UiContext, raw_label: []const u8, width: style_mod.S
             .draw_border = true,
         },
     });
+    _ = scroll_box;
 
     const max_scroll_y = st.max_scroll.y;
     const last_rect = st.last_rect;
-    const cur_scroll_y = st.scroll.y;
 
-    // Visual vertical scrollbar thumb overlaid on right edge when content overflows
+    // Handle drag-to-scroll up front so children (including VirtualList) see updated scroll.y this frame.
     if (max_scroll_y > 1.0 and last_rect.h > 8.0) {
         const view_h = last_rect.h;
         const content_h = view_h + max_scroll_y;
-        const thumb_h = @max(20.0, view_h * (view_h / @max(content_h, 1.0)));
-        const track_h = @max(1.0, view_h - thumb_h);
-        const frac = std.math.clamp(cur_scroll_y / max_scroll_y, 0.0, 1.0);
-
         const sb_id = id_mod.UiId.hash(id, "##vscroll");
         const sb_st = try ui.retainedState(sb_id);
         const sb_inter = ui.router.interactionFor(sb_id, sb_st.last_rect, .{ .clickable = true, .draggable = true });
@@ -57,19 +53,54 @@ pub fn beginScrollArea(ui: *UiContext, raw_label: []const u8, width: style_mod.S
                 parent_st.scroll.y = std.math.clamp(parent_st.scroll.y + sb_inter.drag_delta.y * (content_h / view_h), 0.0, parent_st.max_scroll.y);
             }
         }
-        sb_st.last_rect = math.Rect.init(last_rect.x + last_rect.w - t.scrollbar_width - 2.0, last_rect.y + frac * track_h, t.scrollbar_width, thumb_h);
-
-        try ui.addOverlayRect(.{
-            .box_idx = scroll_box,
-            .z_layer = style_mod.ZLayer.base + 2,
-            .rect_rel = math.Rect.init(last_rect.w - t.scrollbar_width - 2.0, frac * track_h, t.scrollbar_width, thumb_h),
-            .color = if (sb_inter.hovered or sb_inter.pressed) t.accent else t.border_strong,
-            .corner_radius = t.scrollbar_width * 0.5,
-        });
     }
 }
 
 pub fn endScrollArea(ui: *UiContext) void {
+    const scroll_box = ui.currentParent();
+    if (scroll_box != style_mod.null_box and scroll_box < ui.boxes.items.len) {
+        const id = ui.boxes.items[scroll_box].id;
+        if (id.isValid()) {
+            if (ui.retained.get(id)) |st| {
+                const max_scroll_y = st.max_scroll.y;
+                const last_rect = st.last_rect;
+                const cur_scroll_y = st.scroll.y;
+                if (max_scroll_y > 1.0 and last_rect.h > 8.0) {
+                    const t = &ui.theme;
+                    const view_h = last_rect.h;
+                    const content_h = view_h + max_scroll_y;
+                    const thumb_h = @max(20.0, view_h * (view_h / @max(content_h, 1.0)));
+                    const track_h = @max(1.0, view_h - thumb_h);
+                    const frac = std.math.clamp(cur_scroll_y / max_scroll_y, 0.0, 1.0);
+                    const sb_id = id_mod.UiId.hash(id, "##vscroll");
+                    const sb_inter = ui.router.interactionFor(sb_id, if (ui.retained.getConst(sb_id)) |s| s.last_rect else .{}, .{ .clickable = true, .draggable = true });
+                    // Emit a real child box so InputRouter registers hit records for hover/drag!
+                    _ = ui.leafBox(.{
+                        .id = sb_id,
+                        .layout = .{
+                            .position_mode = .absolute_parent,
+                            .anchor = math.Vec2.init(1.0, 0.0),
+                            .pivot = math.Vec2.init(1.0, 0.0),
+                            .offset = math.Vec2.init(-2.0, frac * track_h),
+                            .width = .{ .fixed = t.scrollbar_width },
+                            .height = .{ .fixed = thumb_h },
+                            .z_layer = ui.boxes.items[scroll_box].layout.z_layer +| 2,
+                        },
+                        .paint = .{
+                            .bg_color = if (sb_inter.hovered or sb_inter.pressed) t.accent else t.border_strong,
+                            .corner_radius = style_mod.radiiUniform(t.scrollbar_width * 0.5),
+                        },
+                        .cursor_shape = .pointer,
+                        .flags = .{
+                            .clickable = true,
+                            .draggable = true,
+                            .draw_background = true,
+                        },
+                    }) catch {};
+                }
+            }
+        }
+    }
     ui.closeBox();
 }
 

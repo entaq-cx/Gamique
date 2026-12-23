@@ -334,8 +334,11 @@ pub const TrueTypeFont = struct {
             const tag = data[rec..][0..4];
             const off = readU32Be(data, rec + 8) orelse return error.InvalidFontData;
             const len = readU32Be(data, rec + 12) orelse return error.InvalidFontData;
-            if (@as(usize, off) + @as(usize, len) > data.len) continue;
-            const slice: TableSlice = .{ .offset = off, .length = len };
+            const off_u = std.math.cast(usize, off) orelse continue;
+            const len_u = std.math.cast(usize, len) orelse continue;
+            const end_u = std.math.add(usize, off_u, len_u) catch continue;
+            if (end_u > data.len) continue;
+            const slice: TableSlice = .{ .offset = off_u, .length = len_u };
 
             if (std.mem.eql(u8, tag, "head")) head_tbl = slice
             else if (std.mem.eql(u8, tag, "hhea")) hhea_tbl = slice
@@ -462,19 +465,24 @@ pub const TrueTypeFont = struct {
     }
 
     fn parseCffIndex(data: []const u8, start: usize, limit: usize) ?CffIndex {
-        if (start + 2 > limit) return null;
+        const hdr_end = std.math.add(usize, start, 2) catch return null;
+        if (hdr_end > limit) return null;
         const count = readU16Be(data, start) orelse return null;
         if (count == 0) {
-            return .{ .count = 0, .off_size = 0, .offsets_start = start + 2, .data_start = start + 2, .next_pos = start + 2 };
+            return .{ .count = 0, .off_size = 0, .offsets_start = hdr_end, .data_start = hdr_end, .next_pos = hdr_end };
         }
-        if (start + 3 > limit) return null;
+        const offsets_start = std.math.add(usize, start, 3) catch return null;
+        if (offsets_start > limit) return null;
         const off_size = data[start + 2];
         if (off_size == 0 or off_size > 4) return null;
-        const offsets_start = start + 3;
-        const data_base = offsets_start + (@as(usize, count) + 1) * off_size;
+        const off_bytes = std.math.mul(usize, @as(usize, count) + 1, off_size) catch return null;
+        const data_base = std.math.add(usize, offsets_start, off_bytes) catch return null;
         if (data_base > limit) return null;
-        const last_off = readCffOffset(data, offsets_start + @as(usize, count) * off_size, off_size) orelse return null;
-        const next_pos = data_base + last_off -| 1;
+        const last_off_rel = std.math.mul(usize, count, off_size) catch return null;
+        const last_off_pos = std.math.add(usize, offsets_start, last_off_rel) catch return null;
+        const last_off = readCffOffset(data, last_off_pos, off_size) orelse return null;
+        if (last_off == 0) return null;
+        const next_pos = std.math.add(usize, data_base - 1, last_off) catch return null;
         if (next_pos > limit) return null;
         return .{
             .count = count,
@@ -487,20 +495,27 @@ pub const TrueTypeFont = struct {
 
     fn getCffIndexItem(data: []const u8, idx: CffIndex, item: usize) ?[]const u8 {
         if (item >= idx.count) return null;
-        const o0 = readCffOffset(data, idx.offsets_start + item * idx.off_size, idx.off_size) orelse return null;
-        const o1 = readCffOffset(data, idx.offsets_start + (item + 1) * idx.off_size, idx.off_size) orelse return null;
-        if (o1 < o0) return null;
-        const s = idx.data_start + o0;
-        const e = idx.data_start + o1;
+        const r0 = std.math.mul(usize, item, idx.off_size) catch return null;
+        const r1 = std.math.mul(usize, item + 1, idx.off_size) catch return null;
+        const p0 = std.math.add(usize, idx.offsets_start, r0) catch return null;
+        const p1 = std.math.add(usize, idx.offsets_start, r1) catch return null;
+        const o0 = readCffOffset(data, p0, idx.off_size) orelse return null;
+        const o1 = readCffOffset(data, p1, idx.off_size) orelse return null;
+        if (o0 == 0 or o1 < o0) return null;
+        const s = std.math.add(usize, idx.data_start, o0) catch return null;
+        const e = std.math.add(usize, idx.data_start, o1) catch return null;
         if (e > data.len) return null;
         return data[s..e];
     }
 
     fn parseCffCharStringsOffset(data: []const u8, cff_off: usize, cff_len: usize) ?usize {
-        const limit = @min(data.len, cff_off + cff_len);
-        if (cff_off + 4 > limit) return null;
+        const cff_end = std.math.add(usize, cff_off, cff_len) catch return null;
+        const limit = @min(data.len, cff_end);
+        const hdr_end = std.math.add(usize, cff_off, 4) catch return null;
+        if (hdr_end > limit) return null;
         const hdr_size = data[cff_off + 2];
-        const name_idx = parseCffIndex(data, cff_off + hdr_size, limit) orelse return null;
+        const name_start = std.math.add(usize, cff_off, hdr_size) catch return null;
+        const name_idx = parseCffIndex(data, name_start, limit) orelse return null;
         const top_dict_idx = parseCffIndex(data, name_idx.next_pos, limit) orelse return null;
         const top_dict = getCffIndexItem(data, top_dict_idx, 0) orelse return null;
 
@@ -519,38 +534,53 @@ pub const TrueTypeFont = struct {
                 }
                 if (op == 17 and sp > 0) {
                     const cs_rel = stack[sp - 1];
-                    if (cs_rel < 0) return null;
-                    const abs = cff_off + @as(usize, @intCast(cs_rel));
+                    if (cs_rel <= 0) return null;
+                    const abs = std.math.add(usize, cff_off, @as(usize, @intCast(cs_rel))) catch return null;
                     if (abs >= limit) return null;
                     return abs;
                 }
                 sp = 0;
             } else if (b0 >= 32 and b0 <= 246) {
-                if (sp < stack.len) stack[sp] = @as(i32, b0) - 139;
+                if (sp >= stack.len) return null;
+                stack[sp] = @as(i32, b0) - 139;
                 sp += 1;
             } else if (b0 >= 247 and b0 <= 250) {
                 if (pos >= top_dict.len) break;
                 const b1 = top_dict[pos];
                 pos += 1;
-                if (sp < stack.len) stack[sp] = (@as(i32, b0) - 247) * 256 + @as(i32, b1) + 108;
+                if (sp >= stack.len) return null;
+                stack[sp] = (@as(i32, b0) - 247) * 256 + @as(i32, b1) + 108;
                 sp += 1;
             } else if (b0 >= 251 and b0 <= 254) {
                 if (pos >= top_dict.len) break;
                 const b1 = top_dict[pos];
                 pos += 1;
-                if (sp < stack.len) stack[sp] = -(@as(i32, b0) - 251) * 256 - @as(i32, b1) - 108;
+                if (sp >= stack.len) return null;
+                stack[sp] = -(@as(i32, b0) - 251) * 256 - @as(i32, b1) - 108;
                 sp += 1;
             } else if (b0 == 28) {
                 if (pos + 2 > top_dict.len) break;
                 const v = readI16Be(top_dict, pos) orelse break;
                 pos += 2;
-                if (sp < stack.len) stack[sp] = v;
+                if (sp >= stack.len) return null;
+                stack[sp] = v;
                 sp += 1;
             } else if (b0 == 29) {
                 if (pos + 4 > top_dict.len) break;
                 const v: i32 = @bitCast(readU32Be(top_dict, pos) orelse break);
                 pos += 4;
-                if (sp < stack.len) stack[sp] = v;
+                if (sp >= stack.len) return null;
+                stack[sp] = v;
+                sp += 1;
+            } else if (b0 == 30) {
+                // Real/BCD operand: nibbles until 0xF
+                while (pos < top_dict.len) {
+                    const nb = top_dict[pos];
+                    pos += 1;
+                    if ((nb >> 4) == 0x0F or (nb & 0x0F) == 0x0F) break;
+                }
+                if (sp >= stack.len) return null;
+                stack[sp] = 0;
                 sp += 1;
             }
         }
@@ -618,31 +648,36 @@ pub const TrueTypeFont = struct {
             const b0 = prog[pos];
             pos += 1;
             if (b0 >= 32 and b0 <= 246) {
-                if (sp < stack.len) stack[sp] = @floatFromInt(@as(i32, b0) - 139);
+                if (sp >= stack.len) return;
+                stack[sp] = @floatFromInt(@as(i32, b0) - 139);
                 sp += 1;
             } else if (b0 >= 247 and b0 <= 250) {
                 if (pos >= prog.len) break;
                 const b1 = prog[pos];
                 pos += 1;
-                if (sp < stack.len) stack[sp] = @floatFromInt((@as(i32, b0) - 247) * 256 + @as(i32, b1) + 108);
+                if (sp >= stack.len) return;
+                stack[sp] = @floatFromInt((@as(i32, b0) - 247) * 256 + @as(i32, b1) + 108);
                 sp += 1;
             } else if (b0 >= 251 and b0 <= 254) {
                 if (pos >= prog.len) break;
                 const b1 = prog[pos];
                 pos += 1;
-                if (sp < stack.len) stack[sp] = @floatFromInt(-(@as(i32, b0) - 251) * 256 - @as(i32, b1) - 108);
+                if (sp >= stack.len) return;
+                stack[sp] = @floatFromInt(-(@as(i32, b0) - 251) * 256 - @as(i32, b1) - 108);
                 sp += 1;
             } else if (b0 == 28) {
                 if (pos + 2 > prog.len) break;
                 const v = readI16Be(prog, pos) orelse break;
                 pos += 2;
-                if (sp < stack.len) stack[sp] = @floatFromInt(v);
+                if (sp >= stack.len) return;
+                stack[sp] = @floatFromInt(v);
                 sp += 1;
             } else if (b0 == 255) {
                 if (pos + 4 > prog.len) break;
                 const fixed: i32 = @bitCast(readU32Be(prog, pos) orelse break);
                 pos += 4;
-                if (sp < stack.len) stack[sp] = @as(f32, @floatFromInt(fixed)) / 65536.0;
+                if (sp >= stack.len) return;
+                stack[sp] = @as(f32, @floatFromInt(fixed)) / 65536.0;
                 sp += 1;
             } else {
                 switch (b0) {
@@ -801,10 +836,10 @@ pub const TrueTypeFont = struct {
         return 0;
     }
 
-    pub fn glyphAdvance(self: *const TrueTypeFont, glyph_id: u16) i16 {
+    pub fn glyphAdvance(self: *const TrueTypeFont, glyph_id: u16) u16 {
         if (self.num_hmetrics == 0) return 0;
         const idx: usize = if (glyph_id < self.num_hmetrics) glyph_id else self.num_hmetrics - 1;
-        return @bitCast(readU16Be(self.data, self.hmtx_offset + idx * 4) orelse 0);
+        return readU16Be(self.data, self.hmtx_offset + idx * 4) orelse 0;
     }
 
     pub fn kerning(self: *const TrueTypeFont, left_gid: u16, right_gid: u16) i16 {
@@ -860,34 +895,42 @@ pub const TrueTypeFont = struct {
     ) !void {
         if (depth > 4) return;
         const range = self.glyphDataRange(glyph_id) orelse return;
-        const num_contours = readI16Be(self.data, range.start) orelse return;
+        const glyph_slice = self.data[0..range.end];
+        const num_contours = readI16Be(glyph_slice, range.start) orelse return;
 
         if (num_contours > 0) {
             const nc: usize = @intCast(num_contours);
-            var pos = range.start + 10;
-            if (pos + nc * 2 + 2 > range.end) return;
+            var pos = std.math.add(usize, range.start, 10) catch return;
+            const end_pts_bytes = std.math.mul(usize, nc, 2) catch return;
+            const end_pts_limit = std.math.add(usize, pos, end_pts_bytes) catch return;
+            const inst_len_end = std.math.add(usize, end_pts_limit, 2) catch return;
+            if (inst_len_end > range.end) return;
 
             var end_pts = try gpa.alloc(u16, nc);
             defer gpa.free(end_pts);
             for (0..nc) |i| {
-                end_pts[i] = readU16Be(self.data, pos + i * 2) orelse return;
+                end_pts[i] = readU16Be(glyph_slice, pos + i * 2) orelse return;
             }
-            pos += nc * 2;
-            const inst_len = readU16Be(self.data, pos) orelse return;
-            pos += 2 + inst_len;
+            pos = end_pts_limit;
+            const inst_len = readU16Be(glyph_slice, pos) orelse return;
+            const next_pos = std.math.add(usize, pos, 2 + @as(usize, inst_len)) catch return;
+            if (next_pos > range.end) return;
+            pos = next_pos;
             const n_pts: usize = @as(usize, end_pts[nc - 1]) + 1;
-            if (n_pts == 0 or pos > range.end) return;
+            if (n_pts == 0) return;
 
             var flags = try gpa.alloc(u8, n_pts);
             defer gpa.free(flags);
             var fi: usize = 0;
-            while (fi < n_pts and pos < range.end) {
-                const fl = self.data[pos];
+            while (fi < n_pts) {
+                if (pos >= range.end) return;
+                const fl = glyph_slice[pos];
                 pos += 1;
                 flags[fi] = fl;
                 fi += 1;
-                if ((fl & 0x08) != 0 and pos < range.end) {
-                    const rep = self.data[pos];
+                if ((fl & 0x08) != 0) {
+                    if (pos >= range.end) return;
+                    const rep = glyph_slice[pos];
                     pos += 1;
                     for (0..rep) |_| {
                         if (fi >= n_pts) break;
@@ -896,37 +939,38 @@ pub const TrueTypeFont = struct {
                     }
                 }
             }
+            if (fi < n_pts) return;
 
-            var xs = try gpa.alloc(i32, n_pts);
+            var xs = try gpa.alloc(i64, n_pts);
             defer gpa.free(xs);
-            var cur_x: i32 = 0;
+            var cur_x: i64 = 0;
             for (0..n_pts) |i| {
                 const fl = flags[i];
                 if ((fl & 0x02) != 0) {
                     if (pos >= range.end) return;
-                    const dx: i32 = self.data[pos];
+                    const dx: i64 = glyph_slice[pos];
                     pos += 1;
                     cur_x += if ((fl & 0x10) != 0) dx else -dx;
                 } else if ((fl & 0x10) == 0) {
-                    const dx = readI16Be(self.data, pos) orelse return;
+                    const dx = readI16Be(glyph_slice, pos) orelse return;
                     pos += 2;
                     cur_x += dx;
                 }
                 xs[i] = cur_x;
             }
 
-            var ys = try gpa.alloc(i32, n_pts);
+            var ys = try gpa.alloc(i64, n_pts);
             defer gpa.free(ys);
-            var cur_y: i32 = 0;
+            var cur_y: i64 = 0;
             for (0..n_pts) |i| {
                 const fl = flags[i];
                 if ((fl & 0x04) != 0) {
                     if (pos >= range.end) return;
-                    const dy: i32 = self.data[pos];
+                    const dy: i64 = glyph_slice[pos];
                     pos += 1;
                     cur_y += if ((fl & 0x20) != 0) dy else -dy;
                 } else if ((fl & 0x20) == 0) {
-                    const dy = readI16Be(self.data, pos) orelse return;
+                    const dy = readI16Be(glyph_slice, pos) orelse return;
                     pos += 2;
                     cur_y += dy;
                 }
@@ -955,37 +999,37 @@ pub const TrueTypeFont = struct {
             }
         } else if (num_contours == -1) {
             // Composite glyph
-            var pos = range.start + 10;
+            var pos = std.math.add(usize, range.start, 10) catch return;
             while (pos + 4 <= range.end) {
-                const comp_flags = readU16Be(self.data, pos) orelse break;
-                const sub_gid = readU16Be(self.data, pos + 2) orelse break;
+                const comp_flags = readU16Be(glyph_slice, pos) orelse break;
+                const sub_gid = readU16Be(glyph_slice, pos + 2) orelse break;
                 pos += 4;
                 var arg1: i32 = 0;
                 var arg2: i32 = 0;
                 if ((comp_flags & 0x0001) != 0) {
-                    arg1 = readI16Be(self.data, pos) orelse break;
-                    arg2 = readI16Be(self.data, pos + 2) orelse break;
+                    arg1 = readI16Be(glyph_slice, pos) orelse break;
+                    arg2 = readI16Be(glyph_slice, pos + 2) orelse break;
                     pos += 4;
                 } else {
                     if (pos + 2 > range.end) break;
-                    arg1 = @as(i8, @bitCast(self.data[pos]));
-                    arg2 = @as(i8, @bitCast(self.data[pos + 1]));
+                    arg1 = @as(i8, @bitCast(glyph_slice[pos]));
+                    arg2 = @as(i8, @bitCast(glyph_slice[pos + 1]));
                     pos += 2;
                 }
                 var m_sx: f32 = 1.0;
                 var m_sy: f32 = 1.0;
                 if ((comp_flags & 0x0008) != 0) {
-                    const s = @as(f32, @floatFromInt(readI16Be(self.data, pos) orelse break)) / 16384.0;
+                    const s = @as(f32, @floatFromInt(readI16Be(glyph_slice, pos) orelse break)) / 16384.0;
                     m_sx = s;
                     m_sy = s;
                     pos += 2;
                 } else if ((comp_flags & 0x0040) != 0) {
-                    m_sx = @as(f32, @floatFromInt(readI16Be(self.data, pos) orelse break)) / 16384.0;
-                    m_sy = @as(f32, @floatFromInt(readI16Be(self.data, pos + 2) orelse break)) / 16384.0;
+                    m_sx = @as(f32, @floatFromInt(readI16Be(glyph_slice, pos) orelse break)) / 16384.0;
+                    m_sy = @as(f32, @floatFromInt(readI16Be(glyph_slice, pos + 2) orelse break)) / 16384.0;
                     pos += 4;
                 } else if ((comp_flags & 0x0080) != 0) {
-                    m_sx = @as(f32, @floatFromInt(readI16Be(self.data, pos) orelse break)) / 16384.0;
-                    m_sy = @as(f32, @floatFromInt(readI16Be(self.data, pos + 6) orelse break)) / 16384.0;
+                    m_sx = @as(f32, @floatFromInt(readI16Be(glyph_slice, pos) orelse break)) / 16384.0;
+                    m_sy = @as(f32, @floatFromInt(readI16Be(glyph_slice, pos + 6) orelse break)) / 16384.0;
                     pos += 8;
                 }
                 const sub_tx = if ((comp_flags & 0x0002) != 0) tx + @as(f32, @floatFromInt(arg1)) * scale_x else tx;
@@ -1011,6 +1055,9 @@ pub const TrueTypeFont = struct {
 
     /// Rasterizes `codepoint` at `px_size` physical pixels into a tight grayscale alpha bitmap.
     pub fn rasterizeGlyph(self: *const TrueTypeFont, gpa: Allocator, codepoint: u21, px_size: f32) !RasterBitmap {
+        if (!std.math.isFinite(px_size) or px_size <= 0.0) {
+            return .{ .pixels = &.{}, .width = 0, .height = 0, .offset_x = 0, .offset_y = 0, .advance_px = 0 };
+        }
         const gid = self.lookupGlyph(codepoint);
         const scale = self.scaleForPixelHeight(px_size);
         const advance_px = @as(f32, @floatFromInt(self.glyphAdvance(gid))) * scale;
@@ -1033,10 +1080,21 @@ pub const TrueTypeFont = struct {
         var max_x: f32 = -std.math.inf(f32);
         var max_y: f32 = -std.math.inf(f32);
         for (edges.items) |e| {
+            if (!std.math.isFinite(e.x0) or !std.math.isFinite(e.y0) or !std.math.isFinite(e.x1) or !std.math.isFinite(e.y1)) {
+                return .{ .pixels = &.{}, .width = 0, .height = 0, .offset_x = 0, .offset_y = 0, .advance_px = advance_px };
+            }
             min_x = @min(min_x, @min(e.x0, e.x1));
             min_y = @min(min_y, @min(e.y0, e.y1));
             max_x = @max(max_x, @max(e.x0, e.x1));
             max_y = @max(max_y, @max(e.y0, e.y1));
+        }
+
+        const span_w = max_x - min_x;
+        const span_h = max_y - min_y;
+        if (!std.math.isFinite(span_w) or !std.math.isFinite(span_h) or
+            span_w > 511.0 or span_h > 511.0 or @abs(min_x) > 1e6 or @abs(min_y) > 1e6)
+        {
+            return .{ .pixels = &.{}, .width = 0, .height = 0, .offset_x = 0, .offset_y = 0, .advance_px = advance_px };
         }
 
         const ix0: i32 = @intFromFloat(@floor(min_x));
@@ -1050,6 +1108,7 @@ pub const TrueTypeFont = struct {
         }
 
         const pixels = try gpa.alloc(u8, @as(usize, bw) * @as(usize, bh));
+        errdefer gpa.free(pixels);
         @memset(pixels, 0);
 
         const fx0: f32 = @floatFromInt(ix0);
@@ -1240,8 +1299,9 @@ fn rasterizeBuiltinGlyph(gpa: Allocator, cp: u21, px_size: f32, mono: bool) !Tru
     const pad: f32 = @ceil(stroke_r + 1.5);
     const gw: f32 = @max(px_size * 0.54, 1.0);
     const gh: f32 = @max(px_size * 0.85, 1.0);
+    const desc_pad: f32 = @ceil(gh * 0.22);
     const bw: u32 = @intFromFloat(@ceil(gw + pad * 2.0));
-    const bh: u32 = @intFromFloat(@ceil(gh + pad * 2.0));
+    const bh: u32 = @intFromFloat(@ceil(gh + pad * 2.0 + desc_pad));
     if (bw == 0 or bh == 0 or bw > 256 or bh > 256) {
         return .{ .pixels = &.{}, .width = 0, .height = 0, .offset_x = 0, .offset_y = 0, .advance_px = adv_px };
     }
@@ -1599,12 +1659,15 @@ pub const FontSystem = struct {
 
     pub fn loadTrueType(self: *FontSystem, slot: FontSlotIdx, ttf_bytes: []const u8) !void {
         if (slot >= max_fonts) return error.InvalidFontSlot;
-        const parsed = try TrueTypeFont.parse(ttf_bytes);
+        _ = try TrueTypeFont.parse(ttf_bytes);
         const duped = try self.gpa.dupe(u8, ttf_bytes);
+        errdefer self.gpa.free(duped);
+        const parsed = try TrueTypeFont.parse(duped);
         if (self.owned_ttf_bytes[slot]) |old| self.gpa.free(old);
         self.owned_ttf_bytes[slot] = duped;
-        self.ttf_fonts[slot] = try TrueTypeFont.parse(duped);
-        _ = parsed;
+        self.ttf_fonts[slot] = parsed;
+        // Evict cached glyphs from the replaced font slot and bump eviction_count
+        self.atlas.clear();
     }
 
     pub fn loadOpenType(self: *FontSystem, slot: FontSlotIdx, otf_bytes: []const u8) !void {
@@ -1696,6 +1759,10 @@ pub const FontSystem = struct {
             if (self.atlas.allocateRect(bmp.width, bmp.height)) |pos| {
                 self.atlas.blitBitmap(pos.x, pos.y, bmp.width, bmp.height, bmp.pixels);
                 entry.uv_rect = self.atlas.uvForRect(pos.x, pos.y, bmp.width, bmp.height);
+            } else {
+                // Oversized glyph: never emit a non-zero quad with zero UV.
+                entry.width = 0.0;
+                entry.height = 0.0;
             }
         }
         self.atlas.cache.put(self.gpa, key, entry) catch {};
@@ -1733,6 +1800,9 @@ pub const FontSystem = struct {
             if (self.atlas.allocateRect(bmp.width, bmp.height)) |pos| {
                 self.atlas.blitBitmap(pos.x, pos.y, bmp.width, bmp.height, bmp.pixels);
                 entry.uv_rect = self.atlas.uvForRect(pos.x, pos.y, bmp.width, bmp.height);
+            } else {
+                entry.width = 0.0;
+                entry.height = 0.0;
             }
         }
         self.atlas.cache.put(self.gpa, key, entry) catch {};
@@ -1845,7 +1915,10 @@ pub const FontSystem = struct {
             }
 
             const adv: f32 = if (use_msdf and self.msdf_font != null) blk: {
-                if (dec.cp == '\t') break :blk self.msdf_font.?.getGlyph(' ').?.advance * font_size * 4.0;
+                if (dec.cp == '\t') {
+                    const sp_adv = if (self.msdf_font.?.getGlyph(' ')) |sp| sp.advance else 0.5;
+                    break :blk sp_adv * font_size * 4.0;
+                }
                 const g = self.msdf_font.?.getGlyph(dec.cp) orelse break :blk font_size * 0.5;
                 break :blk g.advance * font_size;
             } else blk: {
@@ -2061,7 +2134,7 @@ test "TrueTypeFont parses synthetic sfnt and rasterizes non-zero anti-aliased gl
     try std.testing.expectEqual(@as(u16, 1000), ttf.units_per_em);
     const gid_a = ttf.lookupGlyph('A');
     try std.testing.expectEqual(@as(u16, 1), gid_a);
-    try std.testing.expectEqual(@as(i16, 650), ttf.glyphAdvance(gid_a));
+    try std.testing.expectEqual(@as(u16, 650), ttf.glyphAdvance(gid_a));
 
     var bmp = try ttf.rasterizeGlyph(gpa, 'A', 20.0);
     defer bmp.deinit(gpa);
@@ -2211,4 +2284,125 @@ test "TrueTypeFont parses OpenType CFF (OTTO) and rasterizes Type 2 charstring g
         if (p > 128) lit += 1;
     }
     try std.testing.expect(lit > 30);
+}
+
+test "TrueTypeFont rejects CFF operand stack overflow and truncated TrueType glyf streams safely" {
+    const gpa = std.testing.allocator;
+
+    const writeIndex = struct {
+        fn push(list: *std.ArrayList(u8), alloc: Allocator, items: []const []const u8) !void {
+            const cnt: u16 = @intCast(items.len);
+            try list.appendSlice(alloc, &.{ @intCast(cnt >> 8), @intCast(cnt & 0xFF) });
+            if (cnt == 0) return;
+            try list.append(alloc, 1);
+            var off: u8 = 1;
+            try list.append(alloc, off);
+            for (items) |it| {
+                off += @intCast(it.len);
+                try list.append(alloc, off);
+            }
+            for (items) |it| try list.appendSlice(alloc, it);
+        }
+    }.push;
+
+    // 1. CFF Top DICT with > 48 operands before operator 17 must fail cleanly without OOB.
+    {
+        var cff: std.ArrayList(u8) = .empty;
+        defer cff.deinit(gpa);
+        try cff.appendSlice(gpa, &.{ 1, 0, 4, 1 });
+        try writeIndex(&cff, gpa, &.{"T"});
+        var bad_dict: [61]u8 = undefined;
+        @memset(bad_dict[0..60], 139); // 60 zero operands (> 48 stack)
+        bad_dict[60] = 17;
+        try writeIndex(&cff, gpa, &.{&bad_dict});
+        try std.testing.expect(TrueTypeFont.parseCffCharStringsOffset(cff.items, 0, cff.items.len) == null);
+    }
+
+    // 2. CFF CharString with > 48 operands before rmoveto must return cleanly without OOB.
+    {
+        var cff: std.ArrayList(u8) = .empty;
+        defer cff.deinit(gpa);
+        var bad_cs: [62]u8 = undefined;
+        @memset(bad_cs[0..60], 140); // 60 operands of value 1
+        bad_cs[60] = 21; // rmoveto
+        bad_cs[61] = 14; // endchar
+        const cs0 = [_]u8{14};
+        try cff.appendSlice(gpa, &.{ 1, 0, 4, 1 });
+        try writeIndex(&cff, gpa, &.{"T"});
+        const top_dict = [_]u8{ 17 + 139, 17 };
+        try writeIndex(&cff, gpa, &.{&top_dict});
+        try std.testing.expectEqual(@as(usize, 17), cff.items.len);
+        try writeIndex(&cff, gpa, &.{ &cs0, &bad_cs });
+
+        var font: TrueTypeFont = .{
+            .data = cff.items,
+            .is_cff = true,
+            .cff_offset = 0,
+            .cff_length = cff.items.len,
+            .cff_charstrings_offset = 17,
+            .cmap_offset = 0,
+            .cmap_format = 4,
+            .hmtx_offset = 0,
+            .num_hmetrics = 1,
+            .num_glyphs = 2,
+            .units_per_em = 1000,
+            .ascender = 800,
+            .descender = -200,
+            .line_gap = 0,
+            .index_to_loc_format = 0,
+            .loca_offset = 0,
+            .glyf_offset = 0,
+        };
+        var edges: std.ArrayList(EdgeSeg) = .empty;
+        defer edges.deinit(gpa);
+        try font.collectCffGlyphEdges(gpa, 1, 1.0, 1.0, &edges);
+        try std.testing.expectEqual(@as(usize, 0), edges.items.len);
+    }
+
+    // 3. Truncated TrueType glyf (truncated inside flags and inside xs/ys before next glyph bytes).
+    {
+        var glyf: std.ArrayList(u8) = .empty;
+        defer glyf.deinit(gpa);
+        // Glyph 0 (range 0..16): 1 contour, end_pt=3 (4 pts), inst_len=0, only 1 flag byte (truncated!)
+        try glyf.appendSlice(gpa, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0x01, 0xAA });
+        // Glyph 1 (range 16..34): 1 contour, end_pt=1 (2 pts), inst_len=0, 2 flags needing i16 dx, only 1 byte left!
+        try glyf.appendSlice(gpa, &.{ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x01, 0x01, 0x7F, 0x80 });
+        // Trailing glyph 2 sentinel bytes that glyph 1 must never read
+        try glyf.appendSlice(gpa, &.{ 0xDE, 0xAD, 0xBE, 0xEF });
+
+        var loca: [8]u8 = undefined;
+        std.mem.writeInt(u16, loca[0..2], 0, .big); // 0
+        std.mem.writeInt(u16, loca[2..4], 8, .big); // 16
+        std.mem.writeInt(u16, loca[4..6], 17, .big); // 34
+        std.mem.writeInt(u16, loca[6..8], 19, .big); // 38
+
+        var blob: std.ArrayList(u8) = .empty;
+        defer blob.deinit(gpa);
+        const loca_off = blob.items.len;
+        try blob.appendSlice(gpa, &loca);
+        const glyf_off = blob.items.len;
+        try blob.appendSlice(gpa, glyf.items);
+
+        var font: TrueTypeFont = .{
+            .data = blob.items,
+            .cmap_offset = 0,
+            .cmap_format = 4,
+            .hmtx_offset = 0,
+            .num_hmetrics = 1,
+            .num_glyphs = 3,
+            .units_per_em = 1000,
+            .ascender = 800,
+            .descender = -200,
+            .line_gap = 0,
+            .index_to_loc_format = 0,
+            .loca_offset = loca_off,
+            .glyf_offset = glyf_off,
+        };
+        var edges: std.ArrayList(EdgeSeg) = .empty;
+        defer edges.deinit(gpa);
+        try font.collectGlyphEdges(gpa, 0, 1.0, 1.0, 0.0, 0.0, 0, &edges);
+        try std.testing.expectEqual(@as(usize, 0), edges.items.len);
+        try font.collectGlyphEdges(gpa, 1, 1.0, 1.0, 0.0, 0.0, 0, &edges);
+        try std.testing.expectEqual(@as(usize, 0), edges.items.len);
+    }
 }

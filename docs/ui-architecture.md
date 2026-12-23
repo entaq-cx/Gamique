@@ -143,10 +143,13 @@ pub const PaintStyle = struct {
     corner_radius: [4]f32 = .{ 0, 0, 0, 0 }, // TL, TR, BR, BL
     shadow_color: math.Color = math.Color.transparent,
     shadow_blur: f32 = 0.0,
+    shadow_spread: f32 = 0.0,
     shadow_offset: math.Vec2 = math.Vec2.zero,
     texture: rhi.TextureHandle = .invalid,
+    texture_size: math.Vec2 = math.Vec2.zero,
     uv_rect: [4]f32 = .{ 0, 0, 1, 1 },
     nine_slice: ?Edges = null,
+    nearest_sampler: bool = false,
     opacity: f32 = 1.0,
 };
 
@@ -163,8 +166,12 @@ pub const UiFlags = packed struct(u32) {
     draw_border: bool = false,
     draw_text: bool = false,
     draw_texture: bool = false,
+    draw_icon: bool = false,
     cache_draw_commands: bool = false,
-    _pad: u19 = 0,
+    pass_through: bool = false,
+    is_popup: bool = false,
+    is_modal: bool = false,
+    _pad: u15 = 0,
 };
 
 pub const Interaction = struct {
@@ -173,10 +180,12 @@ pub const Interaction = struct {
     pressed: bool = false,
     clicked: bool = false,
     double_clicked: bool = false,
+    triple_clicked: bool = false,
     right_clicked: bool = false,
     dragging: bool = false,
     drag_delta: math.Vec2 = math.Vec2.zero,
     focused: bool = false,
+    focus_activated: bool = false,
     changed: bool = false,
     rect: math.Rect = .{},
 };
@@ -258,7 +267,7 @@ All UI primitives render inside a single `RenderGraph` graphics pass (`pass.ui`)
 
 ### 7.1 Uber SDF Quad Pipeline (`shaders/src/ui_rect.vert.hlsl`, `ui_rect.frag.hlsl`)
 
-Each UI quad/panel/button/border/shadow/image emits a single instanced payload (96 bytes, 16-byte aligned):
+Each UI quad/panel/button/border/shadow/image emits a single instanced payload (144 bytes, 16-byte aligned):
 
 ```zig
 pub const UiRectInstance = extern struct {
@@ -270,6 +279,7 @@ pub const UiRectInstance = extern struct {
     border_color: math.Color,  // border or shadow tint
     corner_radii: [4]f32,      // TL, TR, BR, BL in physical px
     params: [4]f32,            // border_width, shadow_blur, mode_flags, opacity
+    grad_params: [4]f32,       // cos_angle, sin_angle, shadow_spread, reserved
 };
 ```
 
@@ -280,7 +290,7 @@ pub const UiRectInstance = extern struct {
 ### 7.2 Text Pipeline (`gamique_ui/font.zig`)
 - **Dual-Mode Font Engine**:
   - **HiDPI Dynamic Raster Atlas (Editor & Crisp Small UI Text)**: Rasterizes TTF/OTF glyphs at exact `font_size * pixel_density` into an `r8_unorm` (or `rgba8_unorm` subpixel) dynamic shelf-packed atlas with LRU eviction, delivering razor-sharp 11px–16px editor labels, monospace console logs, and vector icon fonts (Phosphor/Lucide).
-  - **MSDF Font Integration (Scalable Game UI & Zero-Asset Fallback)**: Reuses Gamique's existing `render2d.MsdfFont` + `msdf_text.vert/frag.hlsl` for resolution-independent game titles, outlines, drop shadows, and zero-asset headless/fallback rendering.
+  - **MSDF Font Integration (Scalable Game UI & Zero-Asset Fallback)**: Reuses Gamique's existing `render2d.MsdfFont` + `msdf_text.vert/frag.hlsl` for resolution-independent game titles, outlines, drop shadows, and zero-asset headless/fallback rendering. MSDF runs emit `DrawCmdKind.msdf` commands interleaved by Z-layer with scissor rects in `UiRenderer.render`.
 - Supports UTF-8 decoding, kerning tables, font fallback chains (Body → Symbols/Icons → Monospace), and per-glyph baseline metrics.
 
 ### 7.3 Anti-Aliased Vector Curves (`shaders/src/ui_curve.vert.hlsl`, `ui_curve.frag.hlsl`)
@@ -288,6 +298,7 @@ pub const UiRectInstance = extern struct {
 
 ### 7.4 Scissor & Draw-Call Batching
 - Draw commands sort stably by `(z_layer, submission_order)` and merge consecutive instances sharing `(pipeline, texture, scissor_rect)`.
+- `CachedDrawSlice` invalidates on `hash`, `theme_version`, `atlas_eviction_count`, `scale_x/y`, `rect_bounds`, and `clip_rect`.
 - Hardware `RenderPass.setScissor` handles rectangular panel/scroll clipping while `clip_rect` + SDF handles rounded-container masking.
 - Typical full Editor frame budget: **10–25 draw calls**, **< 0.5 ms CPU layout + emit**, **zero steady-state heap allocations**.
 

@@ -16,6 +16,8 @@ pub const NavMeshBuildConfig = struct {
     agent_radius: f32 = 0.3,
     agent_max_climb: f32 = 0.5,
     agent_max_slope_deg: f32 = 45.0,
+    double_sided_floors: bool = false,
+    max_grid_dim: u32 = 256,
 };
 
 pub const NavPoly = struct {
@@ -382,6 +384,12 @@ pub const NavMesh = struct {
         return (c.x - a.x) * (b.z - a.z) - (b.x - a.x) * (c.z - a.z);
     }
 
+    fn distSqXZ(a: math.Vec3, b: math.Vec3) f32 {
+        const dx = a.x - b.x;
+        const dz = a.z - b.z;
+        return dx * dx + dz * dz;
+    }
+
     fn runFunnelSegment(
         self: *const NavMesh,
         gpa: Allocator,
@@ -391,7 +399,6 @@ pub const NavMesh = struct {
         end_pos: math.Vec3,
         out_path: *std.ArrayList(NavPathPoint),
     ) !void {
-        _ = self;
         if (corridor.len == 0) return;
 
         if (out_path.items.len == 0 or out_path.items[out_path.items.len - 1].position.sub(start_pos).lengthSq() > 1e-6) {
@@ -411,12 +418,17 @@ pub const NavMesh = struct {
         try portals.append(gpa, .{ .l = start_pos, .r = start_pos, .poly = corridor[0] });
         for (1..corridor.len) |i| {
             const e = parents[corridor[i]];
-            // Ensure consistent left/right winding relative to forward corridor travel
+            // Ensure consistent left/right winding relative to forward corridor travel:
+            // triArea2XZ(apex, left, right) >= 0 matches the SSFA checks below.
             var pl = e.portal_left;
             var pr = e.portal_right;
             const prev_pt = portals.items[portals.items.len - 1];
             const prev_mid = prev_pt.l.add(prev_pt.r).scale(0.5);
-            if (triArea2XZ(prev_mid, pl, pr) > 0.0) {
+            var area = triArea2XZ(prev_mid, pl, pr);
+            if (@abs(area) < 1e-6) {
+                area = triArea2XZ(self.polys.items[corridor[i - 1]].center, pl, pr);
+            }
+            if (area < 0.0) {
                 const tmp = pl;
                 pl = pr;
                 pr = tmp;
@@ -439,11 +451,13 @@ pub const NavMesh = struct {
 
             // Update right vertex
             if (triArea2XZ(portal_apex, portal_right, right) <= 0.0) {
-                if (portal_apex.sub(portal_right).lengthSq() < 1e-8 or triArea2XZ(portal_apex, portal_left, right) > 0.0) {
+                if (distSqXZ(portal_apex, portal_right) < 1e-8 or triArea2XZ(portal_apex, portal_left, right) >= -1e-6) {
                     portal_right = right;
                     right_idx = i;
                 } else {
-                    try out_path.append(gpa, .{ .position = portal_left, .poly_id = portals.items[left_idx].poly });
+                    if (distSqXZ(portal_left, out_path.items[out_path.items.len - 1].position) > 1e-6) {
+                        try out_path.append(gpa, .{ .position = portal_left, .poly_id = portals.items[left_idx].poly });
+                    }
                     portal_apex = portal_left;
                     apex_idx = left_idx;
                     portal_left = portal_apex;
@@ -457,11 +471,13 @@ pub const NavMesh = struct {
 
             // Update left vertex
             if (triArea2XZ(portal_apex, portal_left, left) >= 0.0) {
-                if (portal_apex.sub(portal_left).lengthSq() < 1e-8 or triArea2XZ(portal_apex, portal_right, left) < 0.0) {
+                if (distSqXZ(portal_apex, portal_left) < 1e-8 or triArea2XZ(portal_apex, portal_right, left) <= 1e-6) {
                     portal_left = left;
                     left_idx = i;
                 } else {
-                    try out_path.append(gpa, .{ .position = portal_right, .poly_id = portals.items[right_idx].poly });
+                    if (distSqXZ(portal_right, out_path.items[out_path.items.len - 1].position) > 1e-6) {
+                        try out_path.append(gpa, .{ .position = portal_right, .poly_id = portals.items[right_idx].poly });
+                    }
                     portal_apex = portal_right;
                     apex_idx = right_idx;
                     portal_left = portal_apex;
@@ -489,7 +505,7 @@ pub const NavMeshBuilder = struct {
         const positions = try gpa.alloc(math.Vec3, mesh.vertices.len);
         defer gpa.free(positions);
         for (mesh.vertices, 0..) |v, i| {
-            positions[i] = math.Vec3.init(v.position[0], v.position[1], v.position[2]);
+            positions[i] = v.pos;
         }
         return buildFromTriangles(gpa, positions, mesh.indices, cfg);
     }
@@ -506,19 +522,33 @@ pub const NavMeshBuilder = struct {
 
         const cs = @max(cfg.cell_size, 0.05);
         const ch = @max(cfg.cell_height, 0.05);
+        const max_dim: u32 = @max(cfg.max_grid_dim, 1);
         const slope_cos = @cos(math.radians(std.math.clamp(cfg.agent_max_slope_deg, 1.0, 89.0)));
-        const agent_height_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(cfg.agent_height / ch))));
-        const max_climb_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(cfg.agent_max_climb / ch))));
+        const agent_height_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(std.math.clamp(cfg.agent_height, 0.0, 1000.0) / ch))));
+        const max_climb_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(std.math.clamp(cfg.agent_max_climb, 0.0, 1000.0) / ch))));
 
         var bmin = vertices[0];
         var bmax = vertices[0];
-        for (vertices[1..]) |v| {
+        for (vertices) |v| {
+            if (!std.math.isFinite(v.x) or !std.math.isFinite(v.y) or !std.math.isFinite(v.z)) {
+                return error.WorldBoundsExceeded;
+            }
             bmin = math.Vec3.init(@min(bmin.x, v.x), @min(bmin.y, v.y), @min(bmin.z, v.z));
             bmax = math.Vec3.init(@max(bmax.x, v.x), @max(bmax.y, v.y), @max(bmax.z, v.z));
         }
 
-        const grid_w: u32 = @max(1, @min(256, @as(u32, @intFromFloat(@ceil((bmax.x - bmin.x) / cs))) + 1));
-        const grid_d: u32 = @max(1, @min(256, @as(u32, @intFromFloat(@ceil((bmax.z - bmin.z) / cs))) + 1));
+        const span_x = @as(f64, bmax.x) - @as(f64, bmin.x);
+        const span_z = @as(f64, bmax.z) - @as(f64, bmin.z);
+        const raw_w_f = @ceil(span_x / @as(f64, cs)) + 1.0;
+        const raw_d_f = @ceil(span_z / @as(f64, cs)) + 1.0;
+        if (!std.math.isFinite(raw_w_f) or !std.math.isFinite(raw_d_f) or
+            raw_w_f > @as(f64, @floatFromInt(max_dim)) or
+            raw_d_f > @as(f64, @floatFromInt(max_dim)))
+        {
+            return error.WorldBoundsExceeded;
+        }
+        const grid_w: u32 = @max(1, @as(u32, @intFromFloat(@max(raw_w_f, 1.0))));
+        const grid_d: u32 = @max(1, @as(u32, @intFromFloat(@max(raw_d_f, 1.0))));
         const cell_count = @as(usize, grid_w) * @as(usize, grid_d);
 
         const columns = try gpa.alloc(std.ArrayList(Span), cell_count);
@@ -545,11 +575,12 @@ pub const NavMeshBuilder = struct {
             const nl = n.length();
             if (nl < 1e-6) continue;
             n = n.scale(1.0 / nl);
-            // Accept upward faces (or double-sided horizontal floors)
-            const walkable = @abs(n.y) >= slope_cos;
+            const walkable = if (cfg.double_sided_floors) @abs(n.y) >= slope_cos else n.y >= slope_cos;
 
             const t_min_x = @min(v0.x, @min(v1.x, v2.x));
             const t_max_x = @max(v0.x, @max(v1.x, v2.x));
+            const t_min_y = @min(v0.y, @min(v1.y, v2.y));
+            const t_max_y = @max(v0.y, @max(v1.y, v2.y));
             const t_min_z = @min(v0.z, @min(v1.z, v2.z));
             const t_max_z = @max(v0.z, @max(v1.z, v2.z));
 
@@ -558,16 +589,32 @@ pub const NavMeshBuilder = struct {
             const gz0 = @min(grid_d - 1, @as(u32, @intFromFloat(@max(0.0, @floor((t_min_z - bmin.z) / cs)))));
             const gz1 = @min(grid_d - 1, @as(u32, @intFromFloat(@max(0.0, @floor((t_max_z - bmin.z) / cs)))));
 
+            const is_vertical = @abs(n.y) < 1e-4;
+            const vy_min: i32 = @intFromFloat(@floor((t_min_y - bmin.y) / ch));
+            const vy_max: i32 = @max(vy_min + 1, @as(i32, @intFromFloat(@ceil((t_max_y - bmin.y) / ch))));
+
             var gz = gz0;
             while (gz <= gz1) : (gz += 1) {
                 var gx = gx0;
                 while (gx <= gx1) : (gx += 1) {
                     const px = bmin.x + (@as(f32, @floatFromInt(gx)) + 0.5) * cs;
                     const pz = bmin.z + (@as(f32, @floatFromInt(gz)) + 0.5) * cs;
-                    if (pointInTriangleXZ(px, pz, v0, v1, v2)) |py| {
-                        const vy: i32 = @intFromFloat(@floor((py - bmin.y) / ch));
-                        const col = &columns[@as(usize, gz) * grid_w + gx];
-                        try insertSpan(gpa, col, .{ .min_y = vy, .max_y = vy + 1, .walkable = walkable });
+                    const col = &columns[@as(usize, gz) * grid_w + gx];
+                    if (!is_vertical) {
+                        if (pointInTriangleXZ(px, pz, v0, v1, v2)) |py| {
+                            const vy: i32 = @intFromFloat(@floor((py - bmin.y) / ch));
+                            try insertSpan(gpa, col, .{ .min_y = vy, .max_y = vy + 1, .walkable = walkable });
+                            continue;
+                        }
+                    }
+                    if (is_vertical or !walkable) {
+                        const cell_half = cs * 0.65;
+                        const d01 = distPointToSegXZ(px, pz, v0.x, v0.z, v1.x, v1.z);
+                        const d12 = distPointToSegXZ(px, pz, v1.x, v1.z, v2.x, v2.z);
+                        const d20 = distPointToSegXZ(px, pz, v2.x, v2.z, v0.x, v0.z);
+                        if (d01 <= cell_half or d12 <= cell_half or d20 <= cell_half) {
+                            try insertSpan(gpa, col, .{ .min_y = vy_min, .max_y = vy_max, .walkable = false });
+                        }
                     }
                 }
             }
@@ -586,6 +633,115 @@ pub const NavMeshBuilder = struct {
                     const above = col.items[si + 1];
                     if (above.min_y - sp.max_y < agent_height_vox) {
                         sp.walkable = false;
+                    }
+                }
+            }
+        }
+
+        // 2b. Erode walkable spans by `agent_radius` using multi-source BFS distance field
+        if (cfg.agent_radius > 0.0) {
+            var span_offsets = try gpa.alloc(usize, cell_count + 1);
+            defer gpa.free(span_offsets);
+            var total_spans: usize = 0;
+            for (columns, 0..) |col, ci| {
+                span_offsets[ci] = total_spans;
+                total_spans += col.items.len;
+            }
+            span_offsets[cell_count] = total_spans;
+
+            if (total_spans > 0) {
+                const inf_dist: u32 = std.math.maxInt(u32);
+                const dist = try gpa.alloc(u32, total_spans);
+                defer gpa.free(dist);
+                @memset(dist, inf_dist);
+
+                const QueueNode = struct { col_idx: usize, span_idx: usize };
+                var queue: std.ArrayList(QueueNode) = .empty;
+                defer queue.deinit(gpa);
+
+                const dirs = [_]struct { dx: i32, dz: i32 }{
+                    .{ .dx = 0, .dz = -1 },
+                    .{ .dx = 1, .dz = 0 },
+                    .{ .dx = 0, .dz = 1 },
+                    .{ .dx = -1, .dz = 0 },
+                };
+
+                // Seed boundary walkable spans (touching world edge, wall, or drop-off)
+                for (0..grid_d) |ugz| {
+                    for (0..grid_w) |ugx| {
+                        const col_idx = ugz * grid_w + ugx;
+                        const col = &columns[col_idx];
+                        const gx: i32 = @intCast(ugx);
+                        const gz: i32 = @intCast(ugz);
+                        for (col.items, 0..) |sp, si| {
+                            if (!sp.walkable) continue;
+                            var is_boundary = false;
+                            for (dirs) |d| {
+                                const nx = gx + d.dx;
+                                const nz = gz + d.dz;
+                                if (nx < 0 or nz < 0 or nx >= @as(i32, @intCast(grid_w)) or nz >= @as(i32, @intCast(grid_d))) {
+                                    is_boundary = true;
+                                    break;
+                                }
+                                const ncol = &columns[@as(usize, @intCast(nz)) * grid_w + @as(usize, @intCast(nx))];
+                                var has_walkable_nbr = false;
+                                for (ncol.items) |nsp| {
+                                    if (nsp.walkable and @abs(nsp.max_y - sp.max_y) <= max_climb_vox) {
+                                        has_walkable_nbr = true;
+                                        break;
+                                    }
+                                }
+                                if (!has_walkable_nbr) {
+                                    is_boundary = true;
+                                    break;
+                                }
+                            }
+                            if (is_boundary) {
+                                const flat = span_offsets[col_idx] + si;
+                                dist[flat] = 0;
+                                try queue.append(gpa, .{ .col_idx = col_idx, .span_idx = si });
+                            }
+                        }
+                    }
+                }
+
+                // BFS outward to measure distance (in voxels) to nearest obstacle/ledge
+                var qhead: usize = 0;
+                while (qhead < queue.items.len) : (qhead += 1) {
+                    const cur = queue.items[qhead];
+                    const cur_flat = span_offsets[cur.col_idx] + cur.span_idx;
+                    const cur_d = dist[cur_flat];
+                    const cur_sp = columns[cur.col_idx].items[cur.span_idx];
+                    const ugx = cur.col_idx % grid_w;
+                    const ugz = cur.col_idx / grid_w;
+                    const gx: i32 = @intCast(ugx);
+                    const gz: i32 = @intCast(ugz);
+
+                    for (dirs) |d| {
+                        const nx = gx + d.dx;
+                        const nz = gz + d.dz;
+                        if (nx < 0 or nz < 0 or nx >= @as(i32, @intCast(grid_w)) or nz >= @as(i32, @intCast(grid_d))) continue;
+                        const ncol_idx = @as(usize, @intCast(nz)) * grid_w + @as(usize, @intCast(nx));
+                        const ncol = &columns[ncol_idx];
+                        for (ncol.items, 0..) |nsp, nsi| {
+                            if (!nsp.walkable or @abs(nsp.max_y - cur_sp.max_y) > max_climb_vox) continue;
+                            const nflat = span_offsets[ncol_idx] + nsi;
+                            if (dist[nflat] > cur_d + 1) {
+                                dist[nflat] = cur_d + 1;
+                                try queue.append(gpa, .{ .col_idx = ncol_idx, .span_idx = nsi });
+                            }
+                        }
+                    }
+                }
+
+                // Erode walkable spans closer than `agent_radius` to any boundary
+                for (columns, 0..) |*col, ci| {
+                    for (col.items, 0..) |*sp, si| {
+                        if (!sp.walkable) continue;
+                        const d = dist[span_offsets[ci] + si];
+                        if (d != inf_dist and (@as(f32, @floatFromInt(d)) + 0.5) * cs < cfg.agent_radius) {
+                            sp.walkable = false;
+                        }
                     }
                 }
             }
@@ -661,12 +817,31 @@ pub const NavMeshBuilder = struct {
 
     fn insertSpan(gpa: Allocator, col: *std.ArrayList(Span), span: Span) !void {
         for (col.items) |*existing| {
-            if (@abs(existing.max_y - span.max_y) <= 1) {
-                existing.walkable = existing.walkable or span.walkable;
+            if (span.min_y <= existing.max_y and span.max_y >= existing.min_y) {
+                if (span.max_y > existing.max_y) {
+                    existing.walkable = span.walkable;
+                } else if (span.max_y == existing.max_y) {
+                    // Non-walkable wall/obstacle overrides walkable floor at the same height
+                    existing.walkable = existing.walkable and span.walkable;
+                }
+                existing.min_y = @min(existing.min_y, span.min_y);
+                existing.max_y = @max(existing.max_y, span.max_y);
                 return;
             }
         }
         try col.append(gpa, span);
+    }
+
+    fn distPointToSegXZ(px: f32, pz: f32, ax: f32, az: f32, bx: f32, bz: f32) f32 {
+        const abx = bx - ax;
+        const abz = bz - az;
+        const apx = px - ax;
+        const apz = pz - az;
+        const ab_len_sq = abx * abx + abz * abz;
+        const t = if (ab_len_sq > 1e-8) std.math.clamp((apx * abx + apz * abz) / ab_len_sq, 0.0, 1.0) else 0.0;
+        const dx = px - (ax + abx * t);
+        const dz = pz - (az + abz * t);
+        return @sqrt(dx * dx + dz * dz);
     }
 
     fn pointInTriangleXZ(px: f32, pz: f32, a: math.Vec3, b: math.Vec3, c: math.Vec3) ?f32 {

@@ -35,11 +35,32 @@ pub const CrowdObstacleSegment = struct {
 pub const CrowdManager = struct {
     gpa: Allocator,
     agents: std.ArrayList(CrowdAgent) = .empty,
+    free_slots: std.ArrayList(u32) = .empty,
     obstacles: std.ArrayList(CrowdObstacleSegment) = .empty,
     next_velocities: std.ArrayList(math.Vec2) = .empty,
     lines_scratch: std.ArrayList(OrcaLine) = .empty,
     proj_lines_scratch: std.ArrayList(OrcaLine) = .empty,
     next_id: AgentId = 1,
+
+    fn finiteOr(v: f32, fallback: f32) f32 {
+        return if (std.math.isFinite(v)) v else fallback;
+    }
+
+    fn finiteVec2(v: math.Vec2) math.Vec2 {
+        return if (std.math.isFinite(v.x) and std.math.isFinite(v.y)) v else math.Vec2.zero;
+    }
+
+    fn sanitizeAgent(a: *CrowdAgent) void {
+        a.position = finiteVec2(a.position);
+        a.height_y = finiteOr(a.height_y, 0.0);
+        a.velocity = finiteVec2(a.velocity);
+        a.preferred_velocity = finiteVec2(a.preferred_velocity);
+        a.radius = @max(finiteOr(a.radius, 0.4), 0.05);
+        a.max_speed = @max(finiteOr(a.max_speed, 4.0), 0.01);
+        a.neighbor_dist = @max(finiteOr(a.neighbor_dist, 6.0), 0.0);
+        a.time_horizon = @max(finiteOr(a.time_horizon, 2.0), 1e-3);
+        a.time_horizon_obst = @max(finiteOr(a.time_horizon_obst, 1.5), 1e-3);
+    }
 
     pub fn init(gpa: Allocator) CrowdManager {
         return .{ .gpa = gpa };
@@ -47,6 +68,7 @@ pub const CrowdManager = struct {
 
     pub fn deinit(self: *CrowdManager) void {
         self.agents.deinit(self.gpa);
+        self.free_slots.deinit(self.gpa);
         self.obstacles.deinit(self.gpa);
         self.next_velocities.deinit(self.gpa);
         self.lines_scratch.deinit(self.gpa);
@@ -56,11 +78,15 @@ pub const CrowdManager = struct {
     pub fn addAgent(self: *CrowdManager, desc: CrowdAgent) !AgentId {
         var a = desc;
         a.id = self.next_id;
-        self.next_id += 1;
-        a.radius = @max(a.radius, 0.05);
-        a.max_speed = @max(a.max_speed, 0.01);
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        sanitizeAgent(&a);
         a.active = true;
-        try self.agents.append(self.gpa, a);
+        if (self.free_slots.pop()) |slot| {
+            self.agents.items[slot] = a;
+        } else {
+            try self.agents.append(self.gpa, a);
+        }
         return a.id;
     }
 
@@ -83,9 +109,11 @@ pub const CrowdManager = struct {
     }
 
     pub fn removeAgent(self: *CrowdManager, id: AgentId) bool {
-        for (self.agents.items) |*a| {
+        for (self.agents.items, 0..) |*a, idx| {
             if (a.id == id and a.active) {
                 a.active = false;
+                a.id = 0;
+                self.free_slots.append(self.gpa, @intCast(idx)) catch {};
                 return true;
             }
         }
@@ -108,6 +136,11 @@ pub const CrowdManager = struct {
 
         const inv_dt = 1.0 / dt_s;
 
+        // Sanitize all active agents upfront so one NaN/Inf agent cannot poison neighbors.
+        for (self.agents.items) |*agent| {
+            if (agent.active) sanitizeAgent(agent);
+        }
+
         for (self.agents.items, 0..) |*agent, i| {
             if (!agent.active) {
                 self.next_velocities.items[i] = math.Vec2.zero;
@@ -118,6 +151,8 @@ pub const CrowdManager = struct {
 
             // 1. Static segment obstacle avoidance constraints
             for (self.obstacles.items) |seg| {
+                if (!std.math.isFinite(seg.a.x) or !std.math.isFinite(seg.a.y) or
+                    !std.math.isFinite(seg.b.x) or !std.math.isFinite(seg.b.y)) continue;
                 const ab = seg.b.sub(seg.a);
                 const ab_len_sq = ab.lengthSq();
                 if (ab_len_sq < 1e-8) continue;
@@ -215,7 +250,7 @@ pub const CrowdManager = struct {
             if (fail_idx < self.lines_scratch.items.len) {
                 try self.linearProgram3(num_obst_lines, fail_idx, agent.max_speed, &new_vel);
             }
-            self.next_velocities.items[i] = new_vel;
+            self.next_velocities.items[i] = finiteVec2(new_vel);
         }
 
         // Apply integrated positions
@@ -329,3 +364,36 @@ pub const CrowdManager = struct {
         }
     }
 };
+
+test "CrowdManager reuses freed slots and isolates NaN agent state" {
+    var crowd = CrowdManager.init(std.testing.allocator);
+    defer crowd.deinit();
+
+    var stale_id: AgentId = 0;
+    for (0..200) |i| {
+        const id = try crowd.addAgent(.{ .position = math.Vec2.init(@floatFromInt(i), 0.0) });
+        if (i == 0) stale_id = id;
+        try std.testing.expect(crowd.removeAgent(id));
+    }
+    try std.testing.expectEqual(@as(usize, 1), crowd.agents.items.len);
+    try std.testing.expect(crowd.findAgentConst(stale_id) == null);
+
+    const bad = try crowd.addAgent(.{
+        .position = math.Vec2.init(0.0, 0.0),
+        .preferred_velocity = math.Vec2.init(std.math.nan(f32), std.math.inf(f32)),
+    });
+    const good = try crowd.addAgent(.{
+        .position = math.Vec2.init(1.0, 0.0),
+        .preferred_velocity = math.Vec2.init(-1.0, 0.0),
+    });
+    // Mutate after insertion to simulate corrupt runtime state.
+    crowd.findAgentMut(bad).?.position = math.Vec2.init(std.math.nan(f32), 0.0);
+    crowd.findAgentMut(bad).?.preferred_velocity = math.Vec2.init(0.0, std.math.nan(f32));
+
+    try crowd.step(1.0 / 60.0);
+    const ga = crowd.findAgentConst(good).?;
+    try std.testing.expect(std.math.isFinite(ga.position.x));
+    try std.testing.expect(std.math.isFinite(ga.position.y));
+    try std.testing.expect(std.math.isFinite(ga.velocity.x));
+    try std.testing.expect(std.math.isFinite(ga.velocity.y));
+}

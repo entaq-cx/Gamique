@@ -103,6 +103,7 @@ pub const PaintStyle = struct {
     shadow_spread: f32 = 0.0,
     shadow_offset: math.Vec2 = math.Vec2.zero,
     texture: rhi.TextureHandle = .invalid,
+    texture_size: math.Vec2 = math.Vec2.zero,
     uv_rect: [4]f32 = .{ 0, 0, 1, 1 },
     nine_slice: ?Edges = null,
     nearest_sampler: bool = false,

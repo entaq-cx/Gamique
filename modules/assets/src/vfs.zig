@@ -22,7 +22,8 @@ pub fn lz4Compress(gpa: Allocator, src: []const u8) ![]u8 {
     const min_match: usize = 4;
     const hash_bits: usize = 12;
     const hash_size: usize = 1 << hash_bits;
-    var table: [hash_size]i32 = @splat(-1);
+    const invalid_ref: usize = std.math.maxInt(usize);
+    var table: [hash_size]usize = @splat(invalid_ref);
 
     var anchor: usize = 0;
     var ip: usize = 0;
@@ -31,11 +32,10 @@ pub fn lz4Compress(gpa: Allocator, src: []const u8) ![]u8 {
     while (ip < limit) {
         const seq = std.mem.readInt(u32, src[ip..][0..4], .little);
         const h = (seq *% 2654435761) >> (32 - hash_bits);
-        const ref_i = table[h];
-        table[h] = @intCast(ip);
+        const ref = table[h];
+        table[h] = ip;
 
-        if (ref_i >= 0) {
-            const ref: usize = @intCast(ref_i);
+        if (ref != invalid_ref) {
             const dist = ip - ref;
             if (dist > 0 and dist <= 65535 and std.mem.eql(u8, src[ref .. ref + 4], src[ip .. ip + 4])) {
                 // Extend match
@@ -104,17 +104,18 @@ pub fn lz4Decompress(gpa: Allocator, src: []const u8, uncompressed_size: usize) 
                 if (ip >= src.len) return error.CorruptCompressedData;
                 const b = src[ip];
                 ip += 1;
-                lit_len += b;
+                lit_len = std.math.add(usize, lit_len, b) catch return error.CorruptCompressedData;
+                if (lit_len > out.len - op) return error.CorruptCompressedData;
                 if (b != 255) break;
             }
         }
-        if (ip + lit_len > src.len or op + lit_len > out.len) return error.CorruptCompressedData;
+        if (lit_len > src.len - ip or lit_len > out.len - op) return error.CorruptCompressedData;
         @memcpy(out[op .. op + lit_len], src[ip .. ip + lit_len]);
         ip += lit_len;
         op += lit_len;
 
         if (ip >= src.len) break;
-        if (ip + 2 > src.len) return error.CorruptCompressedData;
+        if (src.len - ip < 2) return error.CorruptCompressedData;
         const offset: usize = std.mem.readInt(u16, src[ip..][0..2], .little);
         ip += 2;
         if (offset == 0 or offset > op) return error.CorruptCompressedData;
@@ -125,11 +126,12 @@ pub fn lz4Decompress(gpa: Allocator, src: []const u8, uncompressed_size: usize) 
                 if (ip >= src.len) return error.CorruptCompressedData;
                 const b = src[ip];
                 ip += 1;
-                match_len += b;
+                match_len = std.math.add(usize, match_len, b) catch return error.CorruptCompressedData;
+                if (match_len > out.len - op) return error.CorruptCompressedData;
                 if (b != 255) break;
             }
         }
-        if (op + match_len > out.len) return error.CorruptCompressedData;
+        if (match_len > out.len - op) return error.CorruptCompressedData;
         const match_src = op - offset;
         for (0..match_len) |mi| {
             out[op + mi] = out[match_src + mi];
@@ -253,11 +255,12 @@ pub const PakWriter = struct {
         var cursor: u64 = @sizeOf(PakHeader);
         for (self.items.items) |*it| {
             it.entry.data_offset = cursor;
-            cursor += it.entry.compressed_size;
+            cursor = std.math.add(u64, cursor, it.entry.compressed_size) catch return error.InvalidPak;
         }
         const table_offset = cursor;
-        const table_bytes_len = self.items.items.len * @sizeOf(PakEntry);
-        const total_len: usize = @intCast(table_offset + table_bytes_len);
+        const table_bytes_len = std.math.mul(usize, self.items.items.len, @sizeOf(PakEntry)) catch return error.InvalidPak;
+        const total_u64 = std.math.add(u64, table_offset, @as(u64, table_bytes_len)) catch return error.InvalidPak;
+        const total_len: usize = std.math.cast(usize, total_u64) orelse return error.InvalidPak;
 
         const out = try gpa.alloc(u8, total_len);
         errdefer gpa.free(out);
@@ -308,9 +311,10 @@ pub const PakArchive = struct {
 
         const table_len = std.math.mul(usize, hdr.entry_count, @sizeOf(PakEntry)) catch return error.InvalidPak;
         const table_off = std.math.cast(usize, hdr.table_offset) orelse return error.InvalidPak;
-        if (table_off + table_len > bytes.len) return error.InvalidPak;
+        const table_end = std.math.add(usize, table_off, table_len) catch return error.InvalidPak;
+        if (table_end > bytes.len) return error.InvalidPak;
 
-        const table_slice = bytes[table_off .. table_off + table_len];
+        const table_slice = bytes[table_off..table_end];
         if (std.hash.XxHash64.hash(0, table_slice) != hdr.table_checksum) return error.CorruptPakChecksum;
 
         const entries = try gpa.alloc(PakEntry, hdr.entry_count);
@@ -362,17 +366,34 @@ pub const PakArchive = struct {
         return null;
     }
 
+    pub const default_max_entry_bytes: usize = 512 * 1024 * 1024;
+
     pub fn readFile(self: *const PakArchive, gpa: Allocator, virtual_path: []const u8) ![]u8 {
+        return self.readFileBounded(gpa, virtual_path, default_max_entry_bytes);
+    }
+
+    pub fn readFileBounded(self: *const PakArchive, gpa: Allocator, virtual_path: []const u8, max_bytes: usize) ![]u8 {
         const e = self.findEntry(virtual_path) orelse return error.FileNotFound;
         const src_all = self.backing_bytes orelse return error.FileNotFound;
         const off = std.math.cast(usize, e.data_offset) orelse return error.InvalidPak;
         const csz = std.math.cast(usize, e.compressed_size) orelse return error.InvalidPak;
         const usz = std.math.cast(usize, e.uncompressed_size) orelse return error.InvalidPak;
-        if (off + csz > src_all.len) return error.InvalidPak;
+        const data_end = std.math.add(usize, off, csz) catch return error.InvalidPak;
+        if (data_end > src_all.len) return error.InvalidPak;
 
-        const comp_slice = src_all[off .. off + csz];
-        const out = switch (@as(CompressionMethod, @enumFromInt(e.compression))) {
-            .none => try gpa.dupe(u8, comp_slice),
+        const method: CompressionMethod = switch (e.compression) {
+            @intFromEnum(CompressionMethod.none) => .none,
+            @intFromEnum(CompressionMethod.lz4) => .lz4,
+            else => return error.InvalidPak,
+        };
+        if (usz > max_bytes) return error.FileTooBig;
+
+        const comp_slice = src_all[off..data_end];
+        const out = switch (method) {
+            .none => blk: {
+                if (csz != usz) return error.InvalidPak;
+                break :blk try gpa.dupe(u8, comp_slice);
+            },
             .lz4 => try lz4Decompress(gpa, comp_slice, usz),
         };
         errdefer gpa.free(out);
@@ -488,10 +509,16 @@ pub const Vfs = struct {
                     return core.compat.readFileAlloc(self.io, gpa, host_path, max_bytes) catch continue;
                 },
                 .pak_owned => |*pak| {
-                    return pak.readFile(gpa, rel) catch continue;
+                    return pak.readFileBounded(gpa, rel, max_bytes) catch |err| switch (err) {
+                        error.FileNotFound => continue,
+                        else => return err,
+                    };
                 },
                 .pak_borrowed => |pak| {
-                    return pak.readFile(gpa, rel) catch continue;
+                    return pak.readFileBounded(gpa, rel, max_bytes) catch |err| switch (err) {
+                        error.FileNotFound => continue,
+                        else => return err,
+                    };
                 },
             }
         }
@@ -507,7 +534,10 @@ pub const Vfs = struct {
                 .directory => |dir| {
                     const host_path = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ dir, rel }) catch return false;
                     defer self.gpa.free(host_path);
-                    var f = std.Io.Dir.cwd().openFile(self.io, host_path, .{}) catch continue;
+                    var f = (if (std.fs.path.isAbsolute(host_path))
+                        std.Io.Dir.openFileAbsolute(self.io, host_path, .{})
+                    else
+                        std.Io.Dir.cwd().openFile(self.io, host_path, .{})) catch continue;
                     f.close(self.io);
                     return true;
                 },
@@ -520,5 +550,38 @@ pub const Vfs = struct {
             }
         }
         return false;
+    }
+
+    /// Resolves a virtual path to its backing loose host filesystem path if the
+    /// highest-priority matching mount is a directory containing that file.
+    /// Returns `null` when shadowed by a `.gpak` archive entry or missing.
+    pub fn resolveHostPathAlloc(self: *const Vfs, gpa: Allocator, virtual_path: []const u8) !?[]u8 {
+        var pbuf: [512]u8 = undefined;
+        const norm = normalizeVirtualPath(&pbuf, virtual_path);
+        for (self.mounts.items) |*m| {
+            const rel = stripMountPrefix(m.prefix, norm) orelse continue;
+            switch (m.kind) {
+                .directory => |dir| {
+                    const host_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, rel });
+                    errdefer gpa.free(host_path);
+                    var f = (if (std.fs.path.isAbsolute(host_path))
+                        std.Io.Dir.openFileAbsolute(self.io, host_path, .{})
+                    else
+                        std.Io.Dir.cwd().openFile(self.io, host_path, .{})) catch {
+                        gpa.free(host_path);
+                        continue;
+                    };
+                    f.close(self.io);
+                    return host_path;
+                },
+                .pak_owned => |*pak| {
+                    if (pak.findEntry(rel) != null) return null;
+                },
+                .pak_borrowed => |pak| {
+                    if (pak.findEntry(rel) != null) return null;
+                },
+            }
+        }
+        return null;
     }
 };

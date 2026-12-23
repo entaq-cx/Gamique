@@ -39,79 +39,243 @@ kernel void main0(constant type_ClusterUniform& ClusterUniform [[buffer(0)]], de
 {
     do
     {
-        uint _65 = ClusterUniform.cluster_dims_light_count.x * ClusterUniform.cluster_dims_light_count.y;
-        if (gl_GlobalInvocationID.x >= (_65 * ClusterUniform.cluster_dims_light_count.z))
+        uint _63 = ClusterUniform.cluster_dims_light_count.x * ClusterUniform.cluster_dims_light_count.y;
+        if (gl_GlobalInvocationID.x >= (_63 * ClusterUniform.cluster_dims_light_count.z))
         {
             break;
         }
-        uint _70 = gl_GlobalInvocationID.x % ClusterUniform.cluster_dims_light_count.x;
-        uint _72 = (gl_GlobalInvocationID.x / ClusterUniform.cluster_dims_light_count.x) % ClusterUniform.cluster_dims_light_count.y;
-        uint _73 = gl_GlobalInvocationID.x / _65;
-        float _76 = precise::max(ClusterUniform.screen_near_far.z, 0.001000000047497451305389404296875);
-        float _81 = precise::max(ClusterUniform.screen_near_far.w, _76 + 1.0) / _76;
-        float _83 = float(ClusterUniform.cluster_dims_light_count.z);
-        float _93 = float(ClusterUniform.cluster_dims_light_count.x);
-        float _99 = float(ClusterUniform.cluster_dims_light_count.y);
-        float _105 = ((float(_70) / _93) * 2.0) - 1.0;
-        float _107 = 1.0 - ((float(_72 + 1u) / _99) * 2.0);
-        float _109 = ((float(_70 + 1u) / _93) * 2.0) - 1.0;
-        float _111 = 1.0 - ((float(_72) / _99) * 2.0);
-        float4 _115 = ClusterUniform.inv_proj * float4(_105, _107, 0.0, 1.0);
-        float3 _120 = _115.xyz / float3(precise::max(_115.w, 9.9999999747524270787835121154785e-07));
-        float3 _126 = _120.xyz * (_76 / precise::max(-_120.z, 9.9999997473787516355514526367188e-06));
-        float4 _128 = ClusterUniform.inv_proj * float4(_109, _107, 0.0, 1.0);
-        float3 _133 = _128.xyz / float3(precise::max(_128.w, 9.9999999747524270787835121154785e-07));
-        float3 _139 = _133.xyz * (_76 / precise::max(-_133.z, 9.9999997473787516355514526367188e-06));
-        float4 _141 = ClusterUniform.inv_proj * float4(_105, _111, 0.0, 1.0);
-        float3 _146 = _141.xyz / float3(precise::max(_141.w, 9.9999999747524270787835121154785e-07));
-        float3 _152 = _146.xyz * (_76 / precise::max(-_146.z, 9.9999997473787516355514526367188e-06));
-        float4 _154 = ClusterUniform.inv_proj * float4(_109, _111, 0.0, 1.0);
-        float3 _159 = _154.xyz / float3(precise::max(_154.w, 9.9999999747524270787835121154785e-07));
-        float3 _165 = _159.xyz * (_76 / precise::max(-_159.z, 9.9999997473787516355514526367188e-06));
-        float _166 = -(_76 * powr(_81, float(_73) / _83));
-        float _168 = precise::min(_126.z, -9.9999997473787516355514526367188e-06);
-        float3 _170 = _126 * (_166 / _168);
-        float _172 = precise::min(_139.z, -9.9999997473787516355514526367188e-06);
-        float3 _174 = _139 * (_166 / _172);
-        float _176 = precise::min(_152.z, -9.9999997473787516355514526367188e-06);
-        float3 _178 = _152 * (_166 / _176);
-        float _180 = precise::min(_165.z, -9.9999997473787516355514526367188e-06);
-        float3 _182 = _165 * (_166 / _180);
-        float _183 = -(_76 * powr(_81, float(_73 + 1u) / _83));
-        float3 _185 = _126 * (_183 / _168);
-        float3 _187 = _139 * (_183 / _172);
-        float3 _189 = _152 * (_183 / _176);
-        float3 _191 = _165 * (_183 / _180);
-        float3 _198 = precise::min(precise::min(precise::min(_170, _174), precise::min(_178, _182)), precise::min(precise::min(_185, _187), precise::min(_189, _191)));
-        float3 _205 = precise::max(precise::max(precise::max(_170, _174), precise::max(_178, _182)), precise::max(precise::max(_185, _187), precise::max(_189, _191)));
-        uint _208 = gl_GlobalInvocationID.x * ClusterUniform.cluster_capacity.x;
-        uint _212;
-        _212 = 0u;
-        uint _213;
-        for (uint _215 = 0u; _215 < ClusterUniform.cluster_dims_light_count.w; _212 = _213, _215++)
+        uint _68 = gl_GlobalInvocationID.x % ClusterUniform.cluster_dims_light_count.x;
+        uint _70 = (gl_GlobalInvocationID.x / ClusterUniform.cluster_dims_light_count.x) % ClusterUniform.cluster_dims_light_count.y;
+        uint _71 = gl_GlobalInvocationID.x / _63;
+        float _74 = precise::max(ClusterUniform.screen_near_far.z, 0.001000000047497451305389404296875);
+        float _79 = precise::max(ClusterUniform.screen_near_far.w, _74 + 1.0) / _74;
+        float _81 = float(ClusterUniform.cluster_dims_light_count.z);
+        float _91 = float(ClusterUniform.cluster_dims_light_count.x);
+        float _97 = float(ClusterUniform.cluster_dims_light_count.y);
+        float _103 = ((float(_68) / _91) * 2.0) - 1.0;
+        float _105 = 1.0 - ((float(_70 + 1u) / _97) * 2.0);
+        float _107 = ((float(_68 + 1u) / _91) * 2.0) - 1.0;
+        float _109 = 1.0 - ((float(_70) / _97) * 2.0);
+        float4 _113 = ClusterUniform.inv_proj * float4(_103, _105, 0.0, 1.0);
+        float _114 = _113.w;
+        float _121;
+        if (abs(_114) > 9.9999999747524270787835121154785e-07)
         {
-            float3 _229 = (ClusterUniform.view_mat * float4(lights._m0[_215].pos_range.xyz, 1.0)).xyz;
-            float3 _232 = _229 - fast::clamp(_229, _198, _205);
-            if (dot(_232, _232) <= (lights._m0[_215].pos_range.w * lights._m0[_215].pos_range.w))
+            _121 = 1.0 / _114;
+        }
+        else
+        {
+            _121 = 1.0;
+        }
+        float3 _123 = _113.xyz * _121;
+        float4 _125 = ClusterUniform.inv_proj * float4(_103, _105, 1.0, 1.0);
+        float _126 = _125.w;
+        float _133;
+        if (abs(_126) > 9.9999999747524270787835121154785e-07)
+        {
+            _133 = 1.0 / _126;
+        }
+        else
+        {
+            _133 = 1.0;
+        }
+        float3 _135 = _125.xyz * _133;
+        float4 _137 = ClusterUniform.inv_proj * float4(_107, _105, 0.0, 1.0);
+        float _138 = _137.w;
+        float _145;
+        if (abs(_138) > 9.9999999747524270787835121154785e-07)
+        {
+            _145 = 1.0 / _138;
+        }
+        else
+        {
+            _145 = 1.0;
+        }
+        float3 _147 = _137.xyz * _145;
+        float4 _149 = ClusterUniform.inv_proj * float4(_107, _105, 1.0, 1.0);
+        float _150 = _149.w;
+        float _157;
+        if (abs(_150) > 9.9999999747524270787835121154785e-07)
+        {
+            _157 = 1.0 / _150;
+        }
+        else
+        {
+            _157 = 1.0;
+        }
+        float3 _159 = _149.xyz * _157;
+        float4 _161 = ClusterUniform.inv_proj * float4(_103, _109, 0.0, 1.0);
+        float _162 = _161.w;
+        float _169;
+        if (abs(_162) > 9.9999999747524270787835121154785e-07)
+        {
+            _169 = 1.0 / _162;
+        }
+        else
+        {
+            _169 = 1.0;
+        }
+        float3 _171 = _161.xyz * _169;
+        float4 _173 = ClusterUniform.inv_proj * float4(_103, _109, 1.0, 1.0);
+        float _174 = _173.w;
+        float _181;
+        if (abs(_174) > 9.9999999747524270787835121154785e-07)
+        {
+            _181 = 1.0 / _174;
+        }
+        else
+        {
+            _181 = 1.0;
+        }
+        float3 _183 = _173.xyz * _181;
+        float4 _185 = ClusterUniform.inv_proj * float4(_107, _109, 0.0, 1.0);
+        float _186 = _185.w;
+        float _193;
+        if (abs(_186) > 9.9999999747524270787835121154785e-07)
+        {
+            _193 = 1.0 / _186;
+        }
+        else
+        {
+            _193 = 1.0;
+        }
+        float3 _195 = _185.xyz * _193;
+        float4 _197 = ClusterUniform.inv_proj * float4(_107, _109, 1.0, 1.0);
+        float _198 = _197.w;
+        float _205;
+        if (abs(_198) > 9.9999999747524270787835121154785e-07)
+        {
+            _205 = 1.0 / _198;
+        }
+        else
+        {
+            _205 = 1.0;
+        }
+        float3 _207 = _197.xyz * _205;
+        float _208 = -(_74 * powr(_79, float(_71) / _81));
+        float _210 = _123.z;
+        float _211 = _135.z - _210;
+        bool _213 = abs(_211) > 9.9999997473787516355514526367188e-06;
+        float _219;
+        if (_213)
+        {
+            _219 = (_208 - _210) / _211;
+        }
+        else
+        {
+            _219 = 0.0;
+        }
+        float3 _221 = mix(_123, _135, float3(_219));
+        float _223 = _147.z;
+        float _224 = _159.z - _223;
+        bool _226 = abs(_224) > 9.9999997473787516355514526367188e-06;
+        float _232;
+        if (_226)
+        {
+            _232 = (_208 - _223) / _224;
+        }
+        else
+        {
+            _232 = 0.0;
+        }
+        float3 _234 = mix(_147, _159, float3(_232));
+        float _236 = _171.z;
+        float _237 = _183.z - _236;
+        bool _239 = abs(_237) > 9.9999997473787516355514526367188e-06;
+        float _245;
+        if (_239)
+        {
+            _245 = (_208 - _236) / _237;
+        }
+        else
+        {
+            _245 = 0.0;
+        }
+        float3 _247 = mix(_171, _183, float3(_245));
+        float _249 = _195.z;
+        float _250 = _207.z - _249;
+        bool _252 = abs(_250) > 9.9999997473787516355514526367188e-06;
+        float _258;
+        if (_252)
+        {
+            _258 = (_208 - _249) / _250;
+        }
+        else
+        {
+            _258 = 0.0;
+        }
+        float3 _260 = mix(_195, _207, float3(_258));
+        float _261 = -(_74 * powr(_79, float(_71 + 1u) / _81));
+        float _267;
+        if (_213)
+        {
+            _267 = (_261 - _210) / _211;
+        }
+        else
+        {
+            _267 = 0.0;
+        }
+        float3 _269 = mix(_123, _135, float3(_267));
+        float _275;
+        if (_226)
+        {
+            _275 = (_261 - _223) / _224;
+        }
+        else
+        {
+            _275 = 0.0;
+        }
+        float3 _277 = mix(_147, _159, float3(_275));
+        float _283;
+        if (_239)
+        {
+            _283 = (_261 - _236) / _237;
+        }
+        else
+        {
+            _283 = 0.0;
+        }
+        float3 _285 = mix(_171, _183, float3(_283));
+        float _291;
+        if (_252)
+        {
+            _291 = (_261 - _249) / _250;
+        }
+        else
+        {
+            _291 = 0.0;
+        }
+        float3 _293 = mix(_195, _207, float3(_291));
+        float3 _300 = precise::min(precise::min(precise::min(_221, _234), precise::min(_247, _260)), precise::min(precise::min(_269, _277), precise::min(_285, _293)));
+        float3 _307 = precise::max(precise::max(precise::max(_221, _234), precise::max(_247, _260)), precise::max(precise::max(_269, _277), precise::max(_285, _293)));
+        uint _310 = gl_GlobalInvocationID.x * ClusterUniform.cluster_capacity.x;
+        uint _314;
+        _314 = 0u;
+        uint _315;
+        for (uint _317 = 0u; _317 < ClusterUniform.cluster_dims_light_count.w; _314 = _315, _317++)
+        {
+            float3 _331 = (ClusterUniform.view_mat * float4(lights._m0[_317].pos_range.xyz, 1.0)).xyz;
+            float3 _334 = _331 - fast::clamp(_331, _300, _307);
+            if (dot(_334, _334) <= (lights._m0[_317].pos_range.w * lights._m0[_317].pos_range.w))
             {
-                uint _244;
-                if (_212 < ClusterUniform.cluster_capacity.x)
+                uint _346;
+                if (_314 < ClusterUniform.cluster_capacity.x)
                 {
-                    cluster_indices._m0[_208 + _212] = _215;
-                    _244 = _212 + 1u;
+                    cluster_indices._m0[_310 + _314] = _317;
+                    _346 = _314 + 1u;
                 }
                 else
                 {
-                    _244 = _212;
+                    _346 = _314;
                 }
-                _213 = _244;
+                _315 = _346;
             }
             else
             {
-                _213 = _212;
+                _315 = _314;
             }
         }
-        cluster_grid._m0[gl_GlobalInvocationID.x] = uint2(_208, _212);
+        cluster_grid._m0[gl_GlobalInvocationID.x] = uint2(_310, _314);
         break;
     } while(false);
 }

@@ -33,7 +33,7 @@ pub const HotReloadHook = struct {
 
 pub const WatchedEntry = struct {
     id: AssetId,
-    path: []const u8,
+    path: []u8,
     last_mtime: i96,
 };
 
@@ -43,27 +43,33 @@ pub const AssetWatcher = struct {
     accum_s: f64 = 0.0,
 
     pub fn deinit(self: *AssetWatcher, gpa: Allocator) void {
+        for (self.entries.items) |e| gpa.free(e.path);
         self.entries.deinit(gpa);
     }
 
     pub fn watch(self: *AssetWatcher, gpa: Allocator, io: core.Io, id: AssetId, path: []const u8) !void {
+        const owned_path = try gpa.dupe(u8, path);
+        errdefer gpa.free(owned_path);
+
         for (self.entries.items) |*e| {
             if (e.id.eql(id)) {
-                e.path = path;
-                e.last_mtime = core.compat.fileMtimeNs(io, path) catch 0;
+                gpa.free(e.path);
+                e.path = owned_path;
+                e.last_mtime = core.compat.fileMtimeNs(io, owned_path) catch 0;
                 return;
             }
         }
         try self.entries.append(gpa, .{
             .id = id,
-            .path = path,
-            .last_mtime = core.compat.fileMtimeNs(io, path) catch 0,
+            .path = owned_path,
+            .last_mtime = core.compat.fileMtimeNs(io, owned_path) catch 0,
         });
     }
 
-    pub fn unwatch(self: *AssetWatcher, id: AssetId) void {
+    pub fn unwatch(self: *AssetWatcher, gpa: Allocator, id: AssetId) void {
         for (self.entries.items, 0..) |e, i| {
             if (e.id.eql(id)) {
+                gpa.free(e.path);
                 _ = self.entries.orderedRemove(i);
                 return;
             }

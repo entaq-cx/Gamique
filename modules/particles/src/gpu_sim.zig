@@ -22,6 +22,8 @@ pub const FrameParams = struct {
     depth_texture: rhi.TextureHandle = .invalid,
 };
 
+const zero_init_chunk: [16384]u8 = @splat(0);
+
 pub const GpuParticleEmitter = struct {
     config: types.EmitterConfig,
     max_particles: u32,
@@ -115,8 +117,9 @@ pub const GpuParticleEmitter = struct {
             .label = "particles.fallback_depth",
         });
 
+        const particles_bytes = std.math.mul(u32, cap, @sizeOf(types.GpuParticle)) catch return error.InvalidParticleCapacity;
         self.particles_buf = try device.createBuffer(.{
-            .size = cap * @sizeOf(types.GpuParticle),
+            .size = particles_bytes,
             .usage = .{
                 .graphics_storage_read = true,
                 .compute_storage_read = true,
@@ -216,7 +219,7 @@ pub const GpuParticleEmitter = struct {
             .view_mat = params.view_mat,
             .cam_right_mode = .{ params.cam_right.x, params.cam_right.y, params.cam_right.z, @bitCast(@intFromEnum(cfg.render_mode)) },
             .cam_up_stretch = .{ params.cam_up.x, params.cam_up.y, params.cam_up.z, cfg.stretch_factor },
-            .flipbook_dims = .{ @max(cfg.flipbook.cols, 1), @max(cfg.flipbook.rows, 1), @max(cfg.flipbook.total_frames, 1), 0 },
+            .flipbook_dims = .{ @max(cfg.flipbook.cols, 1), @max(cfg.flipbook.rows, 1), @max(cfg.flipbook.total_frames, 1), @bitCast(cfg.flipbook.speed) },
         };
         const sw: f32 = @floatFromInt(@max(params.screen_w, 1));
         const sh: f32 = @floatFromInt(@max(params.screen_h, 1));
@@ -296,6 +299,13 @@ pub const GpuParticleEmitter = struct {
             try copy_pass.uploadTexture(self.fallback_depth_tex, .{ .width = 1, .height = 1 }, std.mem.sliceAsBytes(&far_d));
             const zero_cursor = [_]u32{ 0, 0, 0, 0 };
             try copy_pass.uploadBuffer(self.emit_cursor_buf, 0, std.mem.sliceAsBytes(&zero_cursor));
+            const total_particle_bytes: u32 = self.max_particles * @sizeOf(types.GpuParticle);
+            var off: u32 = 0;
+            while (off < total_particle_bytes) {
+                const n: u32 = @min(@as(u32, @intCast(zero_init_chunk.len)), total_particle_bytes - off);
+                try copy_pass.uploadBuffer(self.particles_buf, off, zero_init_chunk[0..n]);
+                off += n;
+            }
             self.buffers_initialized = true;
         }
         if (self.lut_dirty) {

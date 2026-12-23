@@ -52,9 +52,10 @@ pub fn main(init: std.process.Init) !void {
         defer pose.deinit();
         var notifies: std.ArrayList(gq.anim.AnimNotify) = .empty;
         defer notifies.deinit(gpa);
-        _ = try inst.update(&sk_scene, 0.3, &pose, &notifies);
+        _ = try inst.update(gpa, &sk_scene, 0.5, &pose, &notifies);
+        _ = try inst.update(gpa, &sk_scene, 0.5, &pose, &notifies);
         inst.setTrigger("jump");
-        _ = try inst.update(&sk_scene, 0.05, &pose, &notifies);
+        _ = try inst.update(gpa, &sk_scene, 0.05, &pose, &notifies);
 
         var sp_anim = gq.anim.SpriteAnimator.init(gpa);
         defer sp_anim.deinit();
@@ -63,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
         try run_clip.addFrame(gpa, .{ .region_id = 1, .duration_s = 0.12 });
         _ = try sp_anim.addClip(run_clip);
         _ = sp_anim.play("run", true);
-        try sp_anim.update(0.1, null);
+        try sp_anim.update(gpa, 0.1, null);
 
         // 2. Particles & Ribbons
         var js = try gq.core.JobSystem.init(gpa, io, .{ .worker_count = 2 });
@@ -86,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
         defer r_verts.deinit(gpa);
         var r_indices: std.ArrayList(u32) = .empty;
         defer r_indices.deinit(gpa);
-        try trail.buildMesh(gq.Vec3.init(1, 1, 5), &r_verts, &r_indices);
+        try trail.buildMesh(gpa, gq.Vec3.init(1, 1, 5), &r_verts, &r_indices);
 
         // 3. Navigation (2D Grid A*/JPS/FlowField + 3D NavMesh + ORCA Crowd)
         var tm = try gq.render2d.Tilemap.init(gpa, .{ .width_tiles = 24, .height_tiles = 24, .tile_size = 16.0 });
@@ -173,6 +174,16 @@ pub fn main(init: std.process.Init) !void {
                 tps.current_arm_length,
             },
         );
+
+        if (notifies.items.len < 1 or !std.mem.eql(u8, notifies.items[0].name, "footstep")) return error.ExpectedAnimNotify;
+        if (alive == 0) return error.ExpectedAliveParticles;
+        if (r_verts.items.len < 6 or r_indices.items.len < 6) return error.ExpectedRibbonMesh;
+        if (!found_2d or path_j.items.len < 2) return error.ExpectedJpsPath;
+        if (!found_3d or path_3d.items.len != 2) return error.ExpectedMinimalFlatNavPath;
+        if (!std.mem.eql(u8, loaded_txt, payload)) return error.VfsPayloadMismatch;
+        if (flac_clip.frame_count != tone.frame_count) return error.FlacFrameCountMismatch;
+        if (ogg_clip.frame_count == 0) return error.ExpectedOggFrames;
+        if (tps.current_arm_length <= 0.0) return error.InvalidTpsArmLength;
     }
 
     const snap = tracker.snapshot();

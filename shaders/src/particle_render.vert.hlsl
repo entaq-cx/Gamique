@@ -4,7 +4,7 @@ struct GpuParticle {
     float4 pos_age;
     float4 vel_life;
     float4 color;
-    float4 size_rot_aux; // x = size, y = rotation, z = angular_vel, w = flipbook_frame
+    float4 size_rot_aux; // x = size, y = rotation, z = angular_vel, w = initial_size_scale
 };
 
 StructuredBuffer<GpuParticle> particles : register(t0, space0);
@@ -15,7 +15,7 @@ cbuffer ParticleRenderVertUniform : register(b0, space1) {
     column_major float4x4 view_mat;
     float4 cam_right_mode; // xyz = camera right, w = asfloat(render_mode: 0=billboard3d, 1=stretched3d, 2=quad2d)
     float4 cam_up_stretch; // xyz = camera up, w = stretch_factor
-    uint4  flipbook_dims;  // x = cols, y = rows, z = total_frames, w = reserved
+    uint4  flipbook_dims;  // x = cols, y = rows, z = total_frames, w = asuint(flipbook_speed)
 };
 
 struct VSOutput {
@@ -79,11 +79,13 @@ VSOutput main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
         world_pos += cam_right_mode.xyz * (r_corner.x * size) + cam_up_stretch.xyz * (r_corner.y * size);
     }
 
-    // Flipbook UV sub-rect
+    // Flipbook UV sub-rect computed from normalized age and flipbook speed
     uint cols = max(flipbook_dims.x, 1u);
     uint rows = max(flipbook_dims.y, 1u);
     uint total = max(flipbook_dims.z, 1u);
-    uint frame = min((uint)max(p.size_rot_aux.w, 0.0), total - 1u);
+    float flip_speed = asfloat(flipbook_dims.w);
+    float t_norm = saturate(p.pos_age.w / max(p.vel_life.w, 1e-6));
+    uint frame = (total > 1u) ? min((uint)floor(saturate(t_norm * flip_speed) * float(total)), total - 1u) : 0u;
     uint fx = frame % cols;
     uint fy = frame / cols;
     float2 cell = float2(1.0 / float(cols), 1.0 / float(rows));

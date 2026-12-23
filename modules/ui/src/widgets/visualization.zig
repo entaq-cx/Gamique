@@ -146,6 +146,10 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
     var changed = false;
     const inter = ui.router.interactionFor(id, rect, .{ .clickable = true, .draggable = true });
 
+    if (!ui.router.mouse_down_left or ui.router.active_id != id) {
+        state.active_handle = -1;
+    }
+
     if (rect.w > 8.0 and rect.h > 8.0) {
         const pts = [4]*math.Vec2{ &state.p0, &state.c1, &state.c2, &state.p3 };
         if (ui.router.mouse_pressed_left and inter.hovered) {
@@ -163,9 +167,6 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
                 }
             }
             state.active_handle = best_idx;
-        }
-        if (ui.router.mouse_released_left) {
-            state.active_handle = -1;
         }
         if (state.active_handle >= 0 and ui.router.mouse_down_left) {
             const idx: usize = @intCast(state.active_handle);
@@ -242,14 +243,69 @@ pub fn gradientEditor(ui: *UiContext, raw_label: []const u8, stops: []GradientSt
         .layout = .{ .width = .{ .grow = .{ .min = 160.0 } }, .height = .{ .fixed = height } },
         .paint = .{
             .bg_color = if (stops.len > 0) stops[0].color else math.Color.black,
-            .bg_color_end = if (stops.len > 1) stops[stops.len - 1].color else math.Color.white,
+            .bg_color_end = if (stops.len == 1) stops[0].color else math.Color.white,
             .gradient_angle_rad = std.math.pi * 0.5,
             .border_color = t.border_strong,
             .border_width = t.border_width,
             .corner_radius = style_mod.radiiUniform(t.corner_sm),
         },
-        .flags = .{ .clickable = true, .draggable = true, .draw_background = true, .draw_border = true },
+        .flags = .{ .clickable = true, .draggable = true, .draw_background = stops.len < 2, .draw_border = true, .clip_children = true },
     });
+
+    // Multi-stop gradient segments sorted by stop position `t`
+    if (stops.len >= 2) {
+        const max_sorted = 64;
+        var order_buf: [max_sorted]usize = undefined;
+        const n = @min(stops.len, max_sorted);
+        for (0..n) |i| order_buf[i] = i;
+        var i: usize = 1;
+        while (i < n) : (i += 1) {
+            const key = order_buf[i];
+            var j = i;
+            while (j > 0 and stops[order_buf[j - 1]].t > stops[key].t) : (j -= 1) {
+                order_buf[j] = order_buf[j - 1];
+            }
+            order_buf[j] = key;
+        }
+        const first = stops[order_buf[0]];
+        const ft = std.math.clamp(first.t, 0.0, 1.0);
+        if (ft > 1e-4) {
+            try ui.addOverlayRect(.{
+                .box_idx = box_idx,
+                .z_layer = style_mod.ZLayer.base,
+                .rect_rel = math.Rect.init(0.0, 0.0, ft, height),
+                .color = first.color,
+                .normalized_x = true,
+            });
+        }
+        for (0..n - 1) |si| {
+            const a = stops[order_buf[si]];
+            const b = stops[order_buf[si + 1]];
+            const ta = std.math.clamp(a.t, 0.0, 1.0);
+            const tb = std.math.clamp(b.t, ta, 1.0);
+            if (tb - ta <= 1e-4) continue;
+            try ui.addOverlayRect(.{
+                .box_idx = box_idx,
+                .z_layer = style_mod.ZLayer.base,
+                .rect_rel = math.Rect.init(ta, 0.0, tb - ta, height),
+                .color = a.color,
+                .color_end = b.color,
+                .gradient_angle_rad = std.math.pi * 0.5,
+                .normalized_x = true,
+            });
+        }
+        const last = stops[order_buf[n - 1]];
+        const lt = std.math.clamp(last.t, 0.0, 1.0);
+        if (1.0 - lt > 1e-4) {
+            try ui.addOverlayRect(.{
+                .box_idx = box_idx,
+                .z_layer = style_mod.ZLayer.base,
+                .rect_rel = math.Rect.init(lt, 0.0, 1.0 - lt, height),
+                .color = last.color,
+                .normalized_x = true,
+            });
+        }
+    }
 
     var changed = false;
     const rect = st.last_rect;

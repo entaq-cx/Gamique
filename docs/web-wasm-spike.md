@@ -9,7 +9,7 @@ This document records the Milestone `0.6.0` exploratory spike for running Gamiqu
    - `JobSystem.initSingleThreaded(gpa)` runs `parallelFor` and `World.parallelForEach1/2/3` synchronously on the single browser thread without spawning pthreads.
    - Verified artifact: `zig-out/bin/gamique_wasm_spike.wasm` paired with `examples/wasm_spike/index.html`.
 2. **Emscripten (`wasm32-emscripten`) + `WebGpuDevice` (`-Drhi=webgpu`)**
-   - `modules/rhi/src/webgpu_c_api.zig` and `modules/rhi/src/backend_webgpu.zig` provide a hand-curated zero-`@cImport` WebGPU C-ABI backend (`WebGpuDevice`) matching `Sdl3Device` / `NullDevice` API parity.
+   - `modules/rhi/src/webgpu_c_api.zig` and `modules/rhi/src/backend_webgpu.zig` provide a hand-curated zero-`@cImport` WebGPU C-ABI exploratory stub (`WebGpuDevice`) matching `Sdl3Device` / `NullDevice` compile and descriptor/handle validation parity (live `wgpu` adapter/device/queue creation and bind-group execution remain prerequisites listed in Section 3).
    - `modules/platform/src/web.zig` provides `WebWindow` (HTML5 canvas surface + DPR scaling) and `MainLoopRunner(State)` adapting Gamique's user-owned frame loop onto `emscripten_set_main_loop_arg`.
    - `modules/rhi/src/types.zig` adds `ShaderFormat.wgsl`, `ShaderFormatMask.wgsl`, and `ShaderDesc.wgsl` / `ComputePipelineDesc.wgsl`.
    - Verified in CI via `check_webgpu_backend` compile check inside `zig build test`.
@@ -19,7 +19,7 @@ This document records the Milestone `0.6.0` exploratory spike for running Gamiqu
 - `gamique_core` (`FrameArena`, `TrackingAllocator`, `AllocatorRegistry`, `HandlePool`, `Profiler`, `FrameHistory`, `JobSystem` single-threaded path) compiles cleanly on `wasm32-freestanding`.
 - `gamique_math` (SIMD `Vec2/3/4`, `Quat`, `Mat4`, `Aabb`, `Color`) compiles cleanly on `wasm32-freestanding`.
 - `gamique_ecs` (`World`, `ComponentStore`, `View2/3`, `parallelForEach1/2/3`) compiles cleanly on `wasm32-freestanding`.
-- `WebGpuDevice` + `WebWindow` compile cleanly against `gamique_rhi` and `gamique_platform` under `-Drhi=webgpu`.
+- `WebGpuDevice` + `WebWindow` compile cleanly against `gamique_rhi` and `gamique_platform` under `-Drhi=webgpu`, and `WebGpuDevice` descriptor/handle/pass validation contracts are exercised via `test_webgpu_bridge`.
 
 ## 3. Prerequisites to Promote Web/WASM to Tier-1 Support
 

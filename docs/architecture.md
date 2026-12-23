@@ -19,7 +19,7 @@ Layer 0 (Pure Zig, Zero External Dependencies):
   gamique_core
   gamique_math
   gamique_ecs (optional) ──> core
-  gamique_reflect ──> core, math
+  gamique_reflect ──> math
 
 Layer 1 (Platform & Swappable Hardware Abstraction):
   gamique_sdl3 (hand-curated extern "c" SDL 3.4+ ABI) ──> core
@@ -38,10 +38,10 @@ Layer 2 (Unified Rendering & Gameplay Subsystems):
   gamique_physics2d   ──> core, math (+ static Box2D v3.2.0 C17 or pure-Zig builtin)
   gamique_physics3d   ──> core, math (+ static Jolt Physics v5.7.0 C++17 or pure-Zig builtin)
   gamique_input ──> core, math, platform
-  gamique_scene ──> core, math, ecs, reflect, assets, render2d, render3d, audio, physics2d, physics3d
+  gamique_scene ──> core, math, ecs, reflect, render2d, render3d, audio, physics2d, physics3d
   gamique_ui ──> core, math, platform, rhi, render2d
   gamique_anim        ──> core, math, reflect, render2d, render3d
-  gamique_particles   ──> core, math, rhi, graph, platform
+  gamique_particles   ──> core, math, rhi, graph, platform (tests)
   gamique_nav         ──> core, math, render2d, render3d
 
 Layer 3 (Optional Ergonomic Facade):

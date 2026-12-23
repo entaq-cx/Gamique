@@ -136,6 +136,7 @@ pub const FieldDesc = struct {
     optional_ops: ?*const OptionalOps = null,
     fixed_string_cap: usize = 0,
     enum_variants: []const EnumVariantDesc = &.{},
+    enum_is_exhaustive: bool = true,
     default_bytes: ?[]const u8 = null,
 };
 
@@ -149,6 +150,7 @@ pub const TypeDesc = struct {
     kind: FieldKind,
     fields: []const FieldDesc = &.{},
     enum_variants: []const EnumVariantDesc = &.{},
+    enum_is_exhaustive: bool = true,
     default_fn: *const fn ([*]u8) void,
     copy_fn: *const fn ([*]u8, [*]const u8) void,
     eql_fn: *const fn ([*]const u8, [*]const u8) bool,
@@ -315,6 +317,7 @@ fn describeValueField(
             desc.is_signed = ti.signedness == .signed;
             desc.int_bits = ti.bits;
             desc.enum_variants = enumVariants(F);
+            desc.enum_is_exhaustive = ei.mode == .exhaustive;
         },
         .array => |ai| {
             desc.array_len = ai.len;
@@ -556,6 +559,7 @@ pub fn describeType(comptime T: type) TypeDesc {
     } else &.{};
 
     const enum_slice: []const EnumVariantDesc = if (info == .@"enum") enumVariants(T) else &.{};
+    const enum_exhaustive: bool = if (info == .@"enum") info.@"enum".mode == .exhaustive else true;
 
     const Thunks = struct {
         fn defaultFn(dst: [*]u8) void {
@@ -588,6 +592,7 @@ pub fn describeType(comptime T: type) TypeDesc {
         .kind = kind,
         .fields = fields_slice,
         .enum_variants = enum_slice,
+        .enum_is_exhaustive = enum_exhaustive,
         .default_fn = Thunks.defaultFn,
         .copy_fn = Thunks.copyFn,
         .eql_fn = Thunks.eqlFn,

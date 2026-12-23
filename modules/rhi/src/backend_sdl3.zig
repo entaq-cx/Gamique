@@ -212,8 +212,8 @@ pub const CopyPass = struct {
         const dst_info: c.GPUTextureTransferInfo = .{
             .transfer_buffer = tb,
             .offset = 0,
-            .pixels_per_row = region.width,
-            .rows_per_layer = region.height,
+            .pixels_per_row = if (entry.format.isCompressed()) 0 else region.width,
+            .rows_per_layer = if (entry.format.isCompressed()) 0 else region.height,
         };
         c.SDL_DownloadFromGPUTexture(self.raw, &src_region, &dst_info);
 

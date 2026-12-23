@@ -383,6 +383,10 @@ pub const InputState = struct {
         for (&self.gamepads) |*gp| gp.clear();
         self.mouse_dx = 0.0;
         self.mouse_dy = 0.0;
+        if (self.text_editing != null) {
+            self.text_editing = null;
+            self.text_editing_updated = true;
+        }
     }
 
     pub fn onMouseButton(self: *InputState, button: u8, down: bool) void {
@@ -523,4 +527,11 @@ test "InputState tracks UTF-8 text input, IME editing, drop events, and gamepads
 
     input.onGamepadDisconnected(42);
     try std.testing.expectEqual(@as(usize, 0), input.connectedGamepadCount());
+
+    input.onTextEditing("preedit", 0, 7);
+    input.beginFrame();
+    try std.testing.expect(!input.text_editing_updated);
+    input.onFocusLost();
+    try std.testing.expect(input.text_editing == null);
+    try std.testing.expect(input.text_editing_updated);
 }

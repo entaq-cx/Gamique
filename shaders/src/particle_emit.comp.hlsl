@@ -85,14 +85,19 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             counts_seed.w != 0u ? 0.0 : randRange(rng, -ext.z, ext.z)
         );
     } else if (shape == 4u) {
-        // Cone around +Y
+        // Cone oriented along normalized base_direction
         float cone_a = max(shape_extents_angle.w, 0.001);
         float cos_max = cos(cone_a);
         float cos_t = lerp(cos_max, 1.0, rand01(rng));
         float sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
         float phi = randRange(rng, 0.0, 6.2831853);
-        dir = float3(sin_t * cos(phi), cos_t, sin_t * sin(phi));
-        offset = float3(sin_t * cos(phi) * ext.x, 0.0, sin_t * sin(phi) * ext.x);
+        float3 axis = dir;
+        float3 up_ref = (abs(axis.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 right = normalize(cross(up_ref, axis));
+        float3 fwd = cross(axis, right);
+        float3 radial = right * cos(phi) + fwd * sin(phi);
+        dir = normalize(axis * cos_t + radial * sin_t);
+        offset = radial * (sin_t * ext.x);
     } else if (shape == 5u) {
         // Circle 2D
         float a = randRange(rng, 0.0, 6.2831853);
@@ -116,10 +121,18 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     float rot = randRange(rng, rot_speed_extra.x, max(rot_speed_extra.y, rot_speed_extra.x));
     float ang_vel = randRange(rng, -abs(rot_speed_extra.z), abs(rot_speed_extra.z));
 
+    float3 spawn_pos = emitter_pos_shape.xyz + offset;
+    float3 spawn_vel = dir * speed;
+    if (counts_seed.w != 0u) {
+        spawn_pos.z = 0.0;
+        spawn_vel.z = 0.0;
+    }
+
     GpuParticle p;
-    p.pos_age = float4(emitter_pos_shape.xyz + offset, 0.0);
-    p.vel_life = float4(dir * speed, life);
+    p.pos_age = float4(spawn_pos, 0.0);
+    p.vel_life = float4(spawn_vel, life);
     p.color = spawn_color;
-    p.size_rot_aux = float4(size, rot, ang_vel, 0.0);
+    // size_rot_aux.w stores per-particle initial size scale so sim preserves size_min..size_max variance
+    p.size_rot_aux = float4(size, rot, ang_vel, size);
     particles[slot] = p;
 }

@@ -493,6 +493,10 @@ const ClaimedWindowSlot = struct {
     depth_height: u32 = 0,
 };
 
+/// Exploratory WebGPU RHI backend stub providing descriptor mapping, handle pools,
+/// and state validation parity. Native/WASM `wgpu` adapter/device/queue acquisition
+/// and pipeline object creation are not yet wired up, so `handle` fields remain `null`
+/// and bind/push operations are no-ops until full runtime binding lands.
 pub const WebGpuDevice = struct {
     gpa: Allocator,
     instance: ?wgpu.WGPUInstance = null,
@@ -812,6 +816,11 @@ pub const WebGpuDevice = struct {
         if (!self.shaders.isValid(desc.vertex_shader) or !self.shaders.isValid(desc.fragment_shader)) {
             return types.Error.InvalidHandle;
         }
+        if (desc.vertex_buffers.len > types.max_vertex_buffers or desc.vertex_attributes.len > types.max_vertex_attributes) {
+            return types.Error.ResourceCreationFailed;
+        }
+        var color_targets_buf: [types.max_color_targets]types.ColorTargetDesc = undefined;
+        _ = try types.resolvePipelineColorTargets(desc, &color_targets_buf);
         return self.pipelines.insert(self.gpa, .{
             .handle = null,
             .topology = desc.topology,
@@ -955,6 +964,15 @@ pub const WebGpuDevice = struct {
     }
 
     pub fn beginComputePass(self: *WebGpuDevice, cmd: *CommandBuffer, desc: types.ComputePassDesc) types.Error!ComputePass {
+        if (desc.storage_textures.len > 8 or desc.storage_buffers.len > 8) {
+            return types.Error.PassFailed;
+        }
+        for (desc.storage_textures) |st| {
+            if (!self.textures.isValid(st.texture)) return types.Error.InvalidHandle;
+        }
+        for (desc.storage_buffers) |sb| {
+            if (!self.buffers.isValid(sb.buffer)) return types.Error.InvalidHandle;
+        }
         self.counters.compute_passes += 1;
         const enc: ?wgpu.WGPUComputePassEncoder = if (cmd.encoder) |ce| blk: {
             const cp_desc: wgpu.WGPUComputePassDescriptor = .{
@@ -968,7 +986,9 @@ pub const WebGpuDevice = struct {
         };
     }
 
-    pub fn generateMipmaps(_: *WebGpuDevice, _: *CommandBuffer, _: types.TextureHandle) types.Error!void {}
+    pub fn generateMipmaps(self: *WebGpuDevice, _: *CommandBuffer, handle: types.TextureHandle) types.Error!void {
+        _ = self.textures.getConst(handle) orelse return types.Error.InvalidHandle;
+    }
 
     pub fn pushDebugGroup(_: *WebGpuDevice, cmd: *CommandBuffer, name: [:0]const u8) void {
         if (cmd.encoder) |ce| {

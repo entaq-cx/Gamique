@@ -212,14 +212,19 @@ pub const BuiltinWorld = struct {
     // -----------------------------------------------------------------------
 
     pub fn createCharacter(self: *BuiltinWorld, desc: types.CharacterDesc) !types.CharacterHandle {
+        const half_h = if (std.math.isFinite(desc.capsule_half_height)) @max(desc.capsule_half_height, 0.005) else 0.005;
+        const rad = if (std.math.isFinite(desc.capsule_radius)) @max(desc.capsule_radius, 0.005) else 0.005;
+        const max_slope = if (std.math.isFinite(desc.max_slope_angle_rad)) std.math.clamp(desc.max_slope_angle_rad, 0.0, std.math.pi) else 0.785;
+        const step_up = if (std.math.isFinite(desc.step_up_height)) @max(desc.step_up_height, 0.0) else 0.0;
+        const stick_down = if (std.math.isFinite(desc.stick_to_floor_down)) @max(desc.stick_to_floor_down, 0.0) else 0.0;
         return try self.characters.insert(self.gpa, .{
             .position = desc.position,
             .rotation = desc.rotation.normalize(),
-            .capsule_half_height = desc.capsule_half_height,
-            .capsule_radius = desc.capsule_radius,
-            .max_slope_cos = @cos(desc.max_slope_angle_rad),
-            .step_up_height = desc.step_up_height,
-            .stick_to_floor_down = desc.stick_to_floor_down,
+            .capsule_half_height = half_h,
+            .capsule_radius = rad,
+            .max_slope_cos = @cos(max_slope),
+            .step_up_height = step_up,
+            .stick_to_floor_down = stick_down,
             .user_data = desc.user_data,
         });
     }
@@ -603,4 +608,28 @@ fn raycastBody(b: BodyState, origin: Vec3, dir: Vec3) ?types.RayCastHit3D {
         .fraction = tmin,
         .user_data = b.user_data,
     };
+}
+
+test "BuiltinWorld.createCharacter clamps negative/non-finite capsule dimensions" {
+    var w = try BuiltinWorld.init(std.testing.allocator, std.testing.io, .{});
+    defer w.deinit();
+
+    _ = try w.createBody(.{
+        .motion_type = .static,
+        .position = Vec3.init(0.0, 0.0, 0.0),
+        .shape = .{ .sphere = .{ .radius = 0.5 } },
+    });
+    const ch = try w.createCharacter(.{
+        .position = Vec3.init(0.0, 0.2, 0.0),
+        .capsule_half_height = -1.0,
+        .capsule_radius = -0.25,
+        .max_slope_angle_rad = std.math.nan(f32),
+        .step_up_height = std.math.inf(f32),
+        .stick_to_floor_down = std.math.nan(f32),
+    });
+    w.updateCharacter(ch, 1.0 / 60.0);
+    const pos = w.characters.getConst(ch).?.position;
+    try std.testing.expect(std.math.isFinite(pos.x));
+    try std.testing.expect(std.math.isFinite(pos.y));
+    try std.testing.expect(std.math.isFinite(pos.z));
 }

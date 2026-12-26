@@ -39,7 +39,9 @@ pub const NavGrid2D = struct {
     costs: []u8,
 
     pub fn init(gpa: Allocator, width: u32, height: u32, cell_size: f32, origin: math.Vec2) !NavGrid2D {
-        const total = @as(usize, width) * @as(usize, height);
+        if (width > std.math.maxInt(i32) or height > std.math.maxInt(i32)) return error.GridTooLarge;
+        const total = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch return error.GridTooLarge;
+        if (total >= std.math.maxInt(u32)) return error.GridTooLarge;
         const costs = try gpa.alloc(u8, total);
         @memset(costs, 1);
         return .{
@@ -130,15 +132,15 @@ pub const NavGrid2D = struct {
     }
 
     fn octileHeuristic(a: CellCoord, b: CellCoord) f32 {
-        const dx: f32 = @floatFromInt(@abs(a.x - b.x));
-        const dy: f32 = @floatFromInt(@abs(a.y - b.y));
+        const dx: f32 = @floatFromInt(@abs(@as(i64, a.x) - @as(i64, b.x)));
+        const dy: f32 = @floatFromInt(@abs(@as(i64, a.y) - @as(i64, b.y)));
         const diag = @min(dx, dy);
         return (dx + dy) + (@as(f32, std.math.sqrt2) - 2.0) * diag;
     }
 
     fn manhattanHeuristic(a: CellCoord, b: CellCoord) f32 {
-        const dx: f32 = @floatFromInt(@abs(a.x - b.x));
-        const dy: f32 = @floatFromInt(@abs(a.y - b.y));
+        const dx: f32 = @floatFromInt(@abs(@as(i64, a.x) - @as(i64, b.x)));
+        const dy: f32 = @floatFromInt(@abs(@as(i64, a.y) - @as(i64, b.y)));
         return dx + dy;
     }
 
@@ -157,16 +159,16 @@ pub const NavGrid2D = struct {
         if (!self.isWalkable(a.x, a.y) or !self.isWalkable(b.x, b.y)) return false;
         var x = a.x;
         var y = a.y;
-        const dx = @as(i32, @intCast(@abs(b.x - a.x)));
-        const dy = @as(i32, @intCast(@abs(b.y - a.y)));
+        const dx: i64 = @intCast(@abs(@as(i64, b.x) - @as(i64, a.x)));
+        const dy: i64 = @intCast(@abs(@as(i64, b.y) - @as(i64, a.y)));
         const sx: i32 = if (a.x < b.x) 1 else -1;
         const sy: i32 = if (a.y < b.y) 1 else -1;
-        var err = dx - dy;
+        var err: i64 = dx - dy;
 
         while (true) {
             if (!self.isWalkable(x, y)) return false;
             if (x == b.x and y == b.y) return true;
-            const e2 = err * 2;
+            const e2: i64 = err * 2;
             const step_x = e2 > -dy;
             const step_y = e2 < dx;
             if (step_x and step_y) {
@@ -666,4 +668,8 @@ test "NavGrid2D and FlowField2D guard non-finite coordinates and dimension misma
         try std.testing.expectEqual(@as(f32, 0.0), d.x);
         try std.testing.expectEqual(@as(f32, 0.0), d.y);
     }
+
+    // Overflowing dimensions must return error.GridTooLarge rather than wrapping/panicking.
+    try std.testing.expectError(error.GridTooLarge, NavGrid2D.init(std.testing.allocator, 100_000, 100_000, 1.0, math.Vec2.zero));
+    try std.testing.expectError(error.GridTooLarge, NavGrid2D.init(std.testing.allocator, std.math.maxInt(u32), 2, 1.0, math.Vec2.zero));
 }

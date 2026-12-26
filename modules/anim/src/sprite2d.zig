@@ -202,7 +202,7 @@ pub const SpriteAnimator = struct {
                     var iters: usize = 0;
                     while (rem > 0.0 and iters < max_loops + 2) : (iters += 1) {
                         const space = cur;
-                        if (rem < space) {
+                        if (space > 0.0 and rem <= space) {
                             cur -= rem;
                             const new_idx = clip.frameIndexAt(cur);
                             try emitBetween(out_gpa, clip, last_idx, new_idx, out_events);
@@ -214,30 +214,43 @@ pub const SpriteAnimator = struct {
                             cur = dur;
                             const end_idx = clip.frames.items.len - 1;
                             last_idx = end_idx;
-                            if (out_events) |ev| {
-                                if (clip.frames.items[end_idx].event_name) |ename| {
-                                    try ev.append(out_gpa, .{ .frame_index = end_idx, .name = ename });
+                            if (rem > 0.0) {
+                                if (out_events) |ev| {
+                                    if (clip.frames.items[end_idx].event_name) |ename| {
+                                        try ev.append(out_gpa, .{ .frame_index = end_idx, .name = ename });
+                                    }
                                 }
                             }
                         }
                     }
-                    self.time_s = @mod(cur, dur);
-                    self.last_frame_idx = last_idx;
+                    self.time_s = if (cur >= dur or cur < 0.0) @mod(cur, dur) else cur;
+                    self.last_frame_idx = clip.frameIndexAt(self.time_s);
                 }
             },
             .ping_pong => {
                 var rem = @abs(delta);
                 const period = dur * 2.0;
-                if (rem > period * 32.0) rem = @mod(rem, period);
+                const max_legs: usize = 128;
+                if (rem > period * @as(f32, @floatFromInt(max_legs / 2))) {
+                    rem = @mod(rem, period) + period;
+                }
                 var cur = self.time_s;
+                var last_idx = self.last_frame_idx.?;
                 var dir = if (delta >= 0.0) self.direction else -self.direction;
-                while (rem > 0.0) {
+                var iters: usize = 0;
+                while (rem > 0.0 and iters < max_legs + 2) : (iters += 1) {
                     if (dir >= 0.0) {
                         const space = dur - cur;
                         if (rem <= space) {
                             cur += rem;
+                            const new_idx = clip.frameIndexAt(cur);
+                            try emitBetween(out_gpa, clip, last_idx, new_idx, out_events);
+                            last_idx = new_idx;
                             rem = 0.0;
                         } else {
+                            const end_idx = clip.frames.items.len - 1;
+                            try emitBetween(out_gpa, clip, last_idx, end_idx, out_events);
+                            last_idx = end_idx;
                             rem -= space;
                             cur = dur;
                             dir = -1.0;
@@ -246,8 +259,13 @@ pub const SpriteAnimator = struct {
                         const space = cur;
                         if (rem <= space) {
                             cur -= rem;
+                            const new_idx = clip.frameIndexAt(cur);
+                            try emitBetween(out_gpa, clip, last_idx, new_idx, out_events);
+                            last_idx = new_idx;
                             rem = 0.0;
                         } else {
+                            try emitBetween(out_gpa, clip, last_idx, 0, out_events);
+                            last_idx = 0;
                             rem -= space;
                             cur = 0.0;
                             dir = 1.0;
@@ -255,16 +273,8 @@ pub const SpriteAnimator = struct {
                     }
                 }
                 self.direction = if (delta >= 0.0) dir else -dir;
-                self.time_s = cur;
-                const new_idx = clip.frameIndexAt(cur);
-                if (new_idx != self.last_frame_idx.?) {
-                    if (out_events) |ev| {
-                        if (clip.frames.items[new_idx].event_name) |ename| {
-                            try ev.append(out_gpa, .{ .frame_index = new_idx, .name = ename });
-                        }
-                    }
-                    self.last_frame_idx = new_idx;
-                }
+                self.time_s = std.math.clamp(cur, 0.0, dur);
+                self.last_frame_idx = last_idx;
             },
         }
     }
@@ -448,18 +458,62 @@ pub const Skeleton2DPose = struct {
     pub fn updateWorldTransforms(self: *Skeleton2DPose, bones: []const Bone2D) void {
         const n = @min(bones.len, self.world_pos.len);
         var state_buf: [256]u8 = @splat(0); // 0=unvisited, 1=visiting (cycle guard), 2=done
-        const compute = struct {
-            fn eval(pose: *Skeleton2DPose, bs: []const Bone2D, idx: usize, states: []u8, count: usize) void {
-                if (idx >= count) return;
-                if (idx < states.len) {
-                    if (states[idx] == 2 or states[idx] == 1) return;
-                    states[idx] = 1;
+        const heap_states: ?[]u8 = if (n > state_buf.len) self.gpa.alloc(u8, n) catch null else null;
+        defer if (heap_states) |hs| self.gpa.free(hs);
+        const states: []u8 = if (heap_states) |hs| blk: {
+            @memset(hs, 0);
+            break :blk hs;
+        } else state_buf[0..@min(n, state_buf.len)];
+
+        if (n > state_buf.len and heap_states == null) {
+            // OOM fallback: bounded iterative parent walk avoids recursion/stack overflow on cycles.
+            for (0..n) |i| {
+                var chain: [64]usize = undefined;
+                var len: usize = 0;
+                var cur = i;
+                var steps: usize = 0;
+                while (steps < n) : (steps += 1) {
+                    const p = bones[cur].parent orelse break;
+                    const pi: usize = p;
+                    if (pi >= n or pi == cur) break;
+                    if (len < chain.len) {
+                        chain[len] = pi;
+                        len += 1;
+                    } else break;
+                    cur = pi;
                 }
+                var wp = self.local_pos[i];
+                var wr = self.local_rot[i];
+                var ws = self.local_scale[i];
+                var k: usize = 0;
+                while (k < len) : (k += 1) {
+                    const pi = chain[k];
+                    const pr = self.local_rot[pi];
+                    const c = @cos(pr);
+                    const s = @sin(pr);
+                    const sx = wp.x * self.local_scale[pi].x;
+                    const sy = wp.y * self.local_scale[pi].y;
+                    wp = self.local_pos[pi].add(math.Vec2.init(sx * c - sy * s, sx * s + sy * c));
+                    wr += pr;
+                    ws = math.Vec2.init(ws.x * self.local_scale[pi].x, ws.y * self.local_scale[pi].y);
+                }
+                self.world_pos[i] = wp;
+                self.world_rot[i] = wr;
+                self.world_scale[i] = ws;
+            }
+            return;
+        }
+
+        const compute = struct {
+            fn eval(pose: *Skeleton2DPose, bs: []const Bone2D, idx: usize, sts: []u8, count: usize) void {
+                if (idx >= count) return;
+                if (sts[idx] == 2 or sts[idx] == 1) return;
+                sts[idx] = 1;
                 const b = bs[idx];
                 if (b.parent) |pi_u16| {
                     const pi: usize = pi_u16;
                     if (pi < count and pi != idx) {
-                        eval(pose, bs, pi, states, count);
+                        eval(pose, bs, pi, sts, count);
                         const pr = pose.world_rot[pi];
                         const c = @cos(pr);
                         const s = @sin(pr);
@@ -476,19 +530,19 @@ pub const Skeleton2DPose = struct {
                             pose.world_scale[pi].x * pose.local_scale[idx].x,
                             pose.world_scale[pi].y * pose.local_scale[idx].y,
                         );
-                        if (idx < states.len) states[idx] = 2;
+                        sts[idx] = 2;
                         return;
                     }
                 }
                 pose.world_pos[idx] = pose.local_pos[idx];
                 pose.world_rot[idx] = pose.local_rot[idx];
                 pose.world_scale[idx] = pose.local_scale[idx];
-                if (idx < states.len) states[idx] = 2;
+                sts[idx] = 2;
             }
         }.eval;
 
         for (0..n) |i| {
-            compute(self, bones, i, &state_buf, n);
+            compute(self, bones, i, states, n);
         }
     }
 
@@ -518,6 +572,7 @@ pub const Skeleton2DPose = struct {
         const l2 = @max(lower.length(), 1e-4);
         const to_target = target_world.sub(p_root);
         const raw_dist = to_target.length();
+        if (!std.math.isFinite(raw_dist) or raw_dist < 1e-5) return;
         const min_dist = @max(@abs(l1 - l2) + 1e-4, 1e-4);
         const max_dist = @max(l1 + l2 - 1e-4, min_dist);
         const dist = std.math.clamp(raw_dist, min_dist, max_dist);

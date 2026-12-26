@@ -39,6 +39,30 @@ pub const Quat = extern struct {
         return qz.mul(qy).mul(qx).normalize();
     }
 
+    /// Converts a unit quaternion into intrinsic/extrinsic XYZ Euler angles `(rx, ry, rz)`
+    /// in radians matching `fromEulerXYZ(rx, ry, rz)` (`qz * qy * qx`).
+    pub fn toEulerXYZ(q_in: Quat) Vec3 {
+        const q = q_in.normalize();
+        const sinp = 2.0 * (q.w * q.y - q.z * q.x);
+        if (@abs(sinp) >= 0.9999) {
+            // Gimbal lock: ry = ±pi/2; absorb combined roll/yaw into rx with rz = 0.
+            const ry: f32 = if (sinp >= 0.0) std.math.pi * 0.5 else -std.math.pi * 0.5;
+            const rx = 2.0 * std.math.atan2(q.x, q.w);
+            return Vec3.init(rx, ry, 0.0);
+        }
+        // Roll (X)
+        const sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
+        const cosr_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
+        const rx = std.math.atan2(sinr_cosp, cosr_cosp);
+        // Pitch (Y)
+        const ry = std.math.asin(std.math.clamp(sinp, -1.0, 1.0));
+        // Yaw (Z)
+        const siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
+        const cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+        const rz = std.math.atan2(siny_cosp, cosy_cosp);
+        return Vec3.init(rx, ry, rz);
+    }
+
     pub inline fn toSimd(q: Quat) Simd4 {
         return .{ q.x, q.y, q.z, q.w };
     }
@@ -111,5 +135,23 @@ test "Quat.fromAxisAngle returns identity for zero-length axis" {
         try std.testing.expectEqual(@as(f32, 0.0), q.y);
         try std.testing.expectEqual(@as(f32, 0.0), q.z);
         try std.testing.expectEqual(@as(f32, 1.0), q.w);
+    }
+}
+
+test "Quat.toEulerXYZ round-trips with fromEulerXYZ including gimbal poles" {
+    const cases = [_]Vec3{
+        Vec3.init(0.0, 0.0, 0.0),
+        Vec3.init(0.4, -0.35, 0.7),
+        Vec3.init(-1.1, 0.5, -0.8),
+        Vec3.init(0.2, std.math.pi * 0.5, 0.0),
+        Vec3.init(0.0, -std.math.pi * 0.5, 0.3),
+    };
+    for (cases) |e| {
+        const q1 = Quat.fromEulerXYZ(e.x, e.y, e.z);
+        const back = q1.toEulerXYZ();
+        try std.testing.expect(std.math.isFinite(back.x) and std.math.isFinite(back.y) and std.math.isFinite(back.z));
+        const q2 = Quat.fromEulerXYZ(back.x, back.y, back.z);
+        const dot_abs = @abs(q1.dot(q2));
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), dot_abs, 1e-4);
     }
 }

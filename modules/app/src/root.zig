@@ -109,6 +109,21 @@ const HotReloadStage = enum(usize) {
     pbr_mesh_frag = 21,
     skybox_vert = 22,
     skybox_frag = 23,
+    particle_emit_comp = 24,
+    particle_sim_comp = 25,
+    particle_render_vert = 26,
+    particle_render_frag = 27,
+    ibl_irradiance_comp = 28,
+    ibl_prefilter_comp = 29,
+    ibl_brdf_lut_comp = 30,
+    ui_rect_vert = 31,
+    ui_rect_frag = 32,
+    ui_curve_vert = 33,
+    ui_curve_frag = 34,
+    editor_pick_vert = 35,
+    editor_pick_frag = 36,
+    editor_mask_frag = 37,
+    editor_outline_frag = 38,
 
     fn fromName(name: []const u8) ?HotReloadStage {
         if (std.mem.eql(u8, name, "sprite2d.vert")) return .sprite2d_vert;
@@ -135,6 +150,21 @@ const HotReloadStage = enum(usize) {
         if (std.mem.eql(u8, name, "pbr_mesh.frag")) return .pbr_mesh_frag;
         if (std.mem.eql(u8, name, "skybox.vert")) return .skybox_vert;
         if (std.mem.eql(u8, name, "skybox.frag")) return .skybox_frag;
+        if (std.mem.eql(u8, name, "particle_emit.comp")) return .particle_emit_comp;
+        if (std.mem.eql(u8, name, "particle_sim.comp")) return .particle_sim_comp;
+        if (std.mem.eql(u8, name, "particle_render.vert")) return .particle_render_vert;
+        if (std.mem.eql(u8, name, "particle_render.frag")) return .particle_render_frag;
+        if (std.mem.eql(u8, name, "ibl_irradiance.comp")) return .ibl_irradiance_comp;
+        if (std.mem.eql(u8, name, "ibl_prefilter.comp")) return .ibl_prefilter_comp;
+        if (std.mem.eql(u8, name, "ibl_brdf_lut.comp")) return .ibl_brdf_lut_comp;
+        if (std.mem.eql(u8, name, "ui_rect.vert")) return .ui_rect_vert;
+        if (std.mem.eql(u8, name, "ui_rect.frag")) return .ui_rect_frag;
+        if (std.mem.eql(u8, name, "ui_curve.vert")) return .ui_curve_vert;
+        if (std.mem.eql(u8, name, "ui_curve.frag")) return .ui_curve_frag;
+        if (std.mem.eql(u8, name, "editor_pick.vert")) return .editor_pick_vert;
+        if (std.mem.eql(u8, name, "editor_pick.frag")) return .editor_pick_frag;
+        if (std.mem.eql(u8, name, "editor_mask.frag")) return .editor_mask_frag;
+        if (std.mem.eql(u8, name, "editor_outline.frag")) return .editor_outline_frag;
         return null;
     }
 };
@@ -211,6 +241,9 @@ pub const App = struct {
     pbr_target: ?*render3d.PbrRenderer = null,
     bundle_pbr: ?render3d.PbrShaderBundle = null,
     shader_reload_hooks: std.ArrayList(ShaderReloadHook) = .empty,
+    multi_poll_wins: std.ArrayList(*platform.Window) = .empty,
+    multi_poll_inps: std.ArrayList(*platform.InputState) = .empty,
+    multi_poll_res: std.ArrayList(platform.PollResult) = .empty,
     copy_hook: ?CopyHook = null,
     enable_shader_hot_reload: bool,
     last_aliasing: graph_mod.AliasingStats = .{},
@@ -361,6 +394,9 @@ pub const App = struct {
         self.schedule.deinit(self.ecs_allocator);
         self.world.deinit();
         self.shader_reload_hooks.deinit(self.tracker.allocator());
+        self.multi_poll_wins.deinit(self.parent_gpa);
+        self.multi_poll_inps.deinit(self.parent_gpa);
+        self.multi_poll_res.deinit(self.parent_gpa);
         self.shader_reloader.deinit();
         self.hot_reload_arena.deinit();
         self.r3d.deinit(&self.device);
@@ -551,72 +587,44 @@ pub const App = struct {
             var stack_wins: [16]*platform.Window = undefined;
             var stack_inps: [16]*platform.InputState = undefined;
             var stack_res: [16]platform.PollResult = undefined;
-            const arena = self.frame_arena.allocator();
 
-            var used_gpa = false;
             var all_wins: []*platform.Window = &.{};
             var all_inps: []*platform.InputState = &.{};
             var all_res: []platform.PollResult = &.{};
-            defer if (used_gpa) {
-                if (all_wins.len > 0) self.parent_gpa.free(all_wins);
-                if (all_inps.len > 0) self.parent_gpa.free(all_inps);
-                if (all_res.len > 0) self.parent_gpa.free(all_res);
-            };
 
-            var count = total;
             if (total <= stack_wins.len) {
                 all_wins = stack_wins[0..total];
                 all_inps = stack_inps[0..total];
                 all_res = stack_res[0..total];
-            } else if (arena.alloc(*platform.Window, total)) |aw| {
-                const ai = arena.alloc(*platform.InputState, total) catch null;
-                const ar = if (ai != null) arena.alloc(platform.PollResult, total) catch null else null;
-                if (ai != null and ar != null) {
-                    all_wins = aw;
-                    all_inps = ai.?;
-                    all_res = ar.?;
-                } else {
-                    used_gpa = true;
-                }
-            } else |_| {
-                used_gpa = true;
-            }
-
-            if (used_gpa) {
-                const gw = self.parent_gpa.alloc(*platform.Window, total) catch null;
-                const gi = if (gw != null) self.parent_gpa.alloc(*platform.InputState, total) catch null else null;
-                const gr = if (gi != null) self.parent_gpa.alloc(platform.PollResult, total) catch null else null;
-                if (gw != null and gi != null and gr != null) {
-                    all_wins = gw.?;
-                    all_inps = gi.?;
-                    all_res = gr.?;
-                } else {
-                    if (gw) |p| self.parent_gpa.free(p);
-                    if (gi) |p| self.parent_gpa.free(p);
-                    if (gr) |p| self.parent_gpa.free(p);
-                    used_gpa = false;
-                    count = stack_wins.len;
+            } else {
+                const ok = blk_grow: {
+                    self.multi_poll_wins.resize(self.parent_gpa, total) catch break :blk_grow false;
+                    self.multi_poll_inps.resize(self.parent_gpa, total) catch break :blk_grow false;
+                    self.multi_poll_res.resize(self.parent_gpa, total) catch break :blk_grow false;
+                    break :blk_grow true;
+                };
+                if (!ok) {
                     core.log.app.err(
-                        "beginFrameMulti: OOM allocating poll buffers for {d} windows; polling first {d}",
-                        .{ total, count },
+                        "beginFrameMulti: OOM allocating persistent poll buffers for {d} windows; aborting frame",
+                        .{total},
                     );
-                    all_wins = stack_wins[0..count];
-                    all_inps = stack_inps[0..count];
-                    all_res = stack_res[0..count];
+                    return null;
                 }
+                all_wins = self.multi_poll_wins.items[0..total];
+                all_inps = self.multi_poll_inps.items[0..total];
+                all_res = self.multi_poll_res.items[0..total];
             }
 
             all_wins[0] = &self.window;
             all_inps[0] = &self.input;
             all_res[0] = .{};
-            const extra_count = count - 1;
-            for (extra_windows[0..extra_count], extra_inputs[0..extra_count], 1..) |w, inp, i| {
+            for (extra_windows, extra_inputs, 1..) |w, inp, i| {
                 all_wins[i] = w;
                 all_inps[i] = inp;
                 all_res[i] = .{};
             }
             platform.pollEventsMulti(all_wins, all_inps, all_res);
-            @memcpy(extra_results[0..extra_count], all_res[1..count]);
+            @memcpy(extra_results, all_res[1..total]);
             break :blk all_res[0];
         };
         if (poll.quit_requested) {
@@ -974,72 +982,72 @@ pub const App = struct {
                 if (HotReloadStage.fromName(reloaded.name)) |stage| {
                     switch (stage) {
                         .sprite2d_vert => if (next_2d) |*b| {
-                            b.vertex = reloaded.desc;
+                            b.vertex = reloaded.desc.?;
                             dirty_2d = true;
                             adopted = true;
                         },
                         .sprite2d_frag => if (next_2d) |*b| {
-                            b.fragment = reloaded.desc;
+                            b.fragment = reloaded.desc.?;
                             dirty_2d = true;
                             adopted = true;
                         },
                         .msdf_text_vert => if (next_msdf) |*b| {
-                            b.vertex = reloaded.desc;
+                            b.vertex = reloaded.desc.?;
                             dirty_msdf = true;
                             adopted = true;
                         },
                         .msdf_text_frag => if (next_msdf) |*b| {
-                            b.fragment = reloaded.desc;
+                            b.fragment = reloaded.desc.?;
                             dirty_msdf = true;
                             adopted = true;
                         },
                         .debug_line_vert => if (next_debug) |*b| {
-                            b.vertex = reloaded.desc;
+                            b.vertex = reloaded.desc.?;
                             dirty_debug = true;
                             adopted = true;
                         },
                         .debug_line_frag => if (next_debug) |*b| {
-                            b.fragment = reloaded.desc;
+                            b.fragment = reloaded.desc.?;
                             dirty_debug = true;
                             adopted = true;
                         },
                         .mesh3d_basic_vert => if (next_3d) |*b| {
-                            b.vertex = reloaded.desc;
+                            b.vertex = reloaded.desc.?;
                             dirty_3d = true;
                             adopted = true;
                         },
                         .mesh3d_basic_frag => if (next_3d) |*b| {
-                            b.fragment = reloaded.desc;
+                            b.fragment = reloaded.desc.?;
                             dirty_3d = true;
                             adopted = true;
                         },
                         .fullscreen_vert => if (next_pp) |*bpp| {
-                            bpp.fullscreen_vert = reloaded.desc;
+                            bpp.fullscreen_vert = reloaded.desc.?;
                             dirty_pp = true;
                             adopted = true;
                         },
                         .bloom_prefilter_frag => if (next_pp) |*bpp| {
-                            bpp.bloom_prefilter_frag = reloaded.desc;
+                            bpp.bloom_prefilter_frag = reloaded.desc.?;
                             dirty_pp = true;
                             adopted = true;
                         },
                         .kawase_down_frag => if (next_pp) |*bpp| {
-                            bpp.kawase_down_frag = reloaded.desc;
+                            bpp.kawase_down_frag = reloaded.desc.?;
                             dirty_pp = true;
                             adopted = true;
                         },
                         .kawase_up_frag => if (next_pp) |*bpp| {
-                            bpp.kawase_up_frag = reloaded.desc;
+                            bpp.kawase_up_frag = reloaded.desc.?;
                             dirty_pp = true;
                             adopted = true;
                         },
                         .tonemap_frag => if (next_pp) |*bpp| {
-                            bpp.tonemap_frag = reloaded.desc;
+                            bpp.tonemap_frag = reloaded.desc.?;
                             dirty_pp = true;
                             adopted = true;
                         },
                         .fxaa_frag => if (next_pp) |*bpp| {
-                            bpp.fxaa_frag = reloaded.desc;
+                            bpp.fxaa_frag = reloaded.desc.?;
                             dirty_pp = true;
                             adopted = true;
                         },
@@ -1058,45 +1066,62 @@ pub const App = struct {
                             }
                         },
                         .pbr_shadow_vert => if (next_pbr) |*bpbr| {
-                            bpbr.shadow_vert = reloaded.desc;
+                            bpbr.shadow_vert = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
                         .pbr_shadow_frag => if (next_pbr) |*bpbr| {
-                            bpbr.shadow_frag = reloaded.desc;
+                            bpbr.shadow_frag = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
                         .pbr_shadow_mask_vert => if (next_pbr) |*bpbr| {
-                            bpbr.shadow_mask_vert = reloaded.desc;
+                            bpbr.shadow_mask_vert = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
                         .pbr_shadow_mask_frag => if (next_pbr) |*bpbr| {
-                            bpbr.shadow_mask_frag = reloaded.desc;
+                            bpbr.shadow_mask_frag = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
                         .pbr_mesh_vert => if (next_pbr) |*bpbr| {
-                            bpbr.mesh_vert = reloaded.desc;
+                            bpbr.mesh_vert = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
                         .pbr_mesh_frag => if (next_pbr) |*bpbr| {
-                            bpbr.mesh_frag = reloaded.desc;
+                            bpbr.mesh_frag = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
                         .skybox_vert => if (next_pbr) |*bpbr| {
-                            bpbr.skybox_vert = reloaded.desc;
+                            bpbr.skybox_vert = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
                         .skybox_frag => if (next_pbr) |*bpbr| {
-                            bpbr.skybox_frag = reloaded.desc;
+                            bpbr.skybox_frag = reloaded.desc.?;
                             dirty_pbr = true;
                             adopted = true;
                         },
+                        // Extended engine stages (particles, IBL, UI, editor) are forwarded to registered reload hooks.
+                        .particle_emit_comp,
+                        .particle_sim_comp,
+                        .particle_render_vert,
+                        .particle_render_frag,
+                        .ibl_irradiance_comp,
+                        .ibl_prefilter_comp,
+                        .ibl_brdf_lut_comp,
+                        .ui_rect_vert,
+                        .ui_rect_frag,
+                        .ui_curve_vert,
+                        .ui_curve_frag,
+                        .editor_pick_vert,
+                        .editor_pick_frag,
+                        .editor_mask_frag,
+                        .editor_outline_frag,
+                        => {},
                     }
 
                     if (adopted) {

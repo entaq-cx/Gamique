@@ -98,11 +98,15 @@ pub const InputRouter = struct {
     mouse_pressed_right: bool = false,
     mouse_released_right: bool = false,
 
-    // Multi-click detection
+    // Multi-click detection (plus start-of-frame snapshot so `rescalePointer` never double-counts)
     last_click_id: UiId = .none,
     last_click_pos: math.Vec2 = math.Vec2.zero,
     last_click_time: f64 = -10.0,
     click_streak: u8 = 0,
+    prev_click_id: UiId = .none,
+    prev_click_pos: math.Vec2 = math.Vec2.zero,
+    prev_click_time: f64 = -10.0,
+    prev_click_streak: u8 = 0,
     elapsed_time: f64 = 0.0,
 
     // Persistent interaction IDs
@@ -173,8 +177,81 @@ pub const InputRouter = struct {
         return null;
     }
 
+    fn evaluatePointerHits(self: *InputRouter) void {
+        self.hot_id = .none;
+        self.hot_scroll_id = .none;
+        self.dismiss_popups_requested = false;
+        self.requested_cursor = .default;
+        self.requested_cursor_priority = -1;
+        var clicked_in_popup = false;
+
+        var best_z: i16 = std.math.minInt(i16);
+        var best_order: u32 = 0;
+        var best_scroll_z: i16 = std.math.minInt(i16);
+        var best_scroll_order: u32 = 0;
+
+        for (self.prev_hits.items) |rec| {
+            if (rec.z_layer < self.active_modal_z) continue;
+            if (rec.flags.pass_through or rec.flags.disabled) continue;
+            if (!style_mod.rectContainsStrict(rec.clip_rect, self.mouse_pos)) continue;
+            if (!style_mod.rectContainsStrict(rec.rect, self.mouse_pos)) continue;
+
+            if (rec.flags.is_popup) clicked_in_popup = true;
+
+            if (rec.flags.scrollable_x or rec.flags.scrollable_y) {
+                if (rec.z_layer > best_scroll_z or (rec.z_layer == best_scroll_z and rec.order >= best_scroll_order)) {
+                    self.hot_scroll_id = rec.id;
+                    best_scroll_z = rec.z_layer;
+                    best_scroll_order = rec.order;
+                }
+            } else if (rec.scroll_parent_id.isValid() and !self.hot_scroll_id.isValid()) {
+                self.hot_scroll_id = rec.scroll_parent_id;
+            }
+
+            if (rec.flags.clickable or rec.flags.draggable or rec.flags.focusable or rec.flags.drop_target) {
+                if (rec.z_layer > best_z or (rec.z_layer == best_z and rec.order >= best_order)) {
+                    self.hot_id = rec.id;
+                    best_z = rec.z_layer;
+                    best_order = rec.order;
+                    if (rec.cursor_shape != .default) {
+                        self.requestCursor(rec.cursor_shape, 10);
+                    }
+                }
+            }
+        }
+
+        // Popup dismissal on outside click
+        if ((self.mouse_pressed_left or self.mouse_pressed_right) and !clicked_in_popup and self.active_modal_z < ZLayer.modal) {
+            self.dismiss_popups_requested = true;
+        }
+
+        // Pointer capture & multi-click transitions (starting from start-of-frame snapshot)
+        if (self.mouse_pressed_left) {
+            if (self.hot_id.isValid()) {
+                self.active_id = self.hot_id;
+                self.focused_id = self.hot_id;
+                const dist_sq = self.mouse_pos.sub(self.prev_click_pos).lengthSq();
+                if (self.prev_click_id == self.hot_id and (self.elapsed_time - self.prev_click_time) <= 0.35 and dist_sq <= 36.0) {
+                    self.click_streak = @min(self.prev_click_streak + 1, 3);
+                } else {
+                    self.click_streak = 1;
+                }
+                self.last_click_id = self.hot_id;
+                self.last_click_pos = self.mouse_pos;
+                self.last_click_time = self.elapsed_time;
+            } else {
+                self.active_id = .none;
+                self.focused_id = .none;
+                self.click_streak = self.prev_click_streak;
+                self.last_click_id = self.prev_click_id;
+                self.last_click_pos = self.prev_click_pos;
+                self.last_click_time = self.prev_click_time;
+            }
+        }
+    }
+
     /// Re-projects pointer coordinates under a new frame scale (used by `UiCanvas.begin`)
-    /// and updates hover/scroll targets accordingly.
+    /// and re-evaluates hover/scroll/cursor/popup/multi-click state without double-counting clicks.
     pub fn rescalePointer(
         self: *InputRouter,
         input: *const platform.InputState,
@@ -185,46 +262,7 @@ pub const InputRouter = struct {
         const inv_sy = if (pixel_scale_y > 0.001) 1.0 / pixel_scale_y else 1.0;
         self.mouse_pos = math.Vec2.init(input.mouse_x * inv_sx, input.mouse_y * inv_sy);
         self.mouse_delta = math.Vec2.init(input.mouse_dx * inv_sx, input.mouse_dy * inv_sy);
-
-        self.hot_id = .none;
-        self.hot_scroll_id = .none;
-        var best_z: i16 = std.math.minInt(i16);
-        var best_order: u32 = 0;
-        var best_scroll_z: i16 = std.math.minInt(i16);
-        var best_scroll_order: u32 = 0;
-        for (self.prev_hits.items) |rec| {
-            if (rec.z_layer < self.active_modal_z) continue;
-            if (rec.flags.pass_through or rec.flags.disabled) continue;
-            if (!style_mod.rectContainsStrict(rec.clip_rect, self.mouse_pos)) continue;
-            if (!style_mod.rectContainsStrict(rec.rect, self.mouse_pos)) continue;
-            if (rec.flags.scrollable_x or rec.flags.scrollable_y) {
-                if (rec.z_layer > best_scroll_z or (rec.z_layer == best_scroll_z and rec.order >= best_scroll_order)) {
-                    self.hot_scroll_id = rec.id;
-                    best_scroll_z = rec.z_layer;
-                    best_scroll_order = rec.order;
-                }
-            } else if (rec.scroll_parent_id.isValid() and !self.hot_scroll_id.isValid()) {
-                self.hot_scroll_id = rec.scroll_parent_id;
-            }
-            if (rec.flags.clickable or rec.flags.draggable or rec.flags.focusable or rec.flags.drop_target) {
-                if (rec.z_layer > best_z or (rec.z_layer == best_z and rec.order >= best_order)) {
-                    self.hot_id = rec.id;
-                    best_z = rec.z_layer;
-                    best_order = rec.order;
-                }
-            }
-        }
-        if (self.mouse_pressed_left) {
-            if (self.hot_id.isValid()) {
-                self.active_id = self.hot_id;
-                self.focused_id = self.hot_id;
-                self.last_click_id = self.hot_id;
-                self.last_click_pos = self.mouse_pos;
-            } else {
-                self.active_id = .none;
-                self.focused_id = .none;
-            }
-        }
+        self.evaluatePointerHits();
     }
 
     pub fn beginFrame(
@@ -267,6 +305,12 @@ pub const InputRouter = struct {
             }
         }
 
+        // Snapshot previous click state so `rescalePointer` can re-run hit-testing idempotently
+        self.prev_click_id = self.last_click_id;
+        self.prev_click_pos = self.last_click_pos;
+        self.prev_click_time = self.last_click_time;
+        self.prev_click_streak = self.click_streak;
+
         // Compute highest active modal Z-layer from previous frame
         self.active_modal_z = ZLayer.base;
         for (self.prev_hits.items) |rec| {
@@ -275,73 +319,12 @@ pub const InputRouter = struct {
             }
         }
 
-        // Hit-test topmost interactive widget and topmost scroll container
-        self.hot_id = .none;
-        self.hot_scroll_id = .none;
-        var best_z: i16 = std.math.minInt(i16);
-        var best_order: u32 = 0;
-        var best_scroll_z: i16 = std.math.minInt(i16);
-        var best_scroll_order: u32 = 0;
-        var clicked_in_popup = false;
-
-        for (self.prev_hits.items) |rec| {
-            if (rec.z_layer < self.active_modal_z) continue;
-            if (rec.flags.pass_through or rec.flags.disabled) continue;
-            if (!style_mod.rectContainsStrict(rec.clip_rect, self.mouse_pos)) continue;
-            if (!style_mod.rectContainsStrict(rec.rect, self.mouse_pos)) continue;
-
-            if (rec.flags.is_popup) clicked_in_popup = true;
-
-            if (rec.flags.scrollable_x or rec.flags.scrollable_y) {
-                if (rec.z_layer > best_scroll_z or (rec.z_layer == best_scroll_z and rec.order >= best_scroll_order)) {
-                    self.hot_scroll_id = rec.id;
-                    best_scroll_z = rec.z_layer;
-                    best_scroll_order = rec.order;
-                }
-            } else if (rec.scroll_parent_id.isValid() and !self.hot_scroll_id.isValid()) {
-                self.hot_scroll_id = rec.scroll_parent_id;
-            }
-
-            if (rec.flags.clickable or rec.flags.draggable or rec.flags.focusable or rec.flags.drop_target) {
-                if (rec.z_layer > best_z or (rec.z_layer == best_z and rec.order >= best_order)) {
-                    self.hot_id = rec.id;
-                    best_z = rec.z_layer;
-                    best_order = rec.order;
-                    if (rec.cursor_shape != .default) {
-                        self.requestCursor(rec.cursor_shape, 10);
-                    }
-                }
-            }
-        }
+        // Hit-test topmost interactive widget, scroll container, cursor, popups, and multi-click
+        self.evaluatePointerHits();
 
         // If user moved mouse actively, hide gamepad focus ring until next keyboard/pad nav
         if (self.mouse_delta.lengthSq() > 4.0) {
             self.focus_nav_active = false;
-        }
-
-        // Popup dismissal on outside click
-        if ((self.mouse_pressed_left or self.mouse_pressed_right) and !clicked_in_popup and self.active_modal_z < ZLayer.modal) {
-            self.dismiss_popups_requested = true;
-        }
-
-        // Pointer capture transitions
-        if (self.mouse_pressed_left) {
-            if (self.hot_id.isValid()) {
-                self.active_id = self.hot_id;
-                self.focused_id = self.hot_id;
-                const dist_sq = self.mouse_pos.sub(self.last_click_pos).lengthSq();
-                if (self.last_click_id == self.hot_id and (self.elapsed_time - self.last_click_time) <= 0.35 and dist_sq <= 36.0) {
-                    self.click_streak = @min(self.click_streak + 1, 3);
-                } else {
-                    self.click_streak = 1;
-                }
-                self.last_click_id = self.hot_id;
-                self.last_click_pos = self.mouse_pos;
-                self.last_click_time = self.elapsed_time;
-            } else {
-                self.active_id = .none;
-                self.focused_id = .none;
-            }
         }
 
         if (self.mouse_released_left) {
@@ -489,6 +472,10 @@ pub const InputRouter = struct {
             }
             if (rec.id == self.active_id and rec.z_layer < self.active_modal_z) {
                 self.active_id = .none;
+            }
+            if (rec.id == self.focused_id and rec.z_layer < self.active_modal_z) {
+                self.focused_id = .none;
+                self.text_focus_active = false;
             }
         }
     }

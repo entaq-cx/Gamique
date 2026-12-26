@@ -313,11 +313,18 @@ pub const CpuParticleEmitter = struct {
         if (!std.math.isFinite(dt_s) or dt_s <= 0.0) return self.alive_indices.items.len;
         self.time_s += dt_s;
 
-        if (self.config.emit_rate > 0.0) {
-            self.emit_accum += self.config.emit_rate * dt_s;
-            const spawn_n: u32 = @intFromFloat(@floor(self.emit_accum));
+        if (std.math.isFinite(self.config.emit_rate) and self.config.emit_rate > 0.0) {
+            const cap_f: f32 = @floatFromInt(@max(self.particles.len, 1));
+            const added = self.config.emit_rate * dt_s;
+            if (!std.math.isFinite(self.emit_accum) or self.emit_accum < 0.0) self.emit_accum = 0.0;
+            if (!std.math.isFinite(added) or added >= cap_f) {
+                self.emit_accum = cap_f;
+            } else {
+                self.emit_accum = std.math.clamp(self.emit_accum + added, 0.0, cap_f);
+            }
+            const spawn_n: u32 = @intFromFloat(@floor(std.math.clamp(self.emit_accum, 0.0, cap_f)));
             if (spawn_n > 0) {
-                self.emit_accum -= @floatFromInt(spawn_n);
+                self.emit_accum = @max(0.0, self.emit_accum - @as(f32, @floatFromInt(spawn_n)));
                 self.emitBurst(spawn_n);
             }
         }
@@ -354,3 +361,17 @@ pub const CpuParticleEmitter = struct {
         return self.alive_indices.items.len;
     }
 };
+
+test "CpuParticleEmitter.update guards non-finite and huge emit_rate without panicking" {
+    const gpa = std.testing.allocator;
+    var emitter = try CpuParticleEmitter.init(gpa, .{ .max_particles = 16, .emit_rate = 0.0 }, 42);
+    defer emitter.deinit();
+
+    const bad_rates = [_]f32{ std.math.inf(f32), std.math.nan(f32), -5.0, 1.0e30 };
+    for (bad_rates) |r| {
+        emitter.config.emit_rate = r;
+        _ = try emitter.update(1.0 / 60.0, null);
+        try std.testing.expect(std.math.isFinite(emitter.emit_accum));
+    }
+    try std.testing.expect(emitter.aliveCount() <= 16);
+}

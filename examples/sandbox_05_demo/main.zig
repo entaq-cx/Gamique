@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
         try asset_srv.addDependency(man_h.raw(), cfg_h.raw());
         try asset_srv.waitAll(2_000_000_000);
 
-        // 2. AudioEngine: spatial 2D/3D SFX + streaming music + bus DSP
+        // 2. AudioEngine: spatial 3D SFX with Doppler + bus lowpass DSP
         var audio = try audio_mod.AudioEngine.init(gpa, io, .{ .sample_rate = 48_000 });
         defer audio.deinit();
         audio.setBusFilter(.sfx, .lowpass, 3200.0, 0.707);
@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
         audio.renderFrames(&mix_buf);
         max_peak_r = @max(max_peak_r, audio.stats().master_peak_r);
 
-        // 3. Physics2D (Box2D v3.2.0 or Builtin): falling ball + revolute pendulum + raycast
+        // 3. Physics2D (Box2D v3.2.0 or Builtin): falling ball on static ground
         var p2d = try physics2d.World.init(gpa, io, .{
             .gravity = math.Vec2.init(0.0, -9.81),
             .worker_count = 2,

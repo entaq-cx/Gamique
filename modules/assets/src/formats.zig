@@ -152,17 +152,16 @@ pub fn parseFontAsset(gpa: Allocator, bytes: []const u8) !FontAsset {
 // ---------------------------------------------------------------------------
 
 pub fn encodeHdr(gpa: Allocator, width: u32, height: u32, rgba_f32: []const f32) ![]u8 {
-    if (width == 0 or height == 0 or rgba_f32.len < @as(usize, width) * @as(usize, height) * 4) {
-        return error.InvalidHdrData;
-    }
+    if (width == 0 or height == 0) return error.InvalidHdrData;
+    const px_count = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch return error.InvalidHdrData;
+    const needed = std.math.mul(usize, px_count, 4) catch return error.InvalidHdrData;
+    if (rgba_f32.len < needed) return error.InvalidHdrData;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
     const hdr = try std.fmt.allocPrint(gpa, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {d} +X {d}\n", .{ height, width });
     defer gpa.free(hdr);
     try out.appendSlice(gpa, hdr);
-
-    const px_count = @as(usize, width) * @as(usize, height);
     for (0..px_count) |i| {
         const sanitize = struct {
             fn f(val: f32) f32 {
@@ -275,12 +274,14 @@ pub fn decodeHdr(gpa: Allocator, bytes: []const u8) !TextureAsset {
                 if (cr == 1 and cg == 1 and cb == 1) {
                     if (x == 0 or rshift >= 24) return error.InvalidHdrData;
                     const count = @as(usize, ce) << rshift;
-                    if (count == 0 or x + count > width) return error.InvalidHdrData;
-                    const prev = scanline[(x - 1) * 4 ..][0..4];
-                    for (0..count) |ri| {
-                        @memcpy(scanline[(x + ri) * 4 ..][0..4], prev);
+                    if (x + count > width) return error.InvalidHdrData;
+                    if (count > 0) {
+                        const prev = scanline[(x - 1) * 4 ..][0..4];
+                        for (0..count) |ri| {
+                            @memcpy(scanline[(x + ri) * 4 ..][0..4], prev);
+                        }
+                        x += count;
                     }
-                    x += count;
                     rshift += 8;
                 } else {
                     scanline[x * 4 + 0] = cr;

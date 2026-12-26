@@ -520,12 +520,15 @@ pub const NavMeshBuilder = struct {
         errdefer nav.deinit();
         if (vertices.len < 3 or indices.len < 3) return nav;
 
-        const cs = @max(cfg.cell_size, 0.05);
-        const ch = @max(cfg.cell_height, 0.05);
+        const cs: f32 = if (std.math.isFinite(cfg.cell_size) and cfg.cell_size > 0.0) @max(cfg.cell_size, 0.05) else 0.3;
+        const ch: f32 = if (std.math.isFinite(cfg.cell_height) and cfg.cell_height > 0.0) @max(cfg.cell_height, 0.05) else 0.2;
         const max_dim: u32 = @max(cfg.max_grid_dim, 1);
-        const slope_cos = @cos(math.radians(std.math.clamp(cfg.agent_max_slope_deg, 1.0, 89.0)));
-        const agent_height_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(std.math.clamp(cfg.agent_height, 0.0, 1000.0) / ch))));
-        const max_climb_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(std.math.clamp(cfg.agent_max_climb, 0.0, 1000.0) / ch))));
+        const slope_deg: f32 = if (std.math.isFinite(cfg.agent_max_slope_deg)) std.math.clamp(cfg.agent_max_slope_deg, 1.0, 89.0) else 45.0;
+        const slope_cos = @cos(math.radians(slope_deg));
+        const safe_agent_h: f32 = if (std.math.isFinite(cfg.agent_height)) std.math.clamp(cfg.agent_height, 0.0, 1000.0) else 2.0;
+        const safe_climb: f32 = if (std.math.isFinite(cfg.agent_max_climb)) std.math.clamp(cfg.agent_max_climb, 0.0, 1000.0) else 0.5;
+        const agent_height_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(safe_agent_h / ch))));
+        const max_climb_vox: i32 = @max(1, @as(i32, @intFromFloat(@ceil(safe_climb / ch))));
 
         var bmin = vertices[0];
         var bmax = vertices[0];
@@ -538,11 +541,16 @@ pub const NavMeshBuilder = struct {
         }
 
         const span_x = @as(f64, bmax.x) - @as(f64, bmin.x);
+        const span_y = @as(f64, bmax.y) - @as(f64, bmin.y);
         const span_z = @as(f64, bmax.z) - @as(f64, bmin.z);
+        const max_y_vox: i32 = std.math.maxInt(i32) / 2;
+        const max_y_vox_f: f64 = @floatFromInt(max_y_vox);
         const raw_w_f = @ceil(span_x / @as(f64, cs)) + 1.0;
+        const raw_h_f = @ceil(span_y / @as(f64, ch)) + 2.0;
         const raw_d_f = @ceil(span_z / @as(f64, cs)) + 1.0;
-        if (!std.math.isFinite(raw_w_f) or !std.math.isFinite(raw_d_f) or
+        if (!std.math.isFinite(raw_w_f) or !std.math.isFinite(raw_h_f) or !std.math.isFinite(raw_d_f) or
             raw_w_f > @as(f64, @floatFromInt(max_dim)) or
+            raw_h_f > max_y_vox_f or
             raw_d_f > @as(f64, @floatFromInt(max_dim)))
         {
             return error.WorldBoundsExceeded;
@@ -590,8 +598,10 @@ pub const NavMeshBuilder = struct {
             const gz1 = @min(grid_d - 1, @as(u32, @intFromFloat(@max(0.0, @floor((t_max_z - bmin.z) / cs)))));
 
             const is_vertical = @abs(n.y) < 1e-4;
-            const vy_min: i32 = @intFromFloat(@floor((t_min_y - bmin.y) / ch));
-            const vy_max: i32 = @max(vy_min + 1, @as(i32, @intFromFloat(@ceil((t_max_y - bmin.y) / ch))));
+            const vy_min_f = std.math.clamp(@floor((@as(f64, t_min_y) - @as(f64, bmin.y)) / @as(f64, ch)), 0.0, max_y_vox_f);
+            const vy_max_f = std.math.clamp(@ceil((@as(f64, t_max_y) - @as(f64, bmin.y)) / @as(f64, ch)), 0.0, max_y_vox_f);
+            const vy_min: i32 = @intFromFloat(vy_min_f);
+            const vy_max: i32 = @max(vy_min +| 1, @as(i32, @intFromFloat(vy_max_f)));
 
             var gz = gz0;
             while (gz <= gz1) : (gz += 1) {
@@ -602,8 +612,11 @@ pub const NavMeshBuilder = struct {
                     const col = &columns[@as(usize, gz) * grid_w + gx];
                     if (!is_vertical) {
                         if (pointInTriangleXZ(px, pz, v0, v1, v2)) |py| {
-                            const vy: i32 = @intFromFloat(@floor((py - bmin.y) / ch));
-                            try insertSpan(gpa, col, .{ .min_y = vy, .max_y = vy + 1, .walkable = walkable });
+                            if (std.math.isFinite(py)) {
+                                const vy_f = std.math.clamp(@floor((@as(f64, py) - @as(f64, bmin.y)) / @as(f64, ch)), 0.0, max_y_vox_f);
+                                const vy: i32 = @intFromFloat(vy_f);
+                                try insertSpan(gpa, col, .{ .min_y = vy, .max_y = vy +| 1, .walkable = walkable });
+                            }
                             continue;
                         }
                     }
@@ -871,3 +884,30 @@ pub const NavMeshBuilder = struct {
         return null;
     }
 };
+
+test "NavMeshBuilder rejects excessive Y voxel span and sanitizes NaN config fields" {
+    const gpa = std.testing.allocator;
+    // Small X/Z footprint with huge Y span must return WorldBoundsExceeded instead of panicking.
+    const tall_verts = [_]math.Vec3{
+        math.Vec3.init(0.0, -1.0e9, 0.0),
+        math.Vec3.init(2.0, 0.0, 0.0),
+        math.Vec3.init(0.0, 1.0e9, 2.0),
+    };
+    const indices = [_]u32{ 0, 1, 2 };
+    try std.testing.expectError(error.WorldBoundsExceeded, NavMeshBuilder.buildFromTriangles(gpa, &tall_verts, &indices, .{}));
+
+    // NaN agent parameters and cell_height must sanitize safely without panicking.
+    const flat_verts = [_]math.Vec3{
+        math.Vec3.init(0.0, 0.0, 0.0),
+        math.Vec3.init(0.0, 0.0, 4.0),
+        math.Vec3.init(4.0, 0.0, 0.0),
+    };
+    var nav = try NavMeshBuilder.buildFromTriangles(gpa, &flat_verts, &indices, .{
+        .cell_height = std.math.nan(f32),
+        .agent_height = std.math.nan(f32),
+        .agent_max_climb = std.math.nan(f32),
+        .agent_max_slope_deg = std.math.nan(f32),
+    });
+    defer nav.deinit();
+    try std.testing.expect(nav.activePolyCount() > 0);
+}

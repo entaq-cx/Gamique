@@ -4,6 +4,7 @@
 //! Regenerate after editing `shaders/src/*.hlsl` by running:
 //!   `zig build shaders`
 
+const rhi = @import("gamique_rhi");
 const postprocess = @import("gamique_postprocess");
 const debug_draw = @import("gamique_debug_draw");
 const render2d = @import("gamique_render2d");
@@ -121,6 +122,11 @@ comptime {
         .uniform_buffers = 1,
         .samplers = 2,
     });
+    reflection.assertBindings(reflection.editor_pick_vert, 1, 0);
+    reflection.assertVertexLayout(reflection.editor_pick_vert, &editor_pick_vertex_attributes);
+    reflection.assertBindings(reflection.editor_pick_frag, 1, 0);
+    reflection.assertBindings(reflection.editor_mask_frag, 1, 0);
+    reflection.assertBindings(reflection.editor_outline_frag, 1, 1);
 }
 
 pub const sprite2d_bundle: render2d.ShaderBundle = .{
@@ -397,6 +403,50 @@ pub const particles_bundle: particles.ParticleShaderBundle = .{
     ),
 };
 
+pub const editor_pick_vertex_attributes = [_]rhi.VertexAttribute{
+    .{ .location = 0, .buffer_slot = 0, .format = .float3, .offset = 0 },
+};
+
+pub const EditorShaderBundle = struct {
+    pick_vert: rhi.ShaderDesc,
+    pick_frag: rhi.ShaderDesc,
+    mask_frag: ?rhi.ShaderDesc = null,
+    outline_vert: rhi.ShaderDesc,
+    outline_frag: rhi.ShaderDesc,
+};
+
+pub const editor_bundle: EditorShaderBundle = .{
+    .pick_vert = reflection.toShaderDesc(
+        reflection.editor_pick_vert,
+        .vertex,
+        @embedFile("compiled/editor_pick.vert.spv"),
+        @embedFile("compiled/editor_pick.vert.dxil"),
+        @embedFile("compiled/editor_pick.vert.msl"),
+    ),
+    .pick_frag = reflection.toShaderDesc(
+        reflection.editor_pick_frag,
+        .fragment,
+        @embedFile("compiled/editor_pick.frag.spv"),
+        @embedFile("compiled/editor_pick.frag.dxil"),
+        @embedFile("compiled/editor_pick.frag.msl"),
+    ),
+    .mask_frag = reflection.toShaderDesc(
+        reflection.editor_mask_frag,
+        .fragment,
+        @embedFile("compiled/editor_mask.frag.spv"),
+        @embedFile("compiled/editor_mask.frag.dxil"),
+        @embedFile("compiled/editor_mask.frag.msl"),
+    ),
+    .outline_vert = postprocess_bundle.fullscreen_vert,
+    .outline_frag = reflection.toShaderDesc(
+        reflection.editor_outline_frag,
+        .fragment,
+        @embedFile("compiled/editor_outline.frag.spv"),
+        @embedFile("compiled/editor_outline.frag.dxil"),
+        @embedFile("compiled/editor_outline.frag.msl"),
+    ),
+};
+
 test "embedded shader bundles are non-empty and match comptime reflection" {
     const std = @import("std");
     const stages = .{
@@ -428,6 +478,11 @@ test "embedded shader bundles are non-empty and match comptime reflection" {
         .{ ui_bundle.curve_frag, reflection.ui_curve_frag },
         .{ particles_bundle.render_vert, reflection.particle_render_vert },
         .{ particles_bundle.render_frag, reflection.particle_render_frag },
+        .{ editor_bundle.pick_vert, reflection.editor_pick_vert },
+        .{ editor_bundle.pick_frag, reflection.editor_pick_frag },
+        .{ editor_bundle.mask_frag.?, reflection.editor_mask_frag },
+        .{ editor_bundle.outline_vert, reflection.fullscreen_vert },
+        .{ editor_bundle.outline_frag, reflection.editor_outline_frag },
     };
 
     inline for (stages) |pair| {

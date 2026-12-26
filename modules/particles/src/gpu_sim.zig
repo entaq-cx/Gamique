@@ -184,11 +184,18 @@ pub const GpuParticleEmitter = struct {
         self.rng_frame +%= 1;
 
         var emit_n: u32 = params.burst_count;
-        if (self.config.emit_rate > 0.0 and dt > 0.0) {
-            self.emit_accum += self.config.emit_rate * dt;
-            const rate_n: u32 = @intFromFloat(@floor(self.emit_accum));
+        if (std.math.isFinite(self.config.emit_rate) and self.config.emit_rate > 0.0 and dt > 0.0) {
+            const cap_f: f32 = @floatFromInt(@max(self.max_particles, 1));
+            const added = self.config.emit_rate * dt;
+            if (!std.math.isFinite(self.emit_accum) or self.emit_accum < 0.0) self.emit_accum = 0.0;
+            if (!std.math.isFinite(added) or added >= cap_f) {
+                self.emit_accum = cap_f;
+            } else {
+                self.emit_accum = std.math.clamp(self.emit_accum + added, 0.0, cap_f);
+            }
+            const rate_n: u32 = @intFromFloat(@floor(std.math.clamp(self.emit_accum, 0.0, cap_f)));
             if (rate_n > 0) {
-                self.emit_accum -= @floatFromInt(rate_n);
+                self.emit_accum = @max(0.0, self.emit_accum - @as(f32, @floatFromInt(rate_n)));
                 emit_n +|= rate_n;
             }
         }
@@ -352,3 +359,45 @@ pub const GpuParticleEmitter = struct {
         rp.drawIndirect(self.indirect_draw_buf, 0, 1);
     }
 };
+
+test "GpuParticleEmitter.recordPasses guards non-finite and huge emit_rate without panicking" {
+    const core = @import("gamique_core");
+    const platform = @import("gamique_platform");
+    const gpa = std.testing.allocator;
+
+    var win = try platform.MockWindow.init(.{ .width = 320, .height = 240 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(gpa, &win, .{});
+    defer dev.deinit();
+
+    const dummy_cs: rhi.ComputePipelineDesc = .{ .spirv = &.{0}, .threadcount_x = 64 };
+    const dummy_vs: rhi.ShaderDesc = .{ .stage = .vertex, .spirv = &.{0} };
+    const dummy_fs: rhi.ShaderDesc = .{ .stage = .fragment, .spirv = &.{0} };
+    const bundle: types.ParticleShaderBundle = .{
+        .emit_comp = dummy_cs,
+        .sim_comp = dummy_cs,
+        .render_vert = dummy_vs,
+        .render_frag = dummy_fs,
+    };
+    var emitter = try GpuParticleEmitter.init(&dev, bundle, .{ .max_particles = 64, .emit_rate = 0.0 }, .rgba8_unorm, null);
+    defer emitter.deinit(&dev);
+
+    var frame_arena = core.FrameArena.init(gpa);
+    defer frame_arena.deinit();
+
+    const bad_rates = [_]f32{ std.math.inf(f32), std.math.nan(f32), -5.0, 1.0e30 };
+    for (bad_rates) |r| {
+        frame_arena.reset();
+        var rg = graph.RenderGraph.init(frame_arena.allocator());
+        emitter.config.emit_rate = r;
+        try emitter.recordPasses(&rg, .swapchain, null, .{
+            .dt_s = 1.0 / 60.0,
+            .view_proj = math.Mat4.identity,
+            .view_mat = math.Mat4.identity,
+            .cam_right = math.Vec3.unit_x,
+            .cam_up = math.Vec3.unit_y,
+        });
+        try std.testing.expect(std.math.isFinite(emitter.emit_accum));
+        try std.testing.expect(emitter.last_emit_count <= 64);
+    }
+}

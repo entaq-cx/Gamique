@@ -121,6 +121,17 @@ pub const TextWrap = enum(u2) {
     word,
 };
 
+pub const TextOverflow = enum(u2) {
+    visible,
+    clip,
+    ellipsis,
+};
+
+pub const TextVerticalAlign = enum(u1) {
+    center,
+    top,
+};
+
 pub const FontSlot = enum(u2) {
     body = 0,
     mono = 1,
@@ -134,7 +145,9 @@ pub const TextBoxStyle = struct {
     font_size: f32 = 14.0,
     font_slot: FontSlot = .body,
     align_mode: TextAlign = .left,
+    valign: TextVerticalAlign = .center,
     wrap: TextWrap = .none,
+    overflow: TextOverflow = .visible,
     line_height_scale: f32 = 1.25,
     use_msdf: bool = false,
     outline_color: math.Color = math.Color.transparent,
@@ -194,6 +207,7 @@ pub const UiBox = struct {
     icon: font_mod.IconId = .none,
     icon_size: f32 = 16.0,
     icon_color: math.Color = math.Color.white,
+    icon_trailing: bool = false,
     cursor_shape: platform.CursorShape = .default,
     natural_size: math.Vec2 = math.Vec2.zero,
     cache_hash: u64 = 0,

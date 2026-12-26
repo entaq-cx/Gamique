@@ -143,6 +143,10 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
     });
 
     const rect = st.last_rect;
+    const pad: f32 = 8.0;
+    const rw = if (rect.w > 1.0) rect.w else 200.0;
+    const inner_w = @max(rw - pad * 2.0, 8.0);
+    const inner_h = @max(height - pad * 2.0, 8.0);
     var changed = false;
     const inter = ui.router.interactionFor(id, rect, .{ .clickable = true, .draggable = true });
 
@@ -156,8 +160,8 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
             var best_idx: i8 = -1;
             var best_d2: f32 = 16.0 * 16.0;
             for (pts, 0..) |pt, pi| {
-                const px = rect.x + pt.x * rect.w;
-                const py = rect.y + pt.y * rect.h;
+                const px = rect.x + pad + pt.x * inner_w;
+                const py = rect.y + pad + pt.y * inner_h;
                 const dx = ui.router.mouse_pos.x - px;
                 const dy = ui.router.mouse_pos.y - py;
                 const d2 = dx * dx + dy * dy;
@@ -170,8 +174,8 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
         }
         if (state.active_handle >= 0 and ui.router.mouse_down_left) {
             const idx: usize = @intCast(state.active_handle);
-            pts[idx].x = std.math.clamp((ui.router.mouse_pos.x - rect.x) / rect.w, 0.0, 1.0);
-            pts[idx].y = std.math.clamp((ui.router.mouse_pos.y - rect.y) / rect.h, 0.0, 1.0);
+            pts[idx].x = std.math.clamp((ui.router.mouse_pos.x - (rect.x + pad)) / inner_w, 0.0, 1.0);
+            pts[idx].y = std.math.clamp((ui.router.mouse_pos.y - (rect.y + pad)) / inner_h, 0.0, 1.0);
             changed = true;
         }
     }
@@ -184,20 +188,32 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
         try ui.addCurveRequest(.{ .box_idx = box_idx, .z_layer = style_mod.ZLayer.base, .p0 = math.Vec2.init(g, 0), .p1 = math.Vec2.init(g, 1), .color_start = grid_col, .color_end = grid_col, .thickness = 1.0, .normalized = true });
     }
 
+    const nx = pad / rw;
+    const ny = pad / @max(height, 16.0);
+    const mapNorm = struct {
+        fn f(p: math.Vec2, mx: f32, my: f32) math.Vec2 {
+            return math.Vec2.init(mx + p.x * (1.0 - 2.0 * mx), my + p.y * (1.0 - 2.0 * my));
+        }
+    }.f;
+    const mp0 = mapNorm(state.p0, nx, ny);
+    const mc1 = mapNorm(state.c1, nx, ny);
+    const mc2 = mapNorm(state.c2, nx, ny);
+    const mp3 = mapNorm(state.p3, nx, ny);
+
     // Tangent lines
     var tan_col = t.text_secondary;
     tan_col.a = 0.65;
-    try ui.addCurveRequest(.{ .box_idx = box_idx, .z_layer = style_mod.ZLayer.base + 1, .p0 = state.p0, .p1 = state.c1, .color_start = tan_col, .color_end = tan_col, .thickness = 1.25, .dash_period = 6.0, .normalized = true });
-    try ui.addCurveRequest(.{ .box_idx = box_idx, .z_layer = style_mod.ZLayer.base + 1, .p0 = state.p3, .p1 = state.c2, .color_start = tan_col, .color_end = tan_col, .thickness = 1.25, .dash_period = 6.0, .normalized = true });
+    try ui.addCurveRequest(.{ .box_idx = box_idx, .z_layer = style_mod.ZLayer.base + 1, .p0 = mp0, .p1 = mc1, .color_start = tan_col, .color_end = tan_col, .thickness = 1.25, .dash_period = 6.0, .normalized = true });
+    try ui.addCurveRequest(.{ .box_idx = box_idx, .z_layer = style_mod.ZLayer.base + 1, .p0 = mp3, .p1 = mc2, .color_start = tan_col, .color_end = tan_col, .thickness = 1.25, .dash_period = 6.0, .normalized = true });
 
     // Cubic Bezier curve
     try ui.addCurveRequest(.{
         .box_idx = box_idx,
         .z_layer = style_mod.ZLayer.base + 2,
-        .p0 = state.p0,
-        .p1 = state.c1,
-        .p2 = state.c2,
-        .p3 = state.p3,
+        .p0 = mp0,
+        .p1 = mc1,
+        .p2 = mc2,
+        .p3 = mp3,
         .color_start = t.accent,
         .color_end = t.success,
         .thickness = 2.75,
@@ -207,7 +223,6 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
     });
 
     // Control handle dots
-    const rw = if (rect.w > 1.0) rect.w else 200.0;
     const handles = [4]struct { p: math.Vec2, col: math.Color }{
         .{ .p = state.p0, .col = t.accent },
         .{ .p = state.c1, .col = t.warning },
@@ -218,7 +233,7 @@ pub fn curveEditor(ui: *UiContext, raw_label: []const u8, state: *BezierCurveSta
         try ui.addOverlayRect(.{
             .box_idx = box_idx,
             .z_layer = style_mod.ZLayer.base + 3,
-            .rect_rel = math.Rect.init(h.p.x * rw - 5.0, h.p.y * height - 5.0, 10.0, 10.0),
+            .rect_rel = math.Rect.init(pad + h.p.x * inner_w - 5.0, pad + h.p.y * inner_h - 5.0, 10.0, 10.0),
             .color = h.col,
             .border_color = math.Color.white,
             .border_width = 1.5,
@@ -254,9 +269,8 @@ pub fn gradientEditor(ui: *UiContext, raw_label: []const u8, stops: []GradientSt
 
     // Multi-stop gradient segments sorted by stop position `t`
     if (stops.len >= 2) {
-        const max_sorted = 64;
-        var order_buf: [max_sorted]usize = undefined;
-        const n = @min(stops.len, max_sorted);
+        const order_buf = try ui.frame_arena.alloc(usize, stops.len);
+        const n = stops.len;
         for (0..n) |i| order_buf[i] = i;
         var i: usize = 1;
         while (i < n) : (i += 1) {
@@ -334,10 +348,12 @@ pub fn gradientEditor(ui: *UiContext, raw_label: []const u8, stops: []GradientSt
 
     for (stops, 0..) |s, i| {
         const is_sel = (selected_stop.* == i);
+        const sx = std.math.clamp(s.t * rw - 5.0, 1.0, @max(1.0, rw - 11.0));
+        const sy = @max(1.0, height - 11.0);
         try ui.addOverlayRect(.{
             .box_idx = box_idx,
             .z_layer = style_mod.ZLayer.base + 2,
-            .rect_rel = math.Rect.init(s.t * rw - 5.0, height - 10.0, 10.0, 12.0),
+            .rect_rel = math.Rect.init(sx, sy, 10.0, 10.0),
             .color = s.color,
             .border_color = if (is_sel) t.accent else math.Color.white,
             .border_width = if (is_sel) 2.0 else 1.0,

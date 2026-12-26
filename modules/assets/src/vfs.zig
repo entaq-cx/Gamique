@@ -496,9 +496,27 @@ pub const Vfs = struct {
         return norm_path[prefix.len + 1 ..];
     }
 
+    fn normalizeVirtualPathAlloc(gpa: Allocator, stack_buf: *[512]u8, path: []const u8) !struct { slice: []const u8, heap: ?[]u8 } {
+        var trimmed = path;
+        while (trimmed.len > 0 and (trimmed[0] == '/' or trimmed[0] == '\\')) trimmed = trimmed[1..];
+        if (trimmed.len <= stack_buf.len) {
+            for (0..trimmed.len) |i| {
+                stack_buf[i] = if (trimmed[i] == '\\') '/' else trimmed[i];
+            }
+            return .{ .slice = stack_buf[0..trimmed.len], .heap = null };
+        }
+        const heap = try gpa.alloc(u8, trimmed.len);
+        for (0..trimmed.len) |i| {
+            heap[i] = if (trimmed[i] == '\\') '/' else trimmed[i];
+        }
+        return .{ .slice = heap, .heap = heap };
+    }
+
     pub fn readFileAlloc(self: *const Vfs, gpa: Allocator, virtual_path: []const u8, max_bytes: usize) ![]u8 {
         var pbuf: [512]u8 = undefined;
-        const norm = normalizeVirtualPath(&pbuf, virtual_path);
+        const norm_res = try normalizeVirtualPathAlloc(gpa, &pbuf, virtual_path);
+        defer if (norm_res.heap) |h| gpa.free(h);
+        const norm = norm_res.slice;
 
         for (self.mounts.items) |*m| {
             const rel = stripMountPrefix(m.prefix, norm) orelse continue;
@@ -506,7 +524,10 @@ pub const Vfs = struct {
                 .directory => |dir| {
                     const host_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, rel });
                     defer gpa.free(host_path);
-                    return core.compat.readFileAlloc(self.io, gpa, host_path, max_bytes) catch continue;
+                    return core.compat.readFileAlloc(self.io, gpa, host_path, max_bytes) catch |err| switch (err) {
+                        error.FileNotFound => continue,
+                        else => return err,
+                    };
                 },
                 .pak_owned => |*pak| {
                     return pak.readFileBounded(gpa, rel, max_bytes) catch |err| switch (err) {
@@ -527,7 +548,9 @@ pub const Vfs = struct {
 
     pub fn exists(self: *const Vfs, virtual_path: []const u8) bool {
         var pbuf: [512]u8 = undefined;
-        const norm = normalizeVirtualPath(&pbuf, virtual_path);
+        const norm_res = normalizeVirtualPathAlloc(self.gpa, &pbuf, virtual_path) catch return false;
+        defer if (norm_res.heap) |h| self.gpa.free(h);
+        const norm = norm_res.slice;
         for (self.mounts.items) |*m| {
             const rel = stripMountPrefix(m.prefix, norm) orelse continue;
             switch (m.kind) {

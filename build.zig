@@ -60,6 +60,7 @@ const ModuleGraph = struct {
     app: *std.Build.Module,
     gamique: *std.Build.Module,
     shaders: *std.Build.Module,
+    editor: *std.Build.Module,
 };
 
 fn makeLazyPath(b: *std.Build, p: []const u8) std.Build.LazyPath {
@@ -451,6 +452,10 @@ fn buildModuleGraph(
         .{ .ident = "particle_sim_comp", .path = "shaders/compiled/particle_sim.comp.json" },
         .{ .ident = "particle_render_vert", .path = "shaders/compiled/particle_render.vert.json" },
         .{ .ident = "particle_render_frag", .path = "shaders/compiled/particle_render.frag.json" },
+        .{ .ident = "editor_pick_vert", .path = "shaders/compiled/editor_pick.vert.json" },
+        .{ .ident = "editor_pick_frag", .path = "shaders/compiled/editor_pick.frag.json" },
+        .{ .ident = "editor_mask_frag", .path = "shaders/compiled/editor_mask.frag.json" },
+        .{ .ident = "editor_outline_frag", .path = "shaders/compiled/editor_outline.frag.json" },
     };
     for (reflection_inputs) |ri| {
         reflect_run.addPrefixedFileArg(b.fmt("{s}=", .{ri.ident}), b.path(ri.path));
@@ -469,6 +474,7 @@ fn buildModuleGraph(
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "gamique_rhi", .module = rhi_mod },
             .{ .name = "gamique_postprocess", .module = postprocess_mod },
             .{ .name = "gamique_debug_draw", .module = debug_draw_mod },
             .{ .name = "gamique_render2d", .module = render2d_mod },
@@ -476,6 +482,36 @@ fn buildModuleGraph(
             .{ .name = "gamique_particles", .module = particles_mod },
             .{ .name = "gamique_ui", .module = ui_mod },
             .{ .name = "gamique_shader_reflection", .module = shader_reflect_mod },
+        },
+    });
+
+    // Layer 4 — Editor-Only (Strictly stripped from shipped game builds)
+    const editor_mod = createOrExport(b, "gamique_editor", export_public, .{
+        .root_source_file = b.path("modules/editor/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique_core", .module = core_mod },
+            .{ .name = "gamique_math", .module = math_mod },
+            .{ .name = "gamique_ecs", .module = ecs_mod },
+            .{ .name = "gamique_reflect", .module = reflect_mod },
+            .{ .name = "gamique_platform", .module = platform_mod },
+            .{ .name = "gamique_input", .module = input_mod },
+            .{ .name = "gamique_rhi", .module = rhi_mod },
+            .{ .name = "gamique_graph", .module = graph_mod },
+            .{ .name = "gamique_debug_draw", .module = debug_draw_mod },
+            .{ .name = "gamique_render2d", .module = render2d_mod },
+            .{ .name = "gamique_render3d", .module = render3d_mod },
+            .{ .name = "gamique_anim", .module = anim_mod },
+            .{ .name = "gamique_particles", .module = particles_mod },
+            .{ .name = "gamique_nav", .module = nav_mod },
+            .{ .name = "gamique_ui", .module = ui_mod },
+            .{ .name = "gamique_assets", .module = assets_mod },
+            .{ .name = "gamique_audio", .module = audio_mod },
+            .{ .name = "gamique_physics2d", .module = physics2d_mod },
+            .{ .name = "gamique_physics3d", .module = physics3d_mod },
+            .{ .name = "gamique_scene", .module = scene_mod },
+            .{ .name = "gamique_shaders", .module = shaders_mod },
         },
     });
 
@@ -506,6 +542,7 @@ fn buildModuleGraph(
         .app = app_mod,
         .gamique = gamique_mod,
         .shaders = shaders_mod,
+        .editor = editor_mod,
     };
 }
 
@@ -1254,6 +1291,10 @@ pub fn build(b: *std.Build) void {
         .{ .src = "shaders/src/particle_sim.comp.hlsl", .stem = "particle_sim.comp", .stage = "compute" },
         .{ .src = "shaders/src/particle_render.vert.hlsl", .stem = "particle_render.vert", .stage = "vertex" },
         .{ .src = "shaders/src/particle_render.frag.hlsl", .stem = "particle_render.frag", .stage = "fragment" },
+        .{ .src = "shaders/src/editor_pick.vert.hlsl", .stem = "editor_pick.vert", .stage = "vertex" },
+        .{ .src = "shaders/src/editor_pick.frag.hlsl", .stem = "editor_pick.frag", .stage = "fragment" },
+        .{ .src = "shaders/src/editor_mask.frag.hlsl", .stem = "editor_mask.frag", .stage = "fragment" },
+        .{ .src = "shaders/src/editor_outline.frag.hlsl", .stem = "editor_outline.frag", .stage = "fragment" },
     };
     const TargetFmt = struct { flag: []const u8, ext: []const u8 };
     const formats = [_]TargetFmt{
@@ -1314,6 +1355,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "gamique_scene", .mod = test_mods.scene },
         .{ .name = "gamique_app", .mod = test_mods.app },
         .{ .name = "gamique_shaders", .mod = test_mods.shaders },
+        .{ .name = "gamique_editor", .mod = test_mods.editor },
         .{ .name = "gamique", .mod = test_mods.gamique },
     };
 
@@ -1622,34 +1664,35 @@ pub fn build(b: *std.Build) void {
     }
 
     // Automated SDL3 C-header ABI parity test
-    const sdl3_abi_mod = b.createModule(.{
-        .root_source_file = b.path("modules/sdl3/src/abi_parity_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    if (resolved_sdl3_prefix) |pfx| {
-        sdl3_abi_mod.addIncludePath(makeLazyPath(b, b.pathJoin(&.{ pfx, "include" })));
-    }
-    sdl3_abi_mod.addCSourceFile(.{
-        .file = b.path("modules/sdl3/src/abi_parity.c"),
-        .flags = &.{"-std=c11"},
-    });
-    const sdl3_abi_tests = b.addTest(.{
-        .name = "test_sdl3_header_abi",
-        .root_module = sdl3_abi_mod,
-    });
-    const run_sdl3_abi_tests = b.addRunArtifact(sdl3_abi_tests);
     const sdl3_abi_step = b.step("test-sdl3-abi", "Verify gamique_sdl3 c_api.zig enums, flags, and structs against <SDL3/SDL.h>");
-    sdl3_abi_step.dependOn(&run_sdl3_abi_tests.step);
-
     const has_sdl3_headers = blk: {
         const pfx = resolved_sdl3_prefix orelse break :blk false;
         const hdr = b.pathJoin(&.{ pfx, "include", "SDL3", "SDL.h" });
         break :blk anyFileExists(b, hdr);
     };
-    if (has_sdl3_headers and target.query.isNative()) {
-        test_step.dependOn(&run_sdl3_abi_tests.step);
+    if (has_sdl3_headers) {
+        const sdl3_abi_mod = b.createModule(.{
+            .root_source_file = b.path("modules/sdl3/src/abi_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        sdl3_abi_mod.addIncludePath(makeLazyPath(b, b.pathJoin(&.{ resolved_sdl3_prefix.?, "include" })));
+        sdl3_abi_mod.addCSourceFile(.{
+            .file = b.path("modules/sdl3/src/abi_parity.c"),
+            .flags = &.{"-std=c11"},
+        });
+        const sdl3_abi_tests = b.addTest(.{
+            .name = "test_sdl3_header_abi",
+            .root_module = sdl3_abi_mod,
+        });
+        const run_sdl3_abi_tests = b.addRunArtifact(sdl3_abi_tests);
+        sdl3_abi_step.dependOn(&run_sdl3_abi_tests.step);
+        if (target.query.isNative()) {
+            test_step.dependOn(&run_sdl3_abi_tests.step);
+        }
+    } else {
+        sdl3_abi_step.dependOn(&b.addFail("SDL3 headers not found. Run scripts/fetch_deps.ps1 (or scripts/fetch_deps.sh) or pass -Dsdl3-prefix=<path> to run test-sdl3-abi.").step);
     }
 
     // Box2D v3.2.0 ABI parity + live conformance tests (step always registered)
@@ -2270,6 +2313,105 @@ pub fn build(b: *std.Build) void {
     }
 
     // -----------------------------------------------------------------------
+    // Executable: `sandbox_10_demo` (Headless Milestone 0.10 Editor Verification)
+    // -----------------------------------------------------------------------
+    const demo_10_mods = buildModuleGraph(
+        b,
+        target,
+        optimize,
+        .null,
+        .null,
+        physics2d_backend,
+        physics3d_backend,
+        enable_profile,
+        enable_tracy,
+        false,
+    );
+    const demo_10_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_10_demo/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = demo_10_mods.gamique },
+            .{ .name = "gamique_editor", .module = demo_10_mods.editor },
+        },
+    });
+    const demo_10_exe = b.addExecutable(.{
+        .name = "sandbox_10_demo",
+        .root_module = demo_10_mod,
+    });
+    linkTracy(demo_10_exe.root_module, tracy_lib);
+    if (physics2d_backend == .box2d) {
+        if (box2d_lib) |b2_lib| demo_10_exe.root_module.linkLibrary(b2_lib);
+    }
+    if (physics3d_backend == .jolt) {
+        if (jolt_lib) |j_lib| {
+            demo_10_exe.root_module.linkLibrary(j_lib);
+            demo_10_exe.root_module.link_libcpp = true;
+        }
+    }
+    b.installArtifact(demo_10_exe);
+    const run_demo_10 = b.addRunArtifact(demo_10_exe);
+    run_demo_10.addPassthruArgs();
+    const demo_10_step = b.step("run-10-demo", "Run Milestone 0.10 headless editor verification demo");
+    demo_10_step.dependOn(&run_demo_10.step);
+
+    // -----------------------------------------------------------------------
+    // Executable: `sandbox_10_editor` (Live SDL3 GPU Gamique Engine Editor)
+    // -----------------------------------------------------------------------
+    const editor_app_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sandbox_10_editor/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = mods.gamique },
+            .{ .name = "gamique_editor", .module = mods.editor },
+            .{ .name = "gamique_shaders", .module = mods.shaders },
+        },
+    });
+    const editor_app_exe = b.addExecutable(.{
+        .name = "gamique_editor",
+        .root_module = editor_app_mod,
+    });
+    linkTracy(editor_app_exe.root_module, tracy_lib);
+    if (rhi_backend == .webgpu) {
+        linkWebGpu(b, editor_app_exe, target, resolved_webgpu_prefix, webgpu_lib_opt);
+    }
+    const run_editor_step = b.step("run-editor", "Build and launch the live Gamique Engine Editor (Milestone 0.10)");
+    const run_10_editor_step = b.step("run-10-editor", "Alias for run-editor");
+    if (rhi_backend != .webgpu or can_link_webgpu) {
+        if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+            linkSdl3(b, editor_app_exe, null, resolved_sdl3_prefix, install_sdl3_dll);
+        }
+        if (physics2d_backend == .box2d) {
+            if (box2d_lib) |b2_lib| editor_app_exe.root_module.linkLibrary(b2_lib);
+        }
+        if (physics3d_backend == .jolt) {
+            if (jolt_lib) |j_lib| {
+                editor_app_exe.root_module.linkLibrary(j_lib);
+                editor_app_exe.root_module.link_libcpp = true;
+            }
+        }
+        const install_editor = b.addInstallArtifact(editor_app_exe, .{});
+        b.getInstallStep().dependOn(&install_editor.step);
+
+        const run_editor = b.addRunArtifact(editor_app_exe);
+        run_editor.step.dependOn(&install_editor.step);
+        if (install_sdl3_dll) |dll_step| {
+            if (rhi_backend == .sdl3 or audio_backend == .sdl3) {
+                run_editor.step.dependOn(&dll_step.step);
+            }
+        }
+        run_editor.addPassthruArgs();
+        run_editor_step.dependOn(&run_editor.step);
+        run_10_editor_step.dependOn(&run_editor.step);
+    } else {
+        const fail = b.addFail(webgpu_missing_msg);
+        run_editor_step.dependOn(&fail.step);
+        run_10_editor_step.dependOn(&fail.step);
+    }
+
+    // -----------------------------------------------------------------------
     // Exploratory WASM Spike (`zig build wasm-spike`)
     // -----------------------------------------------------------------------
     const wasm_target = b.resolveTargetQuery(.{
@@ -2371,7 +2513,20 @@ pub fn build(b: *std.Build) void {
         \\    touchDecls(gq.rhi.backend_null.NullDevice, &sink);
         \\    touchDecls(gq.graph.RenderGraph, &sink);
         \\    touchDecls(gq.render2d.Render2D, &sink);
+        \\    touchDecls(gq.render3d.Render3D, &sink);
         \\    touchDecls(gq.render3d.PbrRenderer, &sink);
+        \\    touchDecls(gq.render3d.ibl, &sink);
+        \\    touchDecls(gq.render3d.IblEnvironment, &sink);
+        \\    touchDecls(gq.render3d.CubemapCpu, &sink);
+        \\    touchDecls(gq.render3d.shadows, &sink);
+        \\    touchDecls(gq.render3d.ShadowSystem, &sink);
+        \\    touchDecls(gq.render3d.gltf, &sink);
+        \\    touchDecls(gq.render3d.GltfScene, &sink);
+        \\    touchDecls(gq.render3d.SkeletonPose, &sink);
+        \\    touchDecls(gq.render3d.gpu_cull, &sink);
+        \\    touchDecls(gq.render3d.GpuCuller, &sink);
+        \\    touchDecls(gq.render3d.lights, &sink);
+        \\    touchDecls(gq.render3d.ClusteredLightGrid, &sink);
         \\    touchDecls(gq.anim.AnimationGraph, &sink);
         \\    touchDecls(gq.anim.AnimationGraphInstance, &sink);
         \\    touchDecls(gq.anim.Timeline, &sink);
@@ -2448,6 +2603,150 @@ pub fn build(b: *std.Build) void {
         \\}
     );
 
+    const editor_check_src = platform_check_files.add("editor_platform_check.zig",
+        \\const std = @import("std");
+        \\const ed = @import("gamique_editor");
+        \\
+        \\fn touchDecls(comptime T: type, sink: *usize) void {
+        \\    inline for (comptime std.meta.declarations(T)) |decl_name| {
+        \\        const val = @field(T, decl_name);
+        \\        switch (@typeInfo(@TypeOf(val))) {
+        \\            .@"fn" => |fn_info| {
+        \\                if (!fn_info.is_generic) {
+        \\                    sink.* +%= @intFromPtr(&val);
+        \\                }
+        \\            },
+        \\            else => {},
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\export fn gamique_editor_platform_check() usize {
+        \\    var sink: usize = 0;
+        \\    touchDecls(ed.EditorContext, &sink);
+        \\    touchDecls(ed.DockManager, &sink);
+        \\    touchDecls(ed.CommandHistory, &sink);
+        \\    touchDecls(ed.CommandRegistry, &sink);
+        \\    touchDecls(ed.SelectionManager, &sink);
+        \\    touchDecls(ed.GizmoState, &sink);
+        \\    touchDecls(ed.PickingPipeline, &sink);
+        \\    touchDecls(ed.PieSession, &sink);
+        \\    touchDecls(ed.GameModuleHost, &sink);
+        \\    touchDecls(ed.ExportModalState, &sink);
+        \\    touchDecls(ed.panels.outliner.OutlinerState, &sink);
+        \\    touchDecls(ed.panels.viewport.ViewportState, &sink);
+        \\    touchDecls(ed.panels.inspector.InspectorState, &sink);
+        \\    touchDecls(ed.panels.asset_browser.AssetBrowserState, &sink);
+        \\    touchDecls(ed.panels.console.ConsoleState, &sink);
+        \\    touchDecls(ed.panels.profiler.ProfilerPanelState, &sink);
+        \\    touchDecls(ed.docs.prefab_editor.PrefabEditorState, &sink);
+        \\    touchDecls(ed.docs.material_editor.MaterialEditorState, &sink);
+        \\    touchDecls(ed.docs.tilemap_editor.TilemapEditorState, &sink);
+        \\    touchDecls(ed.docs.timeline_editor.TimelineEditorState, &sink);
+        \\    touchDecls(ed.docs.ui_canvas_editor.UiCanvasEditorState, &sink);
+        \\    return sink;
+        \\}
+    );
+    const wasm_modules_check_src = platform_check_files.add("wasm_modules_check.zig",
+        \\const std = @import("std");
+        \\const gq = @import("gamique");
+        \\
+        \\pub const std_options: std.Options = .{
+        \\    .logFn = noopLog,
+        \\};
+        \\
+        \\fn noopLog(
+        \\    comptime _: std.log.Level,
+        \\    comptime _: @EnumLiteral(),
+        \\    comptime _: []const u8,
+        \\    _: anytype,
+        \\) void {}
+        \\
+        \\fn touchDecls(comptime T: type, sink: *usize) void {
+        \\    inline for (comptime std.meta.declarations(T)) |decl_name| {
+        \\        const val = @field(T, decl_name);
+        \\        switch (@typeInfo(@TypeOf(val))) {
+        \\            .@"fn" => |fn_info| {
+        \\                if (!fn_info.is_generic) {
+        \\                    sink.* +%= @intFromPtr(&val);
+        \\                }
+        \\            },
+        \\            else => {},
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\export fn gamique_wasm_modules_check() usize {
+        \\    var sink: usize = 0;
+        \\    touchDecls(gq.core.FrameArena, &sink);
+        \\    touchDecls(gq.core.TrackingAllocator, &sink);
+        \\    touchDecls(gq.core.AllocatorRegistry, &sink);
+        \\    touchDecls(gq.core.Profiler, &sink);
+        \\    touchDecls(gq.math.Vec3, &sink);
+        \\    touchDecls(gq.math.Mat4, &sink);
+        \\    touchDecls(gq.math.Quat, &sink);
+        \\    touchDecls(gq.ecs.World, &sink);
+        \\    touchDecls(gq.ecs.EventBus, &sink);
+        \\    touchDecls(gq.reflect.TypeRegistry, &sink);
+        \\    touchDecls(gq.platform.WebWindow, &sink);
+        \\    touchDecls(gq.platform.MockWindow, &sink);
+        \\    touchDecls(gq.platform.InputState, &sink);
+        \\    touchDecls(gq.platform.MainLoopRunner(gq.platform.WebWindow), &sink);
+        \\    touchDecls(gq.input.InputMappingContext, &sink);
+        \\    touchDecls(gq.rhi.backend_null.NullDevice, &sink);
+        \\    touchDecls(gq.graph.RenderGraph, &sink);
+        \\    touchDecls(gq.render2d.Render2D, &sink);
+        \\    touchDecls(gq.render2d.Tilemap, &sink);
+        \\    touchDecls(gq.render2d.TextureAtlas, &sink);
+        \\    touchDecls(gq.render3d.Render3D, &sink);
+        \\    touchDecls(gq.render3d.PbrRenderer, &sink);
+        \\    touchDecls(gq.render3d.Camera3D, &sink);
+        \\    touchDecls(gq.render3d.ibl, &sink);
+        \\    touchDecls(gq.render3d.shadows, &sink);
+        \\    touchDecls(gq.render3d.gpu_cull, &sink);
+        \\    touchDecls(gq.anim.AnimationGraph, &sink);
+        \\    touchDecls(gq.anim.AnimationGraphInstance, &sink);
+        \\    touchDecls(gq.anim.Timeline, &sink);
+        \\    touchDecls(gq.anim.SpriteAnimator, &sink);
+        \\    touchDecls(gq.anim.CutoutClip2D, &sink);
+        \\    touchDecls(gq.anim.Skeleton2DPose, &sink);
+        \\    touchDecls(gq.particles.CpuParticleEmitter, &sink);
+        \\    touchDecls(gq.particles.GpuParticleEmitter, &sink);
+        \\    touchDecls(gq.particles.RibbonTrail, &sink);
+        \\    touchDecls(gq.nav.NavGrid2D, &sink);
+        \\    touchDecls(gq.nav.NavMesh, &sink);
+        \\    touchDecls(gq.nav.NavMeshBuilder, &sink);
+        \\    touchDecls(gq.nav.FlowField2D, &sink);
+        \\    touchDecls(gq.nav.CrowdManager, &sink);
+        \\    touchDecls(gq.audio.codecs, &sink);
+        \\    touchDecls(gq.ui.UiContext, &sink);
+        \\    touchDecls(gq.ui.UiRenderer, &sink);
+        \\    touchDecls(gq.ui.UiCanvas, &sink);
+        \\    touchDecls(gq.ui.FontSystem, &sink);
+        \\    touchDecls(gq.ui.widgets, &sink);
+        \\    touchDecls(gq.physics2d.backend_builtin.BuiltinWorld, &sink);
+        \\    touchDecls(gq.physics3d.backend_builtin.BuiltinWorld, &sink);
+        \\    touchDecls(gq.scene.TransformPropagator, &sink);
+        \\    touchDecls(gq.scene.PrefabManager, &sink);
+        \\    touchDecls(gq.scene.SaveGameArchive, &sink);
+        \\    touchDecls(gq.scene.camera_controllers, &sink);
+        \\    return sink;
+        \\}
+    );
+    const wasm_modules_mod = b.createModule(.{
+        .root_source_file = wasm_modules_check_src,
+        .target = wasm_target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gamique", .module = wasm_mods.gamique },
+        },
+    });
+    const wasm_modules_obj = b.addObject(.{
+        .name = "check_wasm_modules",
+        .root_module = wasm_modules_mod,
+    });
+    check_platforms_step.dependOn(&wasm_modules_obj.step);
+
     for (desktop_targets) |dt| {
         const cross_target = b.resolveTargetQuery(dt.query);
         const cross_null = buildModuleGraph(b, cross_target, optimize, .null, .null, .builtin, .builtin, enable_profile, false, false);
@@ -2500,5 +2799,19 @@ pub fn build(b: *std.Build) void {
             .root_module = webgpu_mod,
         });
         check_platforms_step.dependOn(&webgpu_obj.step);
+
+        const editor_check_mod = b.createModule(.{
+            .root_source_file = editor_check_src,
+            .target = cross_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "gamique_editor", .module = cross_null.editor },
+            },
+        });
+        const editor_check_obj = b.addObject(.{
+            .name = b.fmt("check_editor_{s}", .{dt.label}),
+            .root_module = editor_check_mod,
+        });
+        check_platforms_step.dependOn(&editor_check_obj.step);
     }
 }

@@ -289,13 +289,22 @@ pub const AssetDatabase = struct {
 
     pub fn uuidForPath(self: *const AssetDatabase, path: []const u8) ?AssetUuid {
         var buf: [512]u8 = undefined;
+        var heap_norm: ?[]u8 = null;
+        defer if (heap_norm) |hn| self.gpa.free(hn);
         const norm = if (path.len <= buf.len) blk: {
             @memcpy(buf[0..path.len], path);
             for (buf[0..path.len]) |*ch| {
                 if (ch.* == '\\') ch.* = '/';
             }
             break :blk buf[0..path.len];
-        } else path;
+        } else blk: {
+            const hn = self.gpa.dupe(u8, path) catch return null;
+            for (hn) |*ch| {
+                if (ch.* == '\\') ch.* = '/';
+            }
+            heap_norm = hn;
+            break :blk hn;
+        };
         const idx = self.by_path.get(norm) orelse return null;
         return self.records.items[idx].uuid;
     }
@@ -308,12 +317,50 @@ pub const AssetDatabase = struct {
             try self.by_path.ensureUnusedCapacity(self.gpa, 1);
             if (meta.source_hash != 0) try self.by_hash.ensureUnusedCapacity(self.gpa, 1);
             const rec = &self.records.items[idx];
+            // If another record currently owns `norm`, detach it cleanly to avoid dangling path entries.
+            if (self.by_path.get(norm)) |other_idx| {
+                if (other_idx != idx) {
+                    const other = &self.records.items[other_idx];
+                    _ = self.by_path.remove(other.path);
+                    _ = self.by_uuid.remove(other.uuid);
+                    if (other.meta.source_hash != 0) {
+                        if (self.by_hash.get(other.meta.source_hash)) |h_uuid| {
+                            if (h_uuid.eql(other.uuid)) _ = self.by_hash.remove(other.meta.source_hash);
+                        }
+                    }
+                    other.uuid = AssetUuid.nil;
+                }
+            }
             _ = self.by_path.remove(rec.path);
             self.gpa.free(rec.path);
             rec.path = norm;
             rec.meta.deinit(self.gpa);
             rec.meta = meta;
             self.by_path.putAssumeCapacity(rec.path, idx);
+            if (meta.source_hash != 0) self.by_hash.putAssumeCapacity(meta.source_hash, meta.uuid);
+            return meta.uuid;
+        }
+
+        // If a different UUID registers at an already-occupied path, replace that record in place
+        // instead of orphaning it in `self.records`.
+        if (self.by_path.get(norm)) |existing_idx| {
+            try self.by_uuid.ensureUnusedCapacity(self.gpa, 1);
+            if (meta.source_hash != 0) try self.by_hash.ensureUnusedCapacity(self.gpa, 1);
+            const rec = &self.records.items[existing_idx];
+            _ = self.by_uuid.remove(rec.uuid);
+            if (rec.meta.source_hash != 0) {
+                if (self.by_hash.get(rec.meta.source_hash)) |h_uuid| {
+                    if (h_uuid.eql(rec.uuid)) _ = self.by_hash.remove(rec.meta.source_hash);
+                }
+            }
+            _ = self.by_path.remove(rec.path);
+            self.gpa.free(rec.path);
+            rec.meta.deinit(self.gpa);
+            rec.uuid = meta.uuid;
+            rec.path = norm;
+            rec.meta = meta;
+            self.by_uuid.putAssumeCapacity(rec.uuid, existing_idx);
+            self.by_path.putAssumeCapacity(rec.path, existing_idx);
             if (meta.source_hash != 0) self.by_hash.putAssumeCapacity(meta.source_hash, meta.uuid);
             return meta.uuid;
         }

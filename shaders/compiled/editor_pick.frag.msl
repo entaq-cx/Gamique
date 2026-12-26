@@ -1,0 +1,25 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_PickFragUniform
+{
+    uint entity_id;
+    uint flags;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct main0_out
+{
+    uint out_var_SV_Target0 [[color(0)]];
+};
+
+fragment main0_out main0(constant type_PickFragUniform& PickFragUniform [[buffer(0)]])
+{
+    main0_out out = {};
+    out.out_var_SV_Target0 = PickFragUniform.entity_id;
+    return out;
+}
+

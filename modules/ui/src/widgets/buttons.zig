@@ -20,11 +20,12 @@ fn lerpColor(a: math.Color, b: math.Color, t: f32) math.Color {
 }
 
 pub const ButtonOptions = struct {
-    width: style_mod.SizeSpec = .{ .fit_content = .{ .min = 60.0 } },
+    width: style_mod.SizeSpec = .{ .fit_content = .{ .min = 48.0 } },
     height: ?f32 = null,
     primary: bool = false,
     danger: bool = false,
     disabled: bool = false,
+    ghost: bool = false,
     icon: font_mod.IconId = .none,
 };
 
@@ -36,8 +37,9 @@ pub fn button(ui: *UiContext, raw_label: []const u8, opts: ButtonOptions) !Inter
         .clickable = !opts.disabled,
         .focusable = !opts.disabled,
         .disabled = opts.disabled,
+        .clip_children = true,
         .draw_background = true,
-        .draw_border = true,
+        .draw_border = !opts.ghost,
         .draw_text = parsed.display.len > 0,
         .draw_icon = opts.icon != .none,
     };
@@ -45,25 +47,32 @@ pub fn button(ui: *UiContext, raw_label: []const u8, opts: ButtonOptions) !Inter
     const inter = ui.router.interactionFor(id, if (prev_st) |s| s.last_rect else .{}, flags);
     const anim = try ui.smoothHoverActive(id, inter);
 
-    const base_bg = if (opts.primary) t.accent else if (opts.danger) t.danger else t.bg_elevated;
-    const hover_bg = if (opts.primary) t.accent_hover else if (opts.danger) lerpColor(t.danger, math.Color.white, 0.15) else t.bg_hover;
+    const base_bg = if (opts.primary) t.accent else if (opts.danger) t.danger else if (opts.ghost) math.Color.transparent else t.bg_elevated;
+    const hover_bg = if (opts.primary) t.accent_hover else if (opts.danger) lerpColor(t.danger, math.Color.white, 0.14) else t.bg_hover;
     var bg = lerpColor(base_bg, hover_bg, anim.hover_t);
     bg = lerpColor(bg, t.bg_active, anim.active_t * 0.65);
+    const bg_bot: ?math.Color = if (!opts.ghost) lerpColor(bg, math.Color.black, 0.08) else null;
 
     const fg = if (opts.disabled) t.text_disabled else if (opts.primary or opts.danger) t.text_on_accent else t.text_primary;
     const owned = try ui.dupeText(parsed.display);
+    const pad_x: f32 = switch (opts.width) {
+        .fixed => |fw| if (fw < 36.0) @max(2.0, fw * 0.16) else 10.0,
+        else => 10.0,
+    };
 
     _ = try ui.leafBox(.{
         .id = id,
         .layout = .{
             .width = opts.width,
             .height = .{ .fixed = opts.height orelse t.row_height },
-            .padding = style_mod.Edges.xy(12.0, 4.0),
-            .gap = 6.0,
+            .padding = style_mod.Edges.xy(pad_x, 2.0),
+            .gap = 5.0,
         },
         .paint = .{
             .bg_color = bg,
-            .border_color = if (inter.hovered or inter.focused) t.accent else t.border_subtle,
+            .bg_color_end = bg_bot,
+            .gradient_angle_rad = 0.0,
+            .border_color = if (inter.hovered or inter.focused) t.accent else if (opts.primary) t.accent_hover else t.border_subtle,
             .border_width = t.border_width,
             .corner_radius = style_mod.radiiUniform(t.corner_sm),
             .opacity = if (opts.disabled) 0.55 else 1.0,
@@ -73,9 +82,10 @@ pub fn button(ui: *UiContext, raw_label: []const u8, opts: ButtonOptions) !Inter
             .color = fg,
             .font_size = t.font_size_body,
             .align_mode = .center,
+            .overflow = .ellipsis,
         },
         .icon = opts.icon,
-        .icon_size = 14.0,
+        .icon_size = 13.0,
         .icon_color = fg,
         .cursor_shape = if (opts.disabled) .not_allowed else .pointer,
         .flags = flags,
@@ -84,19 +94,32 @@ pub fn button(ui: *UiContext, raw_label: []const u8, opts: ButtonOptions) !Inter
 }
 
 pub fn iconButton(ui: *UiContext, raw_label: []const u8, icon: font_mod.IconId, size: f32) !Interaction {
+    return iconButtonStyled(ui, raw_label, icon, size, false, null);
+}
+
+pub fn iconButtonStyled(
+    ui: *UiContext,
+    raw_label: []const u8,
+    icon: font_mod.IconId,
+    size: f32,
+    ghost: bool,
+    tint_override: ?math.Color,
+) !Interaction {
     const t = &ui.theme;
     const id = ui.makeId(raw_label);
     const flags: style_mod.UiFlags = .{
         .clickable = true,
         .focusable = true,
+        .clip_children = true,
         .draw_background = true,
-        .draw_border = true,
+        .draw_border = !ghost,
         .draw_icon = true,
     };
     const prev_st = ui.retained.getConst(id);
     const inter = ui.router.interactionFor(id, if (prev_st) |s| s.last_rect else .{}, flags);
     const anim = try ui.smoothHoverActive(id, inter);
-    const bg = lerpColor(lerpColor(t.bg_elevated, t.bg_hover, anim.hover_t), t.bg_active, anim.active_t);
+    const base_bg = if (ghost) math.Color.transparent else t.bg_elevated;
+    const bg = lerpColor(lerpColor(base_bg, t.bg_hover, anim.hover_t), t.bg_active, anim.active_t * 0.7);
 
     _ = try ui.leafBox(.{
         .id = id,
@@ -108,8 +131,8 @@ pub fn iconButton(ui: *UiContext, raw_label: []const u8, icon: font_mod.IconId, 
             .corner_radius = style_mod.radiiUniform(t.corner_sm),
         },
         .icon = icon,
-        .icon_size = size * 0.58,
-        .icon_color = t.text_primary,
+        .icon_size = @max(10.0, size * 0.58),
+        .icon_color = tint_override orelse if (ghost and !inter.hovered) t.text_secondary else t.text_primary,
         .cursor_shape = .pointer,
         .flags = flags,
     });
@@ -123,6 +146,7 @@ pub fn toggleButton(ui: *UiContext, raw_label: []const u8, active: *bool) !Inter
     const flags: style_mod.UiFlags = .{
         .clickable = true,
         .focusable = true,
+        .clip_children = true,
         .draw_background = true,
         .draw_border = true,
         .draw_text = true,
@@ -135,27 +159,28 @@ pub fn toggleButton(ui: *UiContext, raw_label: []const u8, active: *bool) !Inter
     }
     const anim = try ui.smoothHoverActive(id, inter);
     const base_bg = if (active.*) t.accent_muted else t.bg_elevated;
-    const bg = lerpColor(base_bg, if (active.*) t.accent else t.bg_hover, anim.hover_t * 0.6);
+    const bg = lerpColor(base_bg, if (active.*) t.accent else t.bg_hover, anim.hover_t * 0.55);
     const owned = try ui.dupeText(parsed.display);
 
     _ = try ui.leafBox(.{
         .id = id,
         .layout = .{
-            .width = .{ .fit_content = .{ .min = 56.0 } },
+            .width = .{ .fit_content = .{ .min = 44.0 } },
             .height = .{ .fixed = t.row_height },
-            .padding = style_mod.Edges.xy(10.0, 4.0),
+            .padding = style_mod.Edges.xy(9.0, 2.0),
         },
         .paint = .{
             .bg_color = bg,
-            .border_color = if (active.*) t.accent else t.border_subtle,
+            .border_color = if (active.*) t.accent else if (inter.hovered) t.border_strong else t.border_subtle,
             .border_width = t.border_width,
             .corner_radius = style_mod.radiiUniform(t.corner_sm),
         },
         .text = .{
             .text = owned,
             .color = if (active.*) t.text_primary else t.text_secondary,
-            .font_size = t.font_size_body,
+            .font_size = t.font_size_small,
             .align_mode = .center,
+            .overflow = .ellipsis,
         },
         .cursor_shape = .pointer,
         .flags = flags,
@@ -288,7 +313,7 @@ pub fn segmentedControl(ui: *UiContext, group_label: []const u8, options: []cons
             .border_width = t.border_width,
             .corner_radius = style_mod.radiiUniform(t.corner_sm),
         },
-        .flags = .{ .draw_background = true, .draw_border = true },
+        .flags = .{ .draw_background = true, .draw_border = true, .clip_children = true },
     });
     defer ui.closeBox();
 
@@ -298,6 +323,7 @@ pub fn segmentedControl(ui: *UiContext, group_label: []const u8, options: []cons
         const flags: style_mod.UiFlags = .{
             .clickable = true,
             .focusable = true,
+            .clip_children = true,
             .draw_background = true,
             .draw_text = true,
         };
@@ -311,19 +337,20 @@ pub fn segmentedControl(ui: *UiContext, group_label: []const u8, options: []cons
         _ = try ui.leafBox(.{
             .id = id,
             .layout = .{
-                .width = .{ .fit_content = .{ .min = 44.0 } },
+                .width = .{ .fit_content = .{ .min = 36.0 } },
                 .height = .{ .fixed = t.row_height - 4.0 },
-                .padding = style_mod.Edges.xy(10.0, 2.0),
+                .padding = style_mod.Edges.xy(8.0, 1.0),
             },
             .paint = .{
                 .bg_color = if (is_sel) t.accent else if (inter.hovered) t.bg_hover else math.Color.transparent,
-                .corner_radius = style_mod.radiiUniform(t.corner_sm - 1.0),
+                .corner_radius = style_mod.radiiUniform(@max(1.0, t.corner_sm - 1.0)),
             },
             .text = .{
                 .text = owned,
                 .color = if (is_sel) t.text_on_accent else t.text_secondary,
                 .font_size = t.font_size_small,
                 .align_mode = .center,
+                .overflow = .ellipsis,
             },
             .cursor_shape = .pointer,
             .flags = flags,

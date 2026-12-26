@@ -487,6 +487,7 @@ pub fn decodeFlac(gpa: Allocator, bytes: []const u8) !AudioClip {
 }
 
 fn appendFlacUtf8(gpa: Allocator, out: *std.ArrayList(u8), val: u32) !void {
+    if (val > 0x7FFF_FFFF) return error.InvalidArgument;
     if (val <= 0x7F) {
         try out.append(gpa, @intCast(val));
     } else if (val <= 0x7FF) {
@@ -521,6 +522,8 @@ fn appendFlacUtf8(gpa: Allocator, out: *std.ArrayList(u8), val: u32) !void {
 pub fn encodeFlacVerbatim16(gpa: Allocator, samples: []const f32, sample_rate: u32, channels: u8) ![]u8 {
     if (channels == 0 or channels > 8 or sample_rate == 0) return error.InvalidArgument;
     const frame_count = samples.len / @as(usize, channels);
+    const frame_count_u64: u64 = @intCast(frame_count);
+    if (frame_count_u64 > 0x000F_FFFF_FFFF) return error.InvalidArgument;
     const block_size: usize = 256;
 
     var out: std.ArrayList(u8) = .empty;
@@ -535,8 +538,8 @@ pub fn encodeFlacVerbatim16(gpa: Allocator, samples: []const f32, sample_rate: u
     si[10] = @intCast((sample_rate >> 12) & 0xFF);
     si[11] = @intCast((sample_rate >> 4) & 0xFF);
     si[12] = @intCast(((sample_rate & 0x0F) << 4) | (@as(u32, channels - 1) << 1)); // bps=16 -> (15 >> 4) = 0
-    si[13] = @intCast(((15 & 0x0F) << 4) | @as(u32, @intCast((frame_count >> 32) & 0x0F)));
-    std.mem.writeInt(u32, si[14..18], @intCast(frame_count & 0xFFFFFFFF), .big);
+    si[13] = @intCast(((15 & 0x0F) << 4) | @as(u32, @intCast((frame_count_u64 >> 32) & 0x0F)));
+    std.mem.writeInt(u32, si[14..18], @intCast(frame_count_u64 & 0xFFFFFFFF), .big);
     try out.appendSlice(gpa, &si);
 
     var cursor: usize = 0;
@@ -637,13 +640,10 @@ fn extractOggPackets(gpa: Allocator, bytes: []const u8) ![]OggPacket {
         @memset(check_buf[22..26], 0);
         if (oggCrc32(check_buf) != stored_crc) return error.CorruptOggChecksum;
 
-        // Lock onto first logical bitstream (BOS) and ignore foreign serial numbers
+        // Lock onto first logical bitstream (must carry BOS flag 0x02) and ignore foreign serial numbers
         if (target_serial == null) {
-            if ((header_type & 0x02) != 0) {
-                target_serial = serial;
-            } else {
-                target_serial = serial;
-            }
+            if ((header_type & 0x02) == 0) return error.InvalidOggStream;
+            target_serial = serial;
         }
         if (serial != target_serial.?) {
             pos += hdr_len + body_len;
@@ -716,6 +716,8 @@ const HuffNode = struct {
 const VorbisCodebook = struct {
     dim: u32 = 0,
     entries: u32 = 0,
+    used_entries: u32 = 0,
+    single_entry_sym: u32 = 0,
     lengths: []u8 = &.{},
     lookup_type: u8 = 0,
     min_val: f32 = 0.0,
@@ -736,6 +738,15 @@ const VorbisCodebook = struct {
         errdefer nodes.deinit(gpa);
         try nodes.append(gpa, .{}); // root = 0
 
+        self.used_entries = 0;
+        self.single_entry_sym = 0;
+        for (0..self.entries) |entry| {
+            if (self.lengths[entry] > 0) {
+                self.used_entries += 1;
+                self.single_entry_sym = @intCast(entry);
+            }
+        }
+
         var marker: [33]u32 = @splat(0);
         for (0..self.entries) |entry| {
             const len = self.lengths[entry];
@@ -743,8 +754,8 @@ const VorbisCodebook = struct {
             if (len > 32) return error.InvalidVorbisStream;
 
             const code = marker[len];
-            // Single-entry Vorbis codebook allows undersubscribed tree cleanly
-            if (self.entries > 1 and len < 32 and (code >> @intCast(len)) != 0) {
+            // Single-used-entry Vorbis codebook allows an undersubscribed tree cleanly.
+            if (self.used_entries > 1 and len < 32 and (code >> @intCast(len)) != 0) {
                 return error.InvalidVorbisStream;
             }
 
@@ -756,26 +767,29 @@ const VorbisCodebook = struct {
                         if (i == 1) {
                             marker[1] +%= 1;
                         } else {
-                            marker[i] = marker[i - 1] << 1;
+                            marker[i] = marker[i - 1] *% 2;
                         }
                         break;
                     }
                     marker[i] +%= 1;
                 }
+                var prev_code = code;
                 i = len + 1;
                 while (i <= 32) : (i += 1) {
-                    if ((marker[i] >> 1) == code) {
-                        marker[i] = marker[i - 1] << 1;
+                    if ((marker[i] >> 1) == prev_code) {
+                        prev_code = marker[i];
+                        marker[i] = marker[i - 1] *% 2;
                     } else {
                         break;
                     }
                 }
             }
 
-            // Insert (code, len) MSB-first into binary trie
+            // Insert (code, len) MSB-first into binary trie, rejecting prefix/leaf collisions.
             var cur: usize = 0;
             var bit_i: u8 = len;
             while (bit_i > 0) {
+                if (nodes.items[cur].symbol >= 0) return error.InvalidVorbisStream;
                 bit_i -= 1;
                 const bit: u1 = @intCast((code >> @intCast(bit_i)) & 1);
                 const child_idx = if (bit == 0) nodes.items[cur].left else nodes.items[cur].right;
@@ -788,6 +802,9 @@ const VorbisCodebook = struct {
                     cur = @intCast(child_idx);
                 }
             }
+            if (nodes.items[cur].symbol >= 0 or nodes.items[cur].left >= 0 or nodes.items[cur].right >= 0) {
+                return error.InvalidVorbisStream;
+            }
             nodes.items[cur].symbol = @intCast(entry);
         }
         self.tree = try nodes.toOwnedSlice(gpa);
@@ -795,10 +812,11 @@ const VorbisCodebook = struct {
 
     fn decodeScalar(self: *const VorbisCodebook, br: *BitReaderLsb) !u32 {
         if (self.tree.len == 0) return error.InvalidVorbisHuffman;
-        // Single-entry optimization: matches valid 1-entry codebooks regardless of bit value
-        if (self.entries == 1 and self.lengths.len == 1 and self.lengths[0] > 0) {
-            _ = try br.readBitsU32(@intCast(self.lengths[0]));
-            return 0;
+        // Single-used-entry bypass: matches valid 1-entry codebooks regardless of bit value.
+        if (self.used_entries == 1 and self.single_entry_sym < self.lengths.len) {
+            const bit_len = self.lengths[self.single_entry_sym];
+            if (bit_len > 0) _ = try br.readBitsU32(@intCast(bit_len));
+            return self.single_entry_sym;
         }
         var cur: usize = 0;
         var steps: u8 = 0;
@@ -898,27 +916,29 @@ const VorbisFloor1 = struct {
     }
 
     fn renderPoint(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) i32 {
-        const dy = y1 - y0;
-        const adx = x1 - x0;
+        const dy: i64 = @as(i64, y1) - @as(i64, y0);
+        const adx: i64 = @as(i64, x1) - @as(i64, x0);
         if (adx == 0) return y0;
-        const ady = if (dy < 0) -dy else dy;
-        const err = ady * (x - x0);
-        const off = @divTrunc(err, adx);
-        return if (dy < 0) y0 - off else y0 + off;
+        const ady: i64 = if (dy < 0) -dy else dy;
+        const err: i64 = ady * (@as(i64, x) - @as(i64, x0));
+        const off: i64 = @divTrunc(err, adx);
+        const res: i64 = if (dy < 0) @as(i64, y0) - off else @as(i64, y0) + off;
+        return @intCast(std.math.clamp(res, std.math.minInt(i32), std.math.maxInt(i32)));
     }
 
     fn renderLine(x0: i32, y0: i32, x1: i32, y1: i32, out: []f32) void {
-        const dy = y1 - y0;
-        const adx = x1 - x0;
+        const dy: i64 = @as(i64, y1) - @as(i64, y0);
+        const adx: i64 = @as(i64, x1) - @as(i64, x0);
         if (adx <= 0) return;
-        const ady = if (dy < 0) -dy else dy;
-        const base = @divTrunc(dy, adx);
-        var y = y0;
-        var err: i32 = 0;
-        const sy: i32 = if (dy < 0) base - 1 else base + 1;
-        const rem_ady = ady - @as(i32, @intCast(@abs(base))) * adx;
-        var x = x0;
-        if (x >= 0 and @as(usize, @intCast(x)) < out.len) {
+        const ady: i64 = if (dy < 0) -dy else dy;
+        const base: i64 = @divTrunc(dy, adx);
+        var y: i64 = y0;
+        var err: i64 = 0;
+        const sy: i64 = if (dy < 0) base - 1 else base + 1;
+        const abs_base: i64 = if (base < 0) -base else base;
+        const rem_ady: i64 = ady - abs_base * adx;
+        var x: i64 = x0;
+        if (x >= 0 and x < @as(i64, @intCast(out.len))) {
             out[@intCast(x)] *= floor1_inverse_db_table[@intCast(std.math.clamp(y, 0, 255))];
         }
         x += 1;
@@ -930,7 +950,7 @@ const VorbisFloor1 = struct {
             } else {
                 y += base;
             }
-            if (x >= 0 and @as(usize, @intCast(x)) < out.len) {
+            if (x >= 0 and x < @as(i64, @intCast(out.len))) {
                 out[@intCast(x)] *= floor1_inverse_db_table[@intCast(std.math.clamp(y, 0, 255))];
             }
         }
@@ -948,8 +968,11 @@ const VorbisFloor1 = struct {
 
         var final_y: [66]i32 = @splat(0);
         var step2_flag: [66]bool = @splat(false);
-        final_y[0] = @intCast(try br.readBitsU32(y_bits));
-        final_y[1] = @intCast(try br.readBitsU32(y_bits));
+        const y0 = try br.readBitsU32(y_bits);
+        const y1 = try br.readBitsU32(y_bits);
+        if (y0 >= range or y1 >= range) return error.InvalidVorbisStream;
+        final_y[0] = @intCast(y0);
+        final_y[1] = @intCast(y1);
 
         var offset: usize = 2;
         for (0..self.partitions) |pi| {
@@ -971,7 +994,9 @@ const VorbisFloor1 = struct {
                     if (book_idx >= 0) {
                         const bi: usize = @intCast(book_idx);
                         if (bi >= codebooks.len) return error.InvalidVorbisStream;
-                        final_y[offset] = @intCast(try codebooks[bi].decodeScalar(br));
+                        const raw_y = try codebooks[bi].decodeScalar(br);
+                        if (raw_y >= range) return error.InvalidVorbisStream;
+                        final_y[offset] = @intCast(raw_y);
                     } else {
                         final_y[offset] = 0;
                     }
@@ -994,6 +1019,7 @@ const VorbisFloor1 = struct {
                 @intCast(self.x_list[i]),
             );
             const val = final_y[i];
+            if (val < 0 or val >= @as(i32, @intCast(range))) return error.InvalidVorbisStream;
             const hi_room: i32 = @as(i32, @intCast(range)) - pred;
             const lo_room: i32 = pred;
             const room: i32 = @min(hi_room, lo_room) * 2;
@@ -1053,6 +1079,7 @@ const VorbisResidue = struct {
         codebooks: []const VorbisCodebook,
         ch_specs: [][]f32,
         do_not_decode: []const bool,
+        vq_tmp: []f32,
     ) !void {
         const ch_count = ch_specs.len;
         if (ch_count == 0) return;
@@ -1081,9 +1108,6 @@ const VorbisResidue = struct {
         defer gpa.free(class_buf);
         @memset(class_buf, 0);
 
-        const vq_tmp = try gpa.alloc(f32, 64);
-        defer gpa.free(vq_tmp);
-
         var pass: u8 = 0;
         while (pass < 8) : (pass += 1) {
             var p_idx: usize = 0;
@@ -1091,7 +1115,10 @@ const VorbisResidue = struct {
                 if (pass == 0) {
                     for (0..max_ch) |ch| {
                         if (self.res_type != 2 and do_not_decode[ch]) continue;
-                        var temp = classbook.decodeScalar(br) catch return;
+                        var temp = classbook.decodeScalar(br) catch |err| switch (err) {
+                            error.UnexpectedEof => return,
+                            else => return err,
+                        };
                         var ci: isize = @intCast(classwords_per_word);
                         while (ci > 0) {
                             ci -= 1;
@@ -1118,15 +1145,18 @@ const VorbisResidue = struct {
                         if (book_idx < 0 or @as(usize, @intCast(book_idx)) >= codebooks.len) continue;
                         const cb = &codebooks[@intCast(book_idx)];
                         if (cb.dim == 0) continue;
+                        if (cb.dim > vq_tmp.len) return error.InvalidVorbisStream;
                         const offset = begin + p_idx * samples_per_part;
 
                         switch (self.res_type) {
                             0 => { // interleaved within partition
                                 const step = samples_per_part / cb.dim;
                                 for (0..step) |si| {
-                                    const dim = @min(cb.dim, vq_tmp.len);
-                                    cb.decodeVqInto(br, vq_tmp[0..dim]) catch return;
-                                    for (0..dim) |di| {
+                                    cb.decodeVqInto(br, vq_tmp[0..cb.dim]) catch |err| switch (err) {
+                                        error.UnexpectedEof => return,
+                                        else => return err,
+                                    };
+                                    for (0..cb.dim) |di| {
                                         const idx = offset + si + di * step;
                                         if (idx < spec_len) ch_specs[ch][idx] += vq_tmp[di];
                                     }
@@ -1135,9 +1165,11 @@ const VorbisResidue = struct {
                             1 => { // sequential within partition
                                 var si: usize = 0;
                                 while (si < samples_per_part) : (si += cb.dim) {
-                                    const dim = @min(cb.dim, vq_tmp.len);
-                                    cb.decodeVqInto(br, vq_tmp[0..dim]) catch return;
-                                    for (0..dim) |di| {
+                                    cb.decodeVqInto(br, vq_tmp[0..cb.dim]) catch |err| switch (err) {
+                                        error.UnexpectedEof => return,
+                                        else => return err,
+                                    };
+                                    for (0..cb.dim) |di| {
                                         const idx = offset + si + di;
                                         if (idx < spec_len) ch_specs[ch][idx] += vq_tmp[di];
                                     }
@@ -1146,9 +1178,11 @@ const VorbisResidue = struct {
                             2 => { // multi-channel interleaved
                                 var si: usize = 0;
                                 while (si < samples_per_part) : (si += cb.dim) {
-                                    const dim = @min(cb.dim, vq_tmp.len);
-                                    cb.decodeVqInto(br, vq_tmp[0..dim]) catch return;
-                                    for (0..dim) |di| {
+                                    cb.decodeVqInto(br, vq_tmp[0..cb.dim]) catch |err| switch (err) {
+                                        error.UnexpectedEof => return,
+                                        else => return err,
+                                    };
+                                    for (0..cb.dim) |di| {
                                         const flat = offset + si + di;
                                         const dst_ch = flat % ch_count;
                                         const dst_k = flat / ch_count;
@@ -1306,7 +1340,7 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
     const sample_rate = std.mem.readInt(u32, id_pkt[12..16], .little);
     const bs0 = @as(usize, 1) << @intCast(id_pkt[28] & 0x0F);
     const bs1 = @as(usize, 1) << @intCast((id_pkt[28] >> 4) & 0x0F);
-    if (vorbis_ver != 0 or channels == 0 or channels > 8 or sample_rate == 0 or bs0 < 64 or bs1 < bs0 or bs1 > 8192) {
+    if (vorbis_ver != 0 or channels == 0 or channels > 8 or sample_rate == 0 or bs0 < 64 or bs1 < bs0 or bs1 > 8192 or (id_pkt[29] & 1) == 0) {
         return error.InvalidVorbisStream;
     }
 
@@ -1332,12 +1366,14 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
 
     const max_vorbis_codebook_entries: u32 = 1 << 20;
     const max_vorbis_lookup_vals: usize = 1 << 20;
+    var max_cb_dim: usize = 1;
     for (codebooks) |*cb| {
         const sync = try br.readBitsU32(24);
         if (sync != 0x564342) return error.InvalidVorbisStream;
         cb.dim = try br.readBitsU32(16);
         cb.entries = try br.readBitsU32(24);
         if (cb.entries > max_vorbis_codebook_entries) return error.InvalidVorbisStream;
+        if (cb.dim > max_cb_dim) max_cb_dim = cb.dim;
         cb.lengths = try gpa.alloc(u8, cb.entries);
         const ordered = try br.readBit();
         if (ordered == 1) {
@@ -1423,10 +1459,9 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
         for (0..fl.partitions) |pi| {
             const cls = fl.part_class[pi];
             for (0..fl.class_dims[cls]) |_| {
-                if (vals < fl.x_list.len) {
-                    fl.x_list[vals] = try br.readBitsU32(rangebits);
-                    vals += 1;
-                }
+                if (vals >= 65) return error.InvalidVorbisStream;
+                fl.x_list[vals] = try br.readBitsU32(rangebits);
+                vals += 1;
             }
         }
         fl.values = vals;
@@ -1440,6 +1475,7 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
     @memset(residues, .{});
     for (residues) |*res| {
         res.res_type = @intCast(try br.readBitsU32(16));
+        if (res.res_type > 2) return error.InvalidVorbisStream;
         res.begin = try br.readBitsU32(24);
         res.end = try br.readBitsU32(24);
         res.part_size = (try br.readBitsU32(24)) + 1;
@@ -1517,7 +1553,12 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
     defer gpa.free(prev_tail);
     @memset(prev_tail, 0.0);
     var prev_half_len: usize = 0;
+    var prev_blocksize: usize = 0;
     var have_prev = false;
+    var last_granule: u64 = 0;
+
+    const vq_tmp = try gpa.alloc(f32, max_cb_dim);
+    defer gpa.free(vq_tmp);
 
     const ch_specs = try gpa.alloc([]f32, channels);
     defer gpa.free(ch_specs);
@@ -1551,6 +1592,9 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
 
     const mode_bits = vorbisIlog(@as(u32, mode_count) - 1);
     for (packets[3..]) |pkt| {
+        if (pkt.granule_pos != 0 and pkt.granule_pos != std.math.maxInt(u64)) {
+            last_granule = pkt.granule_pos;
+        }
         if (pkt.data.len == 0) continue;
         var pbr: BitReaderLsb = .{ .data = pkt.data };
         const pkt_type = pbr.readBit() catch continue;
@@ -1607,7 +1651,7 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
             }
             const res_idx = mapping.submap_residue[si];
             if (sub_ch > 0 and res_idx < residues.len) {
-                try residues[res_idx].decode(gpa, &pbr, codebooks, sub_specs[0..sub_ch], sub_dnd[0..sub_ch]);
+                try residues[res_idx].decode(gpa, &pbr, codebooks, sub_specs[0..sub_ch], sub_dnd[0..sub_ch], vq_tmp);
             }
         }
 
@@ -1653,7 +1697,7 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
         const right_start = if (right_short) (3 * bs1 / 4 - bs0 / 4) else half;
         const right_end = if (right_short) (3 * bs1 / 4 + bs0 / 4) else blocksize;
 
-        const out_frames_this = if (have_prev) @min(prev_half_len, half) else 0;
+        const out_frames_this = if (have_prev) (prev_blocksize + blocksize) / 4 else 0;
         const frame_base = out_samples.items.len / channels;
         if (have_prev and out_frames_this > 0) {
             try out_samples.appendNTimes(gpa, 0.0, out_frames_this * channels);
@@ -1685,18 +1729,45 @@ pub fn decodeOggVorbis(gpa: Allocator, bytes: []const u8) !AudioClip {
 
             if (have_prev and out_frames_this > 0) {
                 const tail = prev_tail[ch * bs1 ..][0..prev_half_len];
-                for (0..out_frames_this) |i| {
-                    const sample = std.math.clamp(tail[i] + time_buf[i], -1.0, 1.0);
-                    out_samples.items[(frame_base + i) * channels + ch] = sample;
+                if (prev_blocksize == blocksize) {
+                    for (0..out_frames_this) |i| {
+                        const sample = std.math.clamp(tail[i] + time_buf[i], -1.0, 1.0);
+                        out_samples.items[(frame_base + i) * channels + ch] = sample;
+                    }
+                } else if (prev_blocksize > blocksize) {
+                    // LONG -> SHORT transition (Vorbis I §4.3.4)
+                    const off = (prev_blocksize - blocksize) / 4;
+                    for (0..off) |i| {
+                        out_samples.items[(frame_base + i) * channels + ch] = std.math.clamp(tail[i], -1.0, 1.0);
+                    }
+                    for (0..half) |j| {
+                        const sample = std.math.clamp(tail[off + j] + time_buf[j], -1.0, 1.0);
+                        out_samples.items[(frame_base + off + j) * channels + ch] = sample;
+                    }
+                } else {
+                    // SHORT -> LONG transition (Vorbis I §4.3.4)
+                    const off = (blocksize - prev_blocksize) / 4;
+                    for (0..prev_half_len) |j| {
+                        const sample = std.math.clamp(tail[j] + time_buf[off + j], -1.0, 1.0);
+                        out_samples.items[(frame_base + j) * channels + ch] = sample;
+                    }
+                    for (prev_half_len..out_frames_this) |j| {
+                        out_samples.items[(frame_base + j) * channels + ch] = std.math.clamp(time_buf[off + j], -1.0, 1.0);
+                    }
                 }
             }
             @memcpy(prev_tail[ch * bs1 ..][0..half], time_buf[half..blocksize]);
         }
         prev_half_len = half;
+        prev_blocksize = blocksize;
         have_prev = true;
     }
 
-    const total_frames = out_samples.items.len / @as(usize, channels);
+    var total_frames = out_samples.items.len / @as(usize, channels);
+    if (last_granule > 0 and total_frames > last_granule) {
+        total_frames = @intCast(last_granule);
+        out_samples.items.len = total_frames * @as(usize, channels);
+    }
     return .{
         .samples = try out_samples.toOwnedSlice(gpa),
         .sample_rate = sample_rate,
@@ -1892,5 +1963,214 @@ test "Vorbis I FFT IMDCT matches reference formula, Huffman trie decodes prefixe
         try std.testing.expect(try fl.decodeCurve(&br, &.{}, &curve));
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), curve[0], 1e-4);
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), curve[31], 1e-4);
+    }
+
+    // 4. Non-monotonic Huffman lengths [3, 3, 2, 4, 4, 4, 4, 4, 4, 4, 4] (Vorbis I §3.2.1)
+    {
+        const lens = [_]u8{ 3, 3, 2, 4, 4, 4, 4, 4, 4, 4, 4 };
+        const exp_codes = [_]u32{
+            0b000, 0b001, 0b01,
+            0b1000, 0b1001, 0b1010, 0b1011,
+            0b1100, 0b1101, 0b1110, 0b1111,
+        };
+        var cb: VorbisCodebook = .{
+            .dim = 1,
+            .entries = lens.len,
+            .lengths = try gpa.dupe(u8, &lens),
+        };
+        defer cb.deinit(gpa);
+        try cb.buildCodes(gpa);
+        for (exp_codes, lens, 0..) |code, l, sym| {
+            var byte: u8 = 0;
+            for (0..l) |bi| {
+                const bit: u8 = @intCast((code >> @intCast(l - 1 - bi)) & 1);
+                byte |= bit << @intCast(bi);
+            }
+            var br: BitReaderLsb = .{ .data = &.{byte} };
+            try std.testing.expectEqual(@as(u32, @intCast(sym)), try cb.decodeScalar(&br));
+        }
+    }
+
+    // 5. Floor 1 rejects val >= range without i32 overflow
+    {
+        var fl: VorbisFloor1 = .{ .partitions = 0, .mult = 3, .values = 2 }; // range = 86 (7 bits)
+        fl.x_list[0] = 0;
+        fl.x_list[1] = 32;
+        fl.prepareNeighbors();
+        // nonzero=1, y0=10, y1=90 (invalid >= 86, fits in 7 bits)
+        const bits: u32 = 1 | (10 << 1) | (90 << 8);
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, bits, .little);
+        var br: BitReaderLsb = .{ .data = &buf };
+        var curve: [32]f32 = undefined;
+        try std.testing.expectError(error.InvalidVorbisStream, fl.decodeCurve(&br, &.{}, &curve));
+    }
+
+    // 6. appendFlacUtf8 rejects >= 0x8000_0000
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try std.testing.expectError(error.InvalidArgument, appendFlacUtf8(gpa, &out, 0x8000_0000));
+    }
+
+    // 7. Full Ogg Vorbis SHORT->LONG->SHORT transition with non-zero VQ residue
+    {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var seq: u32 = 0;
+        const appendPage = struct {
+            fn push(list: *std.ArrayList(u8), alloc: Allocator, p_seq: *u32, header_type: u8, payload: []const u8) !void {
+                const p_start = list.items.len;
+                try list.appendSlice(alloc, "OggS");
+                try list.append(alloc, 0);
+                try list.append(alloc, header_type);
+                const gran: [8]u8 = @splat(0);
+                try list.appendSlice(alloc, &gran);
+                var ser: [4]u8 = undefined;
+                std.mem.writeInt(u32, &ser, 0xCAFE1234, .little);
+                try list.appendSlice(alloc, &ser);
+                var seq_b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &seq_b, p_seq.*, .little);
+                p_seq.* += 1;
+                try list.appendSlice(alloc, &seq_b);
+                try list.appendSlice(alloc, &.{ 0, 0, 0, 0 });
+                try list.append(alloc, 1);
+                try list.append(alloc, @intCast(payload.len));
+                try list.appendSlice(alloc, payload);
+                const crc = oggCrc32(list.items[p_start..]);
+                std.mem.writeInt(u32, list.items[p_start + 22 ..][0..4], crc, .little);
+            }
+        }.push;
+        const BitWriterLsb = struct {
+            buf: u64 = 0,
+            bits: u6 = 0,
+            fn write(self: *@This(), list: *std.ArrayList(u8), alloc: Allocator, val: u32, count: u6) !void {
+                self.buf |= @as(u64, val) << self.bits;
+                self.bits += count;
+                while (self.bits >= 8) {
+                    try list.append(alloc, @intCast(self.buf & 0xFF));
+                    self.buf >>= 8;
+                    self.bits -= 8;
+                }
+            }
+            fn flush(self: *@This(), list: *std.ArrayList(u8), alloc: Allocator) !void {
+                if (self.bits > 0) {
+                    try list.append(alloc, @intCast(self.buf & 0xFF));
+                    self.buf = 0;
+                    self.bits = 0;
+                }
+            }
+        };
+
+        // ID header: bs0=64 (2^6), bs1=256 (2^8)
+        var id_pkt: [30]u8 = @splat(0);
+        id_pkt[0] = 1;
+        @memcpy(id_pkt[1..7], "vorbis");
+        id_pkt[11] = 1;
+        std.mem.writeInt(u32, id_pkt[12..16], 48000, .little);
+        id_pkt[28] = (8 << 4) | 6;
+        id_pkt[29] = 1;
+        try appendPage(&out, gpa, &seq, 0x02, &id_pkt);
+        const cmt_pkt = [_]u8{ 3, 'v', 'o', 'r', 'b', 'i', 's', 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        try appendPage(&out, gpa, &seq, 0x00, &cmt_pkt);
+
+        // Setup: 2 codebooks (0 = 1-entry classbook, 1 = 1-entry dim=1 VQ returning ~0.25), 2 modes (short, long)
+        var setup: std.ArrayList(u8) = .empty;
+        defer setup.deinit(gpa);
+        try setup.appendSlice(gpa, &.{ 5, 'v', 'o', 'r', 'b', 'i', 's' });
+        var bw: BitWriterLsb = .{};
+        try bw.write(&setup, gpa, 1, 8); // 2 codebooks
+        // cb0: dim=1, entries=1, ordered len=1, lookup=0
+        try bw.write(&setup, gpa, 0x564342, 24);
+        try bw.write(&setup, gpa, 1, 16);
+        try bw.write(&setup, gpa, 1, 24);
+        try bw.write(&setup, gpa, 1, 1);
+        try bw.write(&setup, gpa, 0, 5);
+        try bw.write(&setup, gpa, 1, 1);
+        try bw.write(&setup, gpa, 0, 4);
+        // cb1: dim=1, entries=1, ordered len=1, lookup=2, min=0.25 (via mant=1, exp=-2 -> 786<<21 | 1)
+        try bw.write(&setup, gpa, 0x564342, 24);
+        try bw.write(&setup, gpa, 1, 16);
+        try bw.write(&setup, gpa, 1, 24);
+        try bw.write(&setup, gpa, 1, 1);
+        try bw.write(&setup, gpa, 0, 5);
+        try bw.write(&setup, gpa, 1, 1);
+        try bw.write(&setup, gpa, 2, 4);
+        try bw.write(&setup, gpa, (786 << 21) | 1, 32); // min_val = 0.25
+        try bw.write(&setup, gpa, 0, 32); // delta_val = 0
+        try bw.write(&setup, gpa, 0, 4); // val_bits = 1
+        try bw.write(&setup, gpa, 0, 1); // seq_p = false
+        try bw.write(&setup, gpa, 0, 1); // mult[0] = 0
+        // 1 time
+        try bw.write(&setup, gpa, 0, 6);
+        try bw.write(&setup, gpa, 0, 16);
+        // 1 floor1
+        try bw.write(&setup, gpa, 0, 6);
+        try bw.write(&setup, gpa, 1, 16);
+        try bw.write(&setup, gpa, 0, 5);
+        try bw.write(&setup, gpa, 0, 2); // mult=1
+        try bw.write(&setup, gpa, 7, 4); // rangebits=7
+        // 1 residue type 1
+        try bw.write(&setup, gpa, 0, 6);
+        try bw.write(&setup, gpa, 1, 16);
+        try bw.write(&setup, gpa, 0, 24); // begin
+        try bw.write(&setup, gpa, 16, 24); // end
+        try bw.write(&setup, gpa, 15, 24); // part_size = 16
+        try bw.write(&setup, gpa, 0, 6); // 1 classification
+        try bw.write(&setup, gpa, 0, 8); // classbook 0
+        try bw.write(&setup, gpa, 1, 3); // cascade pass 0 active
+        try bw.write(&setup, gpa, 0, 1); // no hi
+        try bw.write(&setup, gpa, 1, 8); // book[0][0] = cb1
+        // 1 mapping
+        try bw.write(&setup, gpa, 0, 6);
+        try bw.write(&setup, gpa, 0, 16);
+        try bw.write(&setup, gpa, 0, 1);
+        try bw.write(&setup, gpa, 0, 1);
+        try bw.write(&setup, gpa, 0, 2);
+        try bw.write(&setup, gpa, 0, 8);
+        try bw.write(&setup, gpa, 0, 8);
+        try bw.write(&setup, gpa, 0, 8);
+        // 2 modes: mode 0 = short, mode 1 = long
+        try bw.write(&setup, gpa, 1, 6);
+        try bw.write(&setup, gpa, 0, 1);
+        try bw.write(&setup, gpa, 0, 16);
+        try bw.write(&setup, gpa, 0, 16);
+        try bw.write(&setup, gpa, 0, 8);
+        try bw.write(&setup, gpa, 1, 1);
+        try bw.write(&setup, gpa, 0, 16);
+        try bw.write(&setup, gpa, 0, 16);
+        try bw.write(&setup, gpa, 0, 8);
+        try bw.write(&setup, gpa, 1, 1); // framing
+        try bw.flush(&setup, gpa);
+        try appendPage(&out, gpa, &seq, 0x00, setup.items);
+
+        // 3 audio packets: SHORT (mode 0) -> LONG (mode 1, prev=0, next=0) -> SHORT (mode 0)
+        const modes_seq = [_]u32{ 0, 1, 0 };
+        for (modes_seq, 0..) |m_idx, pi| {
+            var pkt: std.ArrayList(u8) = .empty;
+            defer pkt.deinit(gpa);
+            var pbw: BitWriterLsb = .{};
+            try pbw.write(&pkt, gpa, 0, 1); // audio packet
+            try pbw.write(&pkt, gpa, m_idx, 1); // mode_idx (1 bit)
+            if (m_idx == 1) {
+                try pbw.write(&pkt, gpa, 0, 1); // prev_win = short
+                try pbw.write(&pkt, gpa, 0, 1); // next_win = short
+            }
+            try pbw.write(&pkt, gpa, 1, 1); // floor nonzero
+            try pbw.write(&pkt, gpa, 255, 8); // y0 = 0 dB
+            try pbw.write(&pkt, gpa, 255, 8); // y1 = 0 dB
+            // Provide classbook + 16 residue symbol bits (all 0s -> single-entry cb0/cb1)
+            try pbw.write(&pkt, gpa, 0, 20);
+            try pbw.flush(&pkt, gpa);
+            try appendPage(&out, gpa, &seq, if (pi == 2) 0x04 else 0x00, pkt.items);
+        }
+
+        var clip = try decodeOggVorbis(gpa, out.items);
+        defer clip.deinit(gpa);
+        // Exact Vorbis I transition lengths: (64 + 256)/4 + (256 + 64)/4 = 80 + 80 = 160 frames
+        try std.testing.expectEqual(@as(usize, 160), clip.frame_count);
+        var peak: f32 = 0.0;
+        for (clip.samples) |s| peak = @max(peak, @abs(s));
+        try std.testing.expect(peak > 0.01);
     }
 }

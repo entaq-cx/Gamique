@@ -22,6 +22,9 @@ const CliOptions = struct {
     max_frames: ?u64 = null,
     driver: ?[:0]const u8 = null,
     validate: bool = false,
+    screenshot: ?[]const u8 = null,
+    theme: ?usize = null,
+    tab: ?usize = null,
 };
 
 fn parseCli(init: std.process.Init) CliOptions {
@@ -33,11 +36,61 @@ fn parseCli(init: std.process.Init) CliOptions {
             out.max_frames = std.fmt.parseInt(u64, arg["--frames=".len..], 10) catch null;
         } else if (std.mem.startsWith(u8, arg, "--driver=")) {
             out.driver = arg["--driver=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--screenshot=")) {
+            out.screenshot = arg["--screenshot=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--theme=")) {
+            out.theme = std.fmt.parseInt(usize, arg["--theme=".len..], 10) catch null;
+        } else if (std.mem.startsWith(u8, arg, "--tab=")) {
+            out.tab = std.fmt.parseInt(usize, arg["--tab=".len..], 10) catch null;
         } else if (std.mem.eql(u8, arg, "--validate")) {
             out.validate = true;
         }
     }
     return out;
+}
+
+fn writeBmp24(io: gq.core.Io, gpa: std.mem.Allocator, path: []const u8, w: u32, h: u32, pixels: []const u8, is_bgra: bool) !void {
+    const row_bytes = @as(usize, w) * 3;
+    const row_pad = (4 - (row_bytes % 4)) % 4;
+    const stride = row_bytes + row_pad;
+    const img_size = stride * @as(usize, h);
+    const total = 54 + img_size;
+    const buf = try gpa.alloc(u8, total);
+    defer gpa.free(buf);
+    @memset(buf, 0);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    std.mem.writeInt(u32, buf[2..6], @intCast(total), .little);
+    std.mem.writeInt(u32, buf[10..14], 54, .little);
+    std.mem.writeInt(u32, buf[14..18], 40, .little);
+    std.mem.writeInt(i32, buf[18..22], @intCast(w), .little);
+    std.mem.writeInt(i32, buf[22..26], -@as(i32, @intCast(h)), .little);
+    std.mem.writeInt(u16, buf[26..28], 1, .little);
+    std.mem.writeInt(u16, buf[28..30], 24, .little);
+    std.mem.writeInt(u32, buf[34..38], @intCast(img_size), .little);
+
+    var y: usize = 0;
+    while (y < h) : (y += 1) {
+        const dst_row = buf[54 + y * stride ..];
+        var x: usize = 0;
+        while (x < w) : (x += 1) {
+            const si = (y * @as(usize, w) + x) * 4;
+            if (si + 3 >= pixels.len) break;
+            if (is_bgra) {
+                dst_row[x * 3 + 0] = pixels[si + 0];
+                dst_row[x * 3 + 1] = pixels[si + 1];
+                dst_row[x * 3 + 2] = pixels[si + 2];
+            } else {
+                dst_row[x * 3 + 0] = pixels[si + 2];
+                dst_row[x * 3 + 1] = pixels[si + 1];
+                dst_row[x * 3 + 2] = pixels[si + 0];
+            }
+        }
+    }
+    if (std.fs.path.dirname(path)) |dir| {
+        try gq.core.compat.makePath(io, dir);
+    }
+    try gq.core.compat.writeFileAll(io, path, buf);
 }
 
 const PreviewCtx = struct {
@@ -119,18 +172,28 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = try gq.ui.UiContext.init(tracked_gpa, &device, .{
         .shaders = shaders.ui_bundle,
+        .font_atlas_width = 1024,
+        .font_atlas_height = 1024,
     });
     defer ui.deinit(&device);
+    ui.fonts.loadSystemDefaults(io);
     ui.fonts.setMsdfFont(&msdf_font);
 
     var input: gq.platform.InputState = .{};
     var clock = gq.platform.FrameClock.init(io, 60);
 
     // Interactive widget state
-    var theme_idx: usize = 0;
+    var theme_idx: usize = @min(cli.theme orelse 0, 2);
+    if (theme_idx != 0) {
+        ui.setThemePreset(switch (theme_idx) {
+            1 => .slate_light,
+            2 => .high_contrast,
+            else => .obsidian,
+        });
+    }
     var dpi_idx: usize = 0;
     const dpi_values = [_]f32{ 1.0, 1.25, 1.5, 2.0 };
-    var active_tab: usize = 0;
+    var active_tab: usize = @min(cli.tab orelse 0, 2);
     var modal_open = false;
     var check_a = true;
     var check_b = false;
@@ -162,15 +225,21 @@ pub fn main(init: std.process.Init) !void {
     var preview_angle: f32 = 0.0;
     var split_ratio: f32 = 0.5;
     var frame_count: u64 = 0;
+    const target_frames: u64 = cli.max_frames orelse if (cli.screenshot != null) 4 else 0;
+    var shot_tex: gq.rhi.TextureHandle = .invalid;
+    var shot_w: u32 = 0;
+    var shot_h: u32 = 0;
+    defer if (shot_tex.isValid()) device.destroyTexture(shot_tex);
     defer device.waitIdle();
 
     while (true) {
         const poll = win.pollEvents(&input);
         if (poll.quit_requested or input.isKeyJustPressed(.escape)) break;
-        if (cli.max_frames) |mf| {
-            if (frame_count >= mf) break;
+        if (cli.max_frames != null or cli.screenshot != null) {
+            if (frame_count >= target_frames) break;
         }
         if (poll.minimized) continue;
+        const is_shot_frame = (cli.screenshot != null) and (frame_count + 1 == target_frames);
 
         const dt = clock.tick(io);
         preview_angle += dt * 0.9;
@@ -273,8 +342,8 @@ pub fn main(init: std.process.Init) !void {
                 const vw = try gq.ui.widgets.beginVirtualList(&ui, "huge_list", 100_000, 24.0, .{ .fixed = 240.0 });
                 for (vw.first_index..vw.end_index) |row| {
                     const txt = try ui.fmtText("Entity #{d:0>6} — Active Transform3D", .{row});
-                    _ = try gq.ui.widgets.treeNode(&ui, txt, 0, (row % 5 == 0), selected_tree == row, false);
-                    if (ui.interactionFor(ui.makeId(txt)).clicked) selected_tree = row;
+                    const tn = try gq.ui.widgets.treeNode(&ui, txt, 0, (row % 5 == 0), selected_tree == row, false);
+                    if (tn.clicked) selected_tree = row;
                 }
                 try gq.ui.widgets.endVirtualList(&ui, vw);
 
@@ -393,10 +462,28 @@ pub fn main(init: std.process.Init) !void {
             }.exec,
         });
 
+        var ui_target: gq.graph.TargetRef = .swapchain;
+        if (is_shot_frame) {
+            const sw = @max(win.pixel_width, 1);
+            const sh = @max(win.pixel_height, 1);
+            if (!shot_tex.isValid() or shot_w != sw or shot_h != sh) {
+                if (shot_tex.isValid()) device.destroyTexture(shot_tex);
+                shot_tex = try device.createTexture(.{
+                    .width = sw,
+                    .height = sh,
+                    .format = device.swapchainFormat(),
+                    .usage = .{ .color_target = true, .sampler = true },
+                    .label = "sandbox08.screenshot",
+                });
+                shot_w = sw;
+                shot_h = sh;
+            }
+            ui_target = .{ .external = shot_tex };
+        }
         _ = try rg.addGraphicsPass(.{
             .name = "pass.ui",
             .color_targets = &.{.{
-                .target = .swapchain,
+                .target = ui_target,
                 .load_op = .clear,
                 .store_op = .store,
                 .clear_color = ui.theme.bg_canvas,
@@ -416,7 +503,23 @@ pub fn main(init: std.process.Init) !void {
             u_ctx.vp_w = sc.width;
             u_ctx.vp_h = sc.height;
             _ = try rg.executeWithPool(&device, &cmd, &transient_pool, frame_count, null, null);
+            var shot_rh: ?gq.rhi.ReadbackHandle = null;
+            if (is_shot_frame and shot_tex.isValid()) {
+                var cp_shot = try device.beginCopyPass(&cmd);
+                shot_rh = try cp_shot.downloadTexture(shot_tex, .{ .x = 0, .y = 0, .width = shot_w, .height = shot_h });
+                cp_shot.end();
+            }
             try device.submit(&cmd);
+            if (shot_rh) |rh| {
+                defer device.destroyReadback(rh);
+                try device.waitReadback(rh);
+                const rb_buf = try tracked_gpa.alloc(u8, @as(usize, shot_w) * @as(usize, shot_h) * 4);
+                defer tracked_gpa.free(rb_buf);
+                const rb_bytes = try device.readbackData(rh, rb_buf);
+                const fmt = device.swapchainFormat();
+                const is_bgra = (fmt == .bgra8_unorm);
+                try writeBmp24(io, tracked_gpa, cli.screenshot.?, shot_w, shot_h, rb_bytes, is_bgra);
+            }
         } else {
             device.cancel(&cmd);
         }

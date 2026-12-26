@@ -67,9 +67,10 @@ pub const Tilemap = struct {
     chunks: []TileChunk,
 
     pub fn init(gpa: Allocator, config: TilemapConfig) !Tilemap {
-        const cx = @max(1, (config.width_tiles + chunk_dim - 1) / chunk_dim);
-        const cy = @max(1, (config.height_tiles + chunk_dim - 1) / chunk_dim);
-        const total = @as(usize, cx) * @as(usize, cy);
+        const cx: u32 = if (config.width_tiles == 0) 1 else (config.width_tiles - 1) / chunk_dim + 1;
+        const cy: u32 = if (config.height_tiles == 0) 1 else (config.height_tiles - 1) / chunk_dim + 1;
+        _ = std.math.mul(u32, cx, cy) catch return error.TilemapTooLarge;
+        const total = std.math.mul(usize, @as(usize, cx), @as(usize, cy)) catch return error.TilemapTooLarge;
         const chunks = try gpa.alloc(TileChunk, total);
 
         const chunk_px = @as(f32, @floatFromInt(chunk_dim)) * config.tile_size;
@@ -256,8 +257,8 @@ pub const Tilemap = struct {
         return stats;
     }
 
-    inline fn blocksLightAt(self: *const Tilemap, tx: i32, ty: i32) bool {
-        if (tx < 0 or ty < 0) return false;
+    inline fn blocksLightAt(self: *const Tilemap, tx: i64, ty: i64) bool {
+        if (tx < 0 or ty < 0 or tx >= @as(i64, self.config.width_tiles) or ty >= @as(i64, self.config.height_tiles)) return false;
         const ux: u32 = @intCast(tx);
         const uy: u32 = @intCast(ty);
         const t = self.getTile(ux, uy) orelse return false;
@@ -320,7 +321,7 @@ pub const Tilemap = struct {
         // 1. Merge horizontal top/bottom exposed edges row by row
         var y = y0;
         while (y <= y1) : (y += 1) {
-            const iy: i32 = @intCast(y);
+            const iy: i64 = @intCast(y);
             const wy_bot = self.config.origin.y + @as(f32, @floatFromInt(y)) * ts;
             const wy_top = wy_bot + ts;
 
@@ -328,7 +329,7 @@ pub const Tilemap = struct {
             var run_start: ?u32 = null;
             var x = x0;
             while (x <= x1) : (x += 1) {
-                const ix: i32 = @intCast(x);
+                const ix: i64 = @intCast(x);
                 const exposed = self.blocksLightAt(ix, iy) and !self.blocksLightAt(ix, iy - 1);
                 if (exposed) {
                     if (run_start == null) run_start = x;
@@ -343,7 +344,7 @@ pub const Tilemap = struct {
             if (run_start) |sx| {
                 try out.append(gpa, .{
                     .a = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(sx)) * ts, .y = wy_bot },
-                    .b = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(x1 + 1)) * ts, .y = wy_bot },
+                    .b = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(@as(u64, x1) + 1)) * ts, .y = wy_bot },
                 });
             }
 
@@ -351,7 +352,7 @@ pub const Tilemap = struct {
             run_start = null;
             x = x0;
             while (x <= x1) : (x += 1) {
-                const ix: i32 = @intCast(x);
+                const ix: i64 = @intCast(x);
                 const exposed = self.blocksLightAt(ix, iy) and !self.blocksLightAt(ix, iy + 1);
                 if (exposed) {
                     if (run_start == null) run_start = x;
@@ -365,7 +366,7 @@ pub const Tilemap = struct {
             }
             if (run_start) |sx| {
                 try out.append(gpa, .{
-                    .a = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(x1 + 1)) * ts, .y = wy_top },
+                    .a = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(@as(u64, x1) + 1)) * ts, .y = wy_top },
                     .b = .{ .x = self.config.origin.x + @as(f32, @floatFromInt(sx)) * ts, .y = wy_top },
                 });
             }
@@ -374,7 +375,7 @@ pub const Tilemap = struct {
         // 2. Merge vertical left/right exposed edges column by column
         var x = x0;
         while (x <= x1) : (x += 1) {
-            const ix: i32 = @intCast(x);
+            const ix: i64 = @intCast(x);
             const wx_left = self.config.origin.x + @as(f32, @floatFromInt(x)) * ts;
             const wx_right = wx_left + ts;
 
@@ -382,7 +383,7 @@ pub const Tilemap = struct {
             var run_start: ?u32 = null;
             var cy = y0;
             while (cy <= y1) : (cy += 1) {
-                const iy: i32 = @intCast(cy);
+                const iy: i64 = @intCast(cy);
                 const exposed = self.blocksLightAt(ix, iy) and !self.blocksLightAt(ix - 1, iy);
                 if (exposed) {
                     if (run_start == null) run_start = cy;
@@ -396,7 +397,7 @@ pub const Tilemap = struct {
             }
             if (run_start) |sy| {
                 try out.append(gpa, .{
-                    .a = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(y1 + 1)) * ts },
+                    .a = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(@as(u64, y1) + 1)) * ts },
                     .b = .{ .x = wx_left, .y = self.config.origin.y + @as(f32, @floatFromInt(sy)) * ts },
                 });
             }
@@ -405,7 +406,7 @@ pub const Tilemap = struct {
             run_start = null;
             cy = y0;
             while (cy <= y1) : (cy += 1) {
-                const iy: i32 = @intCast(cy);
+                const iy: i64 = @intCast(cy);
                 const exposed = self.blocksLightAt(ix, iy) and !self.blocksLightAt(ix + 1, iy);
                 if (exposed) {
                     if (run_start == null) run_start = cy;
@@ -420,7 +421,7 @@ pub const Tilemap = struct {
             if (run_start) |sy| {
                 try out.append(gpa, .{
                     .a = .{ .x = wx_right, .y = self.config.origin.y + @as(f32, @floatFromInt(sy)) * ts },
-                    .b = .{ .x = wx_right, .y = self.config.origin.y + @as(f32, @floatFromInt(y1 + 1)) * ts },
+                    .b = .{ .x = wx_right, .y = self.config.origin.y + @as(f32, @floatFromInt(@as(u64, y1) + 1)) * ts },
                 });
             }
         }
@@ -560,4 +561,10 @@ test "Tilemap.submitVisible normalizes negative view_rect and guards non-finite 
     const inf_stats = map.submitVisible(&r2d, &atlas, math.Rect.init(1.0e20, 1.0e20, 1.0e20, 1.0e20));
     try std.testing.expectEqual(@as(u32, 0), inf_stats.submitted_tiles);
     try std.testing.expectEqual(inf_stats.total_chunks, inf_stats.culled_chunks);
+
+    // Overflowing tile counts must return error.TilemapTooLarge cleanly.
+    try std.testing.expectError(error.TilemapTooLarge, Tilemap.init(std.testing.allocator, .{
+        .width_tiles = std.math.maxInt(u32),
+        .height_tiles = std.math.maxInt(u32),
+    }));
 }

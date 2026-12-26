@@ -105,6 +105,61 @@ pub const CompileError = error{
     OutOfMemory,
 };
 
+pub const PassKind = enum(u8) {
+    graphics = 0,
+    compute = 1,
+};
+
+pub const PassDebugInfo = struct {
+    name_buf: [64]u8 = @splat(0),
+    name_len: u8 = 0,
+    kind: PassKind = .graphics,
+    exec_index: u16 = 0,
+    read_count: u16 = 0,
+    write_count: u16 = 0,
+
+    pub inline fn name(self: *const PassDebugInfo) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+pub const TransientDebugInfo = struct {
+    id: ResourceId = 0,
+    name_buf: [64]u8 = @splat(0),
+    name_len: u8 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    format: rhi.TextureFormat = .rgba8_unorm,
+    sample_count: rhi.SampleCount = .x1,
+    sampleable: bool = false,
+    color_target: bool = false,
+    depth_target: bool = false,
+    first_use: u16 = 0,
+    last_use: u16 = 0,
+    used: bool = false,
+    /// Intentionally left `.invalid` in `captureSnapshot` so ephemeral
+    /// `TransientTexturePool` handles are never sampled by a later UI pass.
+    resolved_handle: rhi.TextureHandle = .invalid,
+
+    pub inline fn name(self: *const TransientDebugInfo) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+/// Persistent copy of a compiled frame's `RenderGraph` DAG and transient aliasing stats
+/// that remains valid after `FrameArena.reset()` for inspection by `gamique_editor`.
+pub const RenderGraphSnapshot = struct {
+    passes: []PassDebugInfo = &.{},
+    transients: []TransientDebugInfo = &.{},
+    aliasing: pool_mod.AliasingStats = .{},
+
+    pub fn deinit(self: *RenderGraphSnapshot, gpa: Allocator) void {
+        if (self.passes.len > 0) gpa.free(self.passes);
+        if (self.transients.len > 0) gpa.free(self.transients);
+        self.* = .{};
+    }
+};
+
 const TransientRecord = struct {
     id: ResourceId,
     name: []const u8,
@@ -828,6 +883,72 @@ pub const RenderGraph = struct {
             try self.executePass(device, cmd, self.passes.items[pass_idx], profiler, io);
         }
     }
+
+    /// Captures a GPA-owned debug snapshot of the compiled pass order, transient
+    /// resource lifetimes, and aliasing stats for editor inspection.
+    pub fn captureSnapshot(
+        self: *const RenderGraph,
+        gpa: Allocator,
+        aliasing: pool_mod.AliasingStats,
+    ) !RenderGraphSnapshot {
+        const order = self.execution_order.items;
+        const passes = try gpa.alloc(PassDebugInfo, order.len);
+        errdefer gpa.free(passes);
+
+        for (order, 0..) |pass_idx, exec_i| {
+            const node = self.passes.items[pass_idx];
+            var info: PassDebugInfo = .{
+                .exec_index = @intCast(exec_i),
+            };
+            switch (node) {
+                .graphics => |gp| {
+                    info.kind = .graphics;
+                    const n = @min(gp.name.len, info.name_buf.len);
+                    if (n > 0) @memcpy(info.name_buf[0..n], gp.name[0..n]);
+                    info.name_len = @intCast(n);
+                    info.read_count = @intCast(gp.reads.len);
+                    info.write_count = @intCast(gp.writes.len + gp.color_targets.len + @intFromBool(gp.depth_target != null));
+                },
+                .compute => |cp| {
+                    info.kind = .compute;
+                    const n = @min(cp.name.len, info.name_buf.len);
+                    if (n > 0) @memcpy(info.name_buf[0..n], cp.name[0..n]);
+                    info.name_len = @intCast(n);
+                    info.read_count = @intCast(cp.reads.len);
+                    info.write_count = @intCast(cp.writes.len + cp.storage_textures.len + cp.storage_buffers.len);
+                },
+            }
+            passes[exec_i] = info;
+        }
+
+        const transients = try gpa.alloc(TransientDebugInfo, self.transients.items.len);
+        for (self.transients.items, 0..) |rec, i| {
+            var ti: TransientDebugInfo = .{
+                .id = rec.id,
+                .width = rec.desc.width,
+                .height = rec.desc.height,
+                .format = rec.desc.format,
+                .sample_count = rec.desc.sample_count,
+                .sampleable = rec.desc.usage.sampler,
+                .color_target = rec.desc.usage.color_target,
+                .depth_target = rec.desc.usage.depth_stencil_target,
+                .first_use = rec.first_use,
+                .last_use = rec.last_use,
+                .used = rec.used,
+                .resolved_handle = .invalid,
+            };
+            const n = @min(rec.name.len, ti.name_buf.len);
+            if (n > 0) @memcpy(ti.name_buf[0..n], rec.name[0..n]);
+            ti.name_len = @intCast(n);
+            transients[i] = ti;
+        }
+
+        return .{
+            .passes = passes,
+            .transients = transients,
+            .aliasing = aliasing,
+        };
+    }
 };
 
 test "RenderGraph orders producer before consumer and detects cycles" {
@@ -883,6 +1004,50 @@ test "RenderGraph orders producer before consumer and detects cycles" {
         .execute = noop,
     });
     try std.testing.expectError(CompileError.CyclicDependency, cyclic.compile());
+}
+
+test "RenderGraph.captureSnapshot preserves pass DAG and transient lifetimes" {
+    var arena_state = core.FrameArena.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var graph = RenderGraph.init(arena_state.allocator());
+    const t0 = try graph.createTransientTexture("hdr_color", .{
+        .width = 640,
+        .height = 360,
+        .format = .rgba16_float,
+        .usage = .{ .color_target = true, .sampler = true },
+    });
+    const noop = struct {
+        fn run(_: *rhi.RenderPass, _: ?*anyopaque) !void {}
+    }.run;
+    _ = try graph.addGraphicsPass(.{
+        .name = "scene_pbr",
+        .color_targets = &.{.{ .target = .{ .transient = t0 } }},
+        .execute = noop,
+    });
+    _ = try graph.addGraphicsPass(.{
+        .name = "tonemap",
+        .reads = &.{t0},
+        .color_targets = &.{.{ .target = .swapchain }},
+        .execute = noop,
+    });
+    try graph.compile();
+
+    var snap = try graph.captureSnapshot(std.testing.allocator, .{
+        .virtual_textures = 1,
+        .physical_textures_used = 1,
+        .aliased_count = 0,
+    });
+    defer snap.deinit(std.testing.allocator);
+
+    arena_state.reset();
+    try std.testing.expectEqual(@as(usize, 2), snap.passes.len);
+    try std.testing.expectEqualStrings("scene_pbr", snap.passes[0].name());
+    try std.testing.expectEqualStrings("tonemap", snap.passes[1].name());
+    try std.testing.expectEqual(@as(usize, 1), snap.transients.len);
+    try std.testing.expectEqualStrings("hdr_color", snap.transients[0].name());
+    try std.testing.expectEqual(@as(u16, 0), snap.transients[0].first_use);
+    try std.testing.expectEqual(@as(u16, 1), snap.transients[0].last_use);
 }
 
 test "RenderGraph aliases disjoint transient targets and executes MSAA resolve" {

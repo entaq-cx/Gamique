@@ -2,7 +2,7 @@
 
 Gamique's roadmap delivers usable, testable increments at every milestone while enforcing two strict release gates:
 
-- **Gamique will reach version `0.1` (`0.1.0`) only when a complete game can be made with it** (rendering, input, reflection/scenes, asset loading, audio, physics, UI, editor, and export pipeline). Pre-`0.1` bring-up builds carry `0.0.x-dev` version numbers (`0.0.9-dev` currently).
+- **Gamique will reach version `0.1` (`0.1.0`) only when a complete game can be made with it** (rendering, input, reflection/scenes, asset loading, audio, physics, UI, editor, and export pipeline). Pre-`0.1` bring-up builds carry `0.0.x-dev` version numbers (`0.0.10-dev` currently).
 - **Gamique will not tag `1.0.0` until Zig `1.0.0` ships and both complete 2D and 3D showcase reference games are built with it.**
 
 The numbered milestones below (`0.1`, `0.2`, ...) track internal development stages toward playable-game readiness (`0.1.0`) and beyond.
@@ -54,7 +54,7 @@ The numbered milestones below (`0.1`, `0.2`, ...) track internal development sta
 - **Metallic-Roughness PBR & Split-Sum IBL (`material.zig`, `ibl.zig`, `pbr_renderer.zig`)**: Cook-Torrance GGX/Schlick/Smith BRDF shader (`pbr_mesh.vert/frag`), skybox (`skybox.vert/frag`), and procedural/equirectangular split-sum Image-Based Lighting (irradiance cubemap, prefiltered specular mip-chain, BRDF LUT) with both CPU and GPU compute bakers (`ibl_irradiance.comp`, `ibl_prefilter.comp`, `ibl_brdf_lut.comp`).
 - **Clustered Forward+ Lighting (`lights.zig`, `cluster_cull.comp`)**: `16x9x24` (`3,456` clusters) view-space AABB compute light culling supporting up to `512` dynamic directional, point, and spot lights cleanly.
 - **Cascaded Shadow Maps & Shadow Atlas (`shadows.zig`, `pbr_shadow.vert/frag`)**: 4-cascade PSSM directional CSM (`texture_2d_array` with texel-grid snapping) plus a `2048x2048` 4x4 tile Shadow Atlas for spot lights and 6-face omnidirectional point light shadows.
-- **GPU Compute Frustum Culling & Indirect Drawing (`gpu_cull.zig`, `frustum_cull.comp`, `sandbox_04_pbr`)**: Unified `GeometryPool` vertex/index sub-allocation, compute-shader sphere-vs-frustum culling writing batched `SDL_GPUIndexedIndirectDrawCommand` args, and `drawIndexedIndirect` inside `RenderGraph` compute+graphics passes (`zig build run-04-pbr`).
+- **GPU Compute Frustum Culling & Indirect Drawing (`gpu_cull.zig`, `frustum_cull.comp`, `sandbox_04_pbr`)**: Unified `GeometryPool` vertex/index sub-allocation, compute-shader AABB-vs-frustum culling writing batched `SDL_GPUIndexedIndirectDrawCommand` args, and `drawIndexedIndirect` inside `RenderGraph` compute+graphics passes (`zig build run-04-pbr`).
 
 ---
 
@@ -125,9 +125,9 @@ See [UI Framework Architecture](ui-architecture.md) for the complete technical d
 
 ---
 
-## Milestone `0.10.0` — Gamique Engine Editor (`gamique_editor`) *(Planned)*
+## Milestone `0.10.0` — Gamique Engine Editor (`gamique_editor`) *(Completed)*
 
-See [Engine Editor Architecture](editor-architecture.md) for the complete architecture and workspace layout specification.
+See [Engine Editor Architecture](editor-architecture.md) for the complete architecture, workspace layout specification, and detailed `0.0.10-dev` implemented scope vs `0.11.0+` follow-up polish items.
 
 - **Docking Workspace & Multi-OS-Window Shell (`DockManager`)**: Unreal `FTabManager`-inspired binary split tree + tab stacks, interactive docking compass, collapsible `Ctrl+Space` Content Drawer, native floating OS windows via multi-window `rhi.Device`, layout presets, and `.zon` persistence.
 - **Core Editor Panels**: Scene Outliner (`VirtualList` + drag-drop reparenting + prefab badges), tabbed Scene & Game Viewports (embedded offscreen `RenderGraph`, 2D/3D/HD-2D toggle, PBR/Cluster/Shadow debug views), Reflection-driven Details/Inspector (multi-object editing, custom drawers, prefab override revert/apply), Asset Browser (UUID search + async GPU thumbnails), Console (`core.log` sink), and embedded Profiler / Allocator Budget / `RenderGraph` DAG Inspector.

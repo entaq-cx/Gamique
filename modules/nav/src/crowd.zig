@@ -85,6 +85,8 @@ pub const CrowdManager = struct {
         if (self.free_slots.pop()) |slot| {
             self.agents.items[slot] = a;
         } else {
+            // Pre-reserve free-list capacity so `removeAgent` can never drop a freed slot on OOM.
+            try self.free_slots.ensureTotalCapacity(self.gpa, self.agents.items.len + 1);
             try self.agents.append(self.gpa, a);
         }
         return a.id;
@@ -113,7 +115,7 @@ pub const CrowdManager = struct {
             if (a.id == id and a.active) {
                 a.active = false;
                 a.id = 0;
-                self.free_slots.append(self.gpa, @intCast(idx)) catch {};
+                self.free_slots.appendAssumeCapacity(@intCast(idx));
                 return true;
             }
         }

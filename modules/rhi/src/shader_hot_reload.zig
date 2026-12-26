@@ -30,7 +30,7 @@ pub const WatchedShader = struct {
 pub const ReloadedShader = struct {
     name: []const u8,
     stage: HotReloadShaderStage = .fragment,
-    desc: types.ShaderDesc,
+    desc: ?types.ShaderDesc = null,
     compute_desc: ?types.ComputePipelineDesc = null,
     owned_spirv: ?[]u8 = null,
     owned_dxil: ?[]u8 = null,
@@ -226,9 +226,32 @@ pub const ShaderHotReloader = struct {
         entry.last_mtime = maxMtime(io, entry.*, can_compile_hlsl);
         self.reload_count += 1;
 
-        const rhi_stage: types.ShaderStage = switch (entry.stage) {
-            .vertex => .vertex,
-            .fragment, .compute => .fragment,
+        const gfx_desc: ?types.ShaderDesc = switch (entry.stage) {
+            .vertex => .{
+                .stage = .vertex,
+                .entrypoint = "main",
+                .spirv = spv,
+                .dxil = dxil,
+                .msl = msl,
+                .wgsl = wgsl,
+                .num_samplers = num_samplers,
+                .num_storage_textures = num_storage_textures,
+                .num_storage_buffers = num_storage_buffers,
+                .num_uniform_buffers = num_uniform_buffers,
+            },
+            .fragment => .{
+                .stage = .fragment,
+                .entrypoint = "main",
+                .spirv = spv,
+                .dxil = dxil,
+                .msl = msl,
+                .wgsl = wgsl,
+                .num_samplers = num_samplers,
+                .num_storage_textures = num_storage_textures,
+                .num_storage_buffers = num_storage_buffers,
+                .num_uniform_buffers = num_uniform_buffers,
+            },
+            .compute => null,
         };
         const compute_desc: ?types.ComputePipelineDesc = if (entry.stage == .compute) .{
             .entrypoint = "main",
@@ -251,18 +274,7 @@ pub const ShaderHotReloader = struct {
         return .{
             .name = entry.name,
             .stage = entry.stage,
-            .desc = .{
-                .stage = rhi_stage,
-                .entrypoint = "main",
-                .spirv = spv,
-                .dxil = dxil,
-                .msl = msl,
-                .wgsl = wgsl,
-                .num_samplers = num_samplers,
-                .num_storage_textures = num_storage_textures,
-                .num_storage_buffers = num_storage_buffers,
-                .num_uniform_buffers = num_uniform_buffers,
-            },
+            .desc = gfx_desc,
             .compute_desc = compute_desc,
             .owned_spirv = spv,
             .owned_dxil = dxil,
@@ -456,9 +468,9 @@ test "ShaderHotReloader detects updated bytecode and parses reflection JSON" {
     defer reloaded.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("test_frag", reloaded.name);
-    try std.testing.expectEqualStrings("spv-v2", reloaded.desc.spirv.?);
-    try std.testing.expectEqual(@as(u32, 1), reloaded.desc.num_samplers);
-    try std.testing.expectEqual(@as(u32, 2), reloaded.desc.num_uniform_buffers);
+    try std.testing.expectEqualStrings("spv-v2", reloaded.desc.?.spirv.?);
+    try std.testing.expectEqual(@as(u32, 1), reloaded.desc.?.num_samplers);
+    try std.testing.expectEqual(@as(u32, 2), reloaded.desc.?.num_uniform_buffers);
     try std.testing.expectEqual(@as(u64, 1), reloader.reload_count);
 }
 
@@ -507,10 +519,10 @@ test "ShaderHotReloader rejects missing or malformed reflection JSON without emi
     var reloaded = (try reloader.checkEntry(io, 0, false)).?;
     defer reloaded.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(u32, 3), reloaded.desc.num_samplers);
-    try std.testing.expectEqual(@as(u32, 1), reloaded.desc.num_storage_textures);
-    try std.testing.expectEqual(@as(u32, 2), reloaded.desc.num_storage_buffers);
-    try std.testing.expectEqual(@as(u32, 4), reloaded.desc.num_uniform_buffers);
+    try std.testing.expectEqual(@as(u32, 3), reloaded.desc.?.num_samplers);
+    try std.testing.expectEqual(@as(u32, 1), reloaded.desc.?.num_storage_textures);
+    try std.testing.expectEqual(@as(u32, 2), reloaded.desc.?.num_storage_buffers);
+    try std.testing.expectEqual(@as(u32, 4), reloaded.desc.?.num_uniform_buffers);
     try std.testing.expectEqual(@as(u64, 1), reloader.reload_count);
 }
 
@@ -640,10 +652,10 @@ test "ShaderHotReloader compiles only target platform formats and tolerates unus
         try std.testing.expect(!mock.saw_dxil);
         try std.testing.expect(!mock.saw_msl);
         try std.testing.expect(mock.saw_json);
-        try std.testing.expectEqualStrings("fresh-spv", reloaded.desc.spirv.?);
-        try std.testing.expect(reloaded.desc.dxil == null);
-        try std.testing.expect(reloaded.desc.msl == null);
-        try std.testing.expectEqual(@as(u32, 1), reloaded.desc.num_samplers);
+        try std.testing.expectEqualStrings("fresh-spv", reloaded.desc.?.spirv.?);
+        try std.testing.expect(reloaded.desc.?.dxil == null);
+        try std.testing.expect(reloaded.desc.?.msl == null);
+        try std.testing.expectEqual(@as(u32, 1), reloaded.desc.?.num_samplers);
     }
 
     // Case 2: Dual-format (SPIRV + DXIL) where DXIL fails -> succeeds with fresh SPIR-V and omits stale DXIL!
@@ -656,8 +668,8 @@ test "ShaderHotReloader compiles only target platform formats and tolerates unus
         try std.testing.expect(mock.saw_spirv);
         try std.testing.expect(mock.saw_dxil);
         try std.testing.expect(!mock.saw_msl);
-        try std.testing.expectEqualStrings("fresh-spv", reloaded.desc.spirv.?);
-        try std.testing.expect(reloaded.desc.dxil == null);
+        try std.testing.expectEqualStrings("fresh-spv", reloaded.desc.?.spirv.?);
+        try std.testing.expect(reloaded.desc.?.dxil == null);
     }
 
     // Case 3: All enabled bytecode formats fail -> returns ShaderCompileFailed!
@@ -737,6 +749,7 @@ test "ShaderHotReloader compiles compute HLSL and parses ComputePipelineDesc ref
 
     try std.testing.expect(mock.saw_compute_stage);
     try std.testing.expectEqual(HotReloadShaderStage.compute, reloaded.stage);
+    try std.testing.expect(reloaded.desc == null);
     const cd = reloaded.compute_desc.?;
     try std.testing.expectEqualStrings("fresh-cs-spv", cd.spirv.?);
     try std.testing.expectEqual(@as(u32, 1), cd.num_samplers);
@@ -775,7 +788,7 @@ test "ShaderHotReloader supports direct and HLSL-compiled WGSL shaders" {
 
         var rf = (try reloader.checkEntry(io, 0, true)).?;
         defer rf.deinit(std.testing.allocator);
-        try std.testing.expectEqualStrings("@fragment fn main() -> @location(0) vec4<f32> { return vec4(1.0); }", rf.desc.wgsl.?);
+        try std.testing.expectEqualStrings("@fragment fn main() -> @location(0) vec4<f32> { return vec4(1.0); }", rf.desc.?.wgsl.?);
         try std.testing.expect(rf.owned_wgsl != null);
 
         var rc = (try reloader.checkEntry(io, 1, true)).?;
@@ -814,6 +827,6 @@ test "ShaderHotReloader supports direct and HLSL-compiled WGSL shaders" {
         defer reloaded.deinit(std.testing.allocator);
 
         try std.testing.expect(mock.saw_wgsl);
-        try std.testing.expectEqualStrings("fresh-wgsl", reloaded.desc.wgsl.?);
+        try std.testing.expectEqualStrings("fresh-wgsl", reloaded.desc.?.wgsl.?);
     }
 }

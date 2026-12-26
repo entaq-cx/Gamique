@@ -1,8 +1,22 @@
 # Gamique Engine Editor Architecture & Layout (`gamique_editor`)
 
-> **Status**: Planned Specification (Target: Milestone `0.10.0`)  
+> **Status**: Implemented — Core Framework (`0.0.10-dev` / Milestone `0.10.0`; see Implementation Status table below for `0.11.0+` follow-up items)  
 > **Layer**: Layer 4 — Editor-Only (Strictly stripped from exported/shipping game builds)  
 > **Core Foundation**: Built 100% on Gamique's in-house [UI Framework (`gamique_ui`)](ui-architecture.md), `gamique_reflect`, `gamique_scene`, `gamique_assets`, and `gamique_rhi`.
+
+### Implementation Status (`0.0.10-dev` vs Planned `0.11.0+`)
+
+| Area | Implemented in `0.0.10-dev` | Planned / Deferred to `0.11.0+` |
+| :--- | :--- | :--- |
+| **Docking & Multi-Window** | `DockManager` split tree, `TabStack`, presets (`default_unified`, `studio_2d`, `wide_viewport`, `profiling_rendering`), 5-way hovered-stack docking compass, `Ctrl+Space` collapsible Content Drawer (pin + click-outside auto-hide), `.zon` layout persistence, and programmatic `tearOffTab` API | Live multi-OS-window event/render loop (`pollEventsMulti`, drag-outside-window tear-off & floating window rendering in `sandbox_10_editor`), outer-edge root-split compass indicators (`.root_*` zones are currently programmatic) |
+| **Commands & Palette** | `CommandHistory` (undo/redo, monotonic-timestamp drag coalescing, compound transactions, cursor dirty tracking), `CommandRegistry` (`.zon` keymaps), and fuzzy `Ctrl+P` Command Palette | — |
+| **Scene Outliner** | Virtualized rows, ancestor-preserving search, drag-drop reparenting, undoable spawning, prefab badges | — |
+| **Reflection Inspector** | Scalar/vector/quat (Euler-cached)/color/enum/`.asset_ref` drag-drop drawers, multi-object editing, custom drawers, prefab override highlight + inline Revert/Apply buttons, `.gmeta` Asset Meta inspector | `reflect_meta.category` grouping, per-property reset arrows, searchable `AssetHandle(T)` modal picker, viewport `Entity` eyedropper, `union`/`optional`/slice editors, live asset reimporter trigger behind `Apply & Reimport` |
+| **Viewports & Gizmos** | Offscreen `RenderGraph` Scene & Game targets with HiDPI resize, camera modes/navigation, dedicated `editor.viewport_game` pass driven by scene `CameraComponent` (aspect presets, audio mute, perf HUD overlays), screen-size-invariant Translate/Rotate/Scale + 2D Rect (`T`) + snapping + component gizmo overlays | True `PbrRenderer` debug shader views (normals, metallic/roughness, CSM cascades, Clustered+ heatmap, 2D lighting overlays), Gizmo XY/XZ/YZ plane squares & rotation angle-sector fills |
+| **Picking & Outline** | `editor_pick`, `editor_mask`, and `editor_outline` passes wired in `sandbox_10_editor`, `r32_uint` async readback with CPU ray-pick fallback | — |
+| **PIE & Hot-Reload** | Isolated PIE (`Editing`/`Playing`/`Simulating`/`Paused`/`Step`/`Ejected`/`Stop`), cloned `pie_world` + `pie_prefabs` + physics/audio + isolated PIE undo history + UUID selection remap; `GameModuleHost` C-ABI `GamiqueGameVTable` with `TypeRegisterHost` trampoline, generation-tagged `TypeRegistry` cleanup, synchronous `zig build` + streamed Console diagnostics, shadow copy to `.gamique/hot/game_<gen>.*`, dynamic hot-state buffer | PIE isolated `InputMappingContext` switching & `GameModuleHost` gameplay tick dispatch inside `PieSession`; async `JobSystem` file-watcher auto-rebuild in `GameModuleHost` |
+| **Asset Browser, Console & Profiler** | UUID database, type filter pills, wrapping grid, OS file drop handling, incremental 16×16 procedural `ThumbnailBaker`; Console (`LogRingSink`, filters, collapse, case-insensitive search, copy, command bar); Profiler (120-frame histogram, CPU zones, `AllocatorRegistry` budgets, `RenderGraph` DAG + aliasing stats) | Offscreen 128×128 GPU mesh/material thumbnail baking; Console regex search; zoom/pan spike-frame drill-down & safe transient texture copy preview in Profiler |
+| **Document Editors & Export** | All 5 editors (`Prefab`, `Material` `.gmat` load/save, `Tilemap`, `Timeline` + linked `CurveEditor`, `UiCanvas`) wired to `CommandHistory` | Interactive 3D/2D/WYSIWYG live viewports inside Document Editors; real `gamique_cli` invocation from `ExportModalState` |
 
 ---
 
@@ -262,12 +276,12 @@ To deliver Unreal-like native speed without C++ compile latency or scripting-lan
 /// C-ABI entry table exported by user game modules when built with `-Dhot-reload=true`.
 pub const GamiqueGameVTable = extern struct {
     abi_version: u32,
-    register_types: *const fn (registry: *reflect.TypeRegistry) callconv(.c) void,
+    register_types: *const fn (host: *TypeRegisterHost) callconv(.c) void,
     init_game: *const fn (ctx: *EngineServices) callconv(.c) ?*anyopaque,
     update: *const fn (state: *anyopaque, ctx: *EngineServices, dt: f32) callconv(.c) void,
     fixed_update: *const fn (state: *anyopaque, ctx: *EngineServices, fixed_dt: f32) callconv(.c) void,
     serialize_hot_state: *const fn (state: *anyopaque, out_buf: *HotStateBuffer) callconv(.c) bool,
-    deserialize_hot_state: *const fn (state: *anyopaque, in_slice: []const u8) callconv(.c) bool,
+    deserialize_hot_state: *const fn (state: *anyopaque, in_ptr: [*]const u8, in_len: usize) callconv(.c) bool,
     deinit_game: *const fn (state: *anyopaque, ctx: *EngineServices) callconv(.c) void,
 };
 ```

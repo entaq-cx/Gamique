@@ -11,7 +11,7 @@
 //! Controls:
 //!   WASD / Arrows : Orbit & zoom camera
 //!   Space         : Toggle camera auto-orbit
-//!   C             : Toggle GPU compute frustum culling
+//!   C             : Toggle GPU compute frustum culling (ON = GPU compute pass, OFF = CPU fallback)
 //!   F             : Toggle CSM + Shadow Atlas shadows
 //!   K             : Toggle IBL skybox
 //!   L             : Toggle 128 vs 16 dynamic lights
@@ -426,7 +426,7 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
             // 2D MSDF telemetry HUD
             r2d.drawQuad(.{
                 .pos = gq.Vec2.init(20, 20),
-                .size = gq.Vec2.init(620, 74),
+                .size = gq.Vec2.init(670, 74),
                 .color = gq.Color.rgba(0.05, 0.08, 0.13, 0.84),
                 .layer = 0,
             });
@@ -435,7 +435,7 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
             const gpu_ms = @as(f64, @floatFromInt(gp_timing.last_gpu_frame_ns)) / 1_000_000.0;
             const hud_text = std.fmt.bufPrint(
                 &hud_buf,
-                "Gamique {s} PBR | obj={d} cull={d} batch={d} | lights={d} | atlas={d} | gpu={d:.2}ms | [C]Cull:{s} [F]Shad:{s} [L]128L:{s}",
+                "Gamique {s} PBR | obj={d} cpu_cull={d} batch={d} | lights={d} | atlas={d} | gpu={d:.2}ms | [C]GpuCull:{s} [F]Shad:{s} [L]128L:{s}",
                 .{
                     gq.core.engine_version.string,
                     gpu_stats.submitted_opaque,
@@ -456,7 +456,7 @@ fn runSandbox(gpa: std.mem.Allocator, io: gq.core.Io, cli: CliOptions, tracker: 
                 .shadow_color = gq.Color.rgba(0, 0, 0, 0.75),
             });
             if (show_debug) {
-                debug_draw.rect2D(gq.math.Rect.init(20, 20, 620, 74), gq.Color.rgba(0.35, 0.85, 1.0, 0.75));
+                debug_draw.rect2D(gq.math.Rect.init(20, 20, 670, 74), gq.Color.rgba(0.35, 0.85, 1.0, 0.75));
             }
 
             var rg = gq.graph.RenderGraph.init(frame_arena.allocator());

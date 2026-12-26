@@ -325,7 +325,7 @@ pub const TextureFormat = enum {
         const bpb = self.bytesPerBlock() orelse return null;
         if (self.isCompressed()) {
             const bw = self.blockWidth();
-            const blocks_x = (width + (bw - 1)) / bw;
+            const blocks_x = width / bw + @intFromBool(width % bw != 0);
             return std.math.mul(u32, blocks_x, bpb) catch null;
         }
         return std.math.mul(u32, width, bpb) catch null;
@@ -336,8 +336,8 @@ pub const TextureFormat = enum {
         if (self.isCompressed()) {
             const bw = self.blockWidth();
             const bh = self.blockHeight();
-            const blocks_x = (width + (bw - 1)) / bw;
-            const blocks_y = (height + (bh - 1)) / bh;
+            const blocks_x = width / bw + @intFromBool(width % bw != 0);
+            const blocks_y = height / bh + @intFromBool(height % bh != 0);
             const total_blocks = std.math.mul(u32, blocks_x, blocks_y) catch return null;
             return std.math.mul(u32, total_blocks, bpb) catch null;
         }
@@ -862,4 +862,6 @@ test "RHI triangleCount computes topology-aware counts safely" {
 
     // Overflow safety
     try std.testing.expectEqual(std.math.maxInt(u32), triangleCount(.triangle_list, 3_000_000, 3_000_000));
+    try std.testing.expectEqual(@as(?u32, null), TextureFormat.bc7_rgba_unorm.rowByteSize(std.math.maxInt(u32)));
+    try std.testing.expectEqual(@as(?u32, null), TextureFormat.bc7_rgba_unorm.surfaceByteSize(std.math.maxInt(u32), 4));
 }

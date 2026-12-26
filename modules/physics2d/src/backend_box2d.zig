@@ -397,7 +397,11 @@ pub const Box2DWorld = struct {
             },
             .prismatic => |p| blk: {
                 var jd = c.b2DefaultPrismaticJointDef();
-                const axis = p.local_axis_a.normalize();
+                const safe_axis = if (std.math.isFinite(p.local_axis_a.x) and std.math.isFinite(p.local_axis_a.y) and p.local_axis_a.lengthSq() > 1e-12)
+                    p.local_axis_a
+                else
+                    Vec2.init(1.0, 0.0);
+                const axis = safe_axis.normalize();
                 jd.base.bodyIdA = ba.b2_id;
                 jd.base.bodyIdB = bb.b2_id;
                 jd.base.localFrameA.p = toB2Vec(p.local_anchor_a);

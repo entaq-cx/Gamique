@@ -135,11 +135,17 @@ pub const InputSystem = struct {
         };
     }
 
-    fn isChordRequiredActivePreview(self: *const InputSystem, req_id: types.ActionId, input: *const platform.InputState) bool {
+    fn isChordRequiredActivePreview(
+        self: *const InputSystem,
+        req_id: types.ActionId,
+        next_order_idx: usize,
+        input: *const platform.InputState,
+    ) bool {
         const req_idx = self.action_indices.get(req_id) orelse return false;
         const req_act = &self.actions.items[req_idx];
         var total = req_act.accum;
-        for (self.ctx_order.items) |ci| {
+        const remaining = if (next_order_idx < self.ctx_order.items.len) self.ctx_order.items[next_order_idx..] else &.{};
+        for (remaining) |ci| {
             const c = &self.contexts.items[ci];
             for (c.bindings.items) |cb| {
                 if (cb.action_id != req_id) continue;
@@ -154,11 +160,8 @@ pub const InputSystem = struct {
                         v = types.applyModifier(mod, v, &dummy_smooth);
                     }
                 }
-                // Only add if not already folded in during an earlier context pass.
-                if (total.lengthSq() <= 1e-8) {
-                    total.x += v.x;
-                    total.y += v.y;
-                }
+                total.x += v.x;
+                total.y += v.y;
             }
         }
         var smooth_copy = req_act.smooth_state;
@@ -207,7 +210,7 @@ pub const InputSystem = struct {
 
         // Compute prefix offsets for per-binding smooth state
         self.consumed_sources.clearRetainingCapacity();
-        for (self.ctx_order.items) |ctx_idx| {
+        for (self.ctx_order.items, 0..) |ctx_idx, order_i| {
             const ctx = &self.contexts.items[ctx_idx];
             self.frame_claimed_sources.clearRetainingCapacity();
             self.ctx_candidates.clearRetainingCapacity();
@@ -245,7 +248,7 @@ pub const InputSystem = struct {
                 const preview = previewActionValue(act);
                 if (!preview.asBool(act.desc.actuation_threshold)) continue;
                 if (act.desc.trigger == .chord) {
-                    if (!self.isChordRequiredActivePreview(act.desc.trigger.chord.required_action, input)) continue;
+                    if (!self.isChordRequiredActivePreview(act.desc.trigger.chord.required_action, order_i + 1, input)) continue;
                 }
                 if (!containsHash(self.frame_claimed_sources.items, cand.src_hash)) {
                     self.frame_claimed_sources.append(self.gpa, cand.src_hash) catch {};

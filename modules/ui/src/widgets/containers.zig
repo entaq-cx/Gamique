@@ -45,12 +45,14 @@ pub fn beginScrollArea(ui: *UiContext, raw_label: []const u8, width: style_mod.S
     if (max_scroll_y > 1.0 and last_rect.h > 8.0) {
         const view_h = last_rect.h;
         const content_h = view_h + max_scroll_y;
+        const thumb_h = @max(20.0, view_h * (view_h / @max(content_h, 1.0)));
+        const track_h = @max(1.0, view_h - thumb_h);
         const sb_id = id_mod.UiId.hash(id, "##vscroll");
         const sb_st = try ui.retainedState(sb_id);
         const sb_inter = ui.router.interactionFor(sb_id, sb_st.last_rect, .{ .clickable = true, .draggable = true });
         if (sb_inter.dragging) {
             if (ui.retained.get(id)) |parent_st| {
-                parent_st.scroll.y = std.math.clamp(parent_st.scroll.y + sb_inter.drag_delta.y * (content_h / view_h), 0.0, parent_st.max_scroll.y);
+                parent_st.scroll.y = std.math.clamp(parent_st.scroll.y + sb_inter.drag_delta.y * (max_scroll_y / track_h), 0.0, parent_st.max_scroll.y);
             }
         }
     }
@@ -184,14 +186,20 @@ pub fn collapsingHeader(ui: *UiContext, raw_label: []const u8, default_open: boo
             .bg_color = if (inter.hovered) t.bg_hover else t.bg_elevated,
             .border_color = t.border_subtle,
             .border_width = t.border_width,
-            .corner_radius = style_mod.radiiUniform(t.corner_sm),
+            .corner_radius = if (st.expanded) .{ t.corner_sm, t.corner_sm, 0.0, 0.0 } else style_mod.radiiUniform(t.corner_sm),
         },
-        .text = .{ .text = owned, .color = t.text_primary, .font_size = t.font_size_body },
+        .text = .{
+            .text = owned,
+            .color = t.text_primary,
+            .font_size = t.font_size_body,
+            .font_slot = .heading,
+            .overflow = .ellipsis,
+        },
         .icon = if (st.expanded) .chevron_down else .chevron_right,
-        .icon_size = 12.0,
-        .icon_color = t.text_secondary,
+        .icon_size = 11.0,
+        .icon_color = if (st.expanded) t.accent else t.text_secondary,
         .cursor_shape = .pointer,
-        .flags = .{ .clickable = true, .focusable = true, .draw_background = true, .draw_border = true, .draw_text = true, .draw_icon = true },
+        .flags = .{ .clickable = true, .focusable = true, .clip_children = true, .draw_background = true, .draw_border = true, .draw_text = true, .draw_icon = true },
     });
     return st.expanded;
 }
@@ -211,7 +219,7 @@ pub fn treeNode(
     const st = try ui.retainedState(id);
     if (!existed) st.expanded = default_open;
 
-    const inter = ui.router.interactionFor(id, st.last_rect, .{ .clickable = true, .focusable = true });
+    const inter = ui.router.interactionFor(id, st.last_rect, .{ .clickable = true, .focusable = true, .draggable = true, .drop_target = true });
     if (inter.clicked and has_children) st.expanded = !st.expanded;
 
     const owned = try ui.dupeText(parsed.display);
@@ -220,19 +228,24 @@ pub fn treeNode(
         .layout = .{
             .width = .{ .grow = .{} },
             .height = .{ .fixed = 22.0 },
-            .padding = style_mod.Edges{ .top = 2.0, .right = 6.0, .bottom = 2.0, .left = 6.0 + @as(f32, @floatFromInt(depth)) * 16.0 },
-            .gap = 4.0,
+            .padding = style_mod.Edges{ .top = 2.0, .right = 6.0, .bottom = 2.0, .left = 6.0 + @as(f32, @floatFromInt(depth)) * 14.0 },
+            .gap = 5.0,
         },
         .paint = .{
             .bg_color = if (selected) t.bg_selected else if (inter.hovered) t.bg_hover else math.Color.transparent,
             .corner_radius = style_mod.radiiUniform(3.0),
         },
-        .text = .{ .text = owned, .color = if (selected) t.text_on_accent else t.text_primary, .font_size = t.font_size_body },
+        .text = .{
+            .text = owned,
+            .color = if (selected) t.text_on_accent else t.text_primary,
+            .font_size = t.font_size_body,
+            .overflow = .ellipsis,
+        },
         .icon = if (has_children) (if (st.expanded) .chevron_down else .chevron_right) else .file,
         .icon_size = 11.0,
         .icon_color = if (selected) t.text_on_accent else t.text_secondary,
         .cursor_shape = .pointer,
-        .flags = .{ .clickable = true, .focusable = true, .draw_background = true, .draw_text = true, .draw_icon = true },
+        .flags = .{ .clickable = true, .focusable = true, .draggable = true, .drop_target = true, .clip_children = true, .draw_background = true, .draw_text = true, .draw_icon = true },
     });
     return .{ .open = st.expanded, .clicked = inter.clicked };
 }
@@ -247,16 +260,16 @@ pub fn tabBar(ui: *UiContext, raw_label: []const u8, tabs: []const []const u8, a
         .layout = .{
             .direction = .row,
             .width = .{ .grow = .{} },
-            .height = .{ .fixed = 30.0 },
-            .padding = style_mod.Edges{ .top = 3.0, .right = 4.0, .bottom = 0.0, .left = 4.0 },
-            .gap = 4.0,
+            .height = .{ .fixed = 28.0 },
+            .padding = style_mod.Edges{ .top = 2.0, .right = 4.0, .bottom = 0.0, .left = 4.0 },
+            .gap = 2.0,
         },
         .paint = .{
-            .bg_color = t.bg_panel,
+            .bg_color = t.bg_header,
             .border_color = t.border_subtle,
             .border_width = t.border_width,
         },
-        .flags = .{ .draw_background = true, .draw_border = true },
+        .flags = .{ .draw_background = true, .draw_border = true, .clip_children = true },
     });
     defer ui.closeBox();
 
@@ -270,28 +283,38 @@ pub fn tabBar(ui: *UiContext, raw_label: []const u8, tabs: []const []const u8, a
             changed = true;
         }
         const owned = try ui.dupeText(tab_name);
-        _ = try ui.leafBox(.{
+        const tab_box = try ui.openBox(.{
             .id = id,
             .layout = .{
-                .width = .{ .fit_content = .{ .min = 84.0 } },
-                .height = .{ .fixed = 27.0 },
+                .width = .{ .fit_content = .{ .min = 72.0 } },
+                .height = .{ .fixed = 26.0 },
                 .padding = style_mod.Edges.xy(12.0, 2.0),
             },
             .paint = .{
-                .bg_color = if (is_active) t.bg_elevated else if (inter.hovered) t.bg_hover else math.Color.transparent,
-                .border_color = if (is_active) t.accent else t.border_subtle,
-                .border_width = if (is_active) 2.0 else 0.0,
+                .bg_color = if (is_active) t.bg_panel else if (inter.hovered) t.bg_hover else math.Color.transparent,
                 .corner_radius = .{ t.corner_sm, t.corner_sm, 0.0, 0.0 },
             },
             .text = .{
                 .text = owned,
                 .color = if (is_active) t.text_primary else t.text_secondary,
-                .font_size = t.font_size_body,
+                .font_size = t.font_size_small,
+                .font_slot = if (is_active) .heading else .body,
                 .align_mode = .center,
+                .overflow = .ellipsis,
             },
             .cursor_shape = .pointer,
-            .flags = .{ .clickable = true, .focusable = true, .draw_background = true, .draw_border = is_active, .draw_text = true },
+            .flags = .{ .clickable = true, .focusable = true, .clip_children = true, .draw_background = true, .draw_text = true },
         });
+        ui.closeBox();
+        if (is_active) {
+            try ui.addOverlayRect(.{
+                .box_idx = tab_box,
+                .z_layer = 1,
+                .rect_rel = math.Rect.init(0.0, 0.0, 1.0, 2.0),
+                .color = t.accent,
+                .normalized_x = true,
+            });
+        }
     }
     return changed;
 }
@@ -314,14 +337,14 @@ pub fn splitter(ui: *UiContext, raw_label: []const u8, horizontal: bool, ratio: 
     _ = try ui.leafBox(.{
         .id = id,
         .layout = if (horizontal) .{
-            .width = .{ .fixed = 6.0 },
+            .width = .{ .fixed = 4.0 },
             .height = .{ .grow = .{} },
         } else .{
             .width = .{ .grow = .{} },
-            .height = .{ .fixed = 6.0 },
+            .height = .{ .fixed = 4.0 },
         },
         .paint = .{
-            .bg_color = if (inter.hovered or inter.pressed) t.accent else t.border_subtle,
+            .bg_color = if (inter.hovered or inter.pressed) t.accent else t.bg_canvas,
         },
         .cursor_shape = if (horizontal) .resize_ew else .resize_ns,
         .flags = .{ .clickable = true, .draggable = true, .draw_background = true },
@@ -375,12 +398,13 @@ pub fn tableHeader(ui: *UiContext, raw_label: []const u8, columns: []const []con
                 .padding = style_mod.Edges.xy(8.0, 2.0),
             },
             .paint = .{ .bg_color = if (inter.hovered) t.bg_hover else t.bg_elevated },
-            .text = .{ .text = txt, .color = t.text_primary, .font_size = t.font_size_small },
+            .text = .{ .text = txt, .color = t.text_primary, .font_size = t.font_size_small, .font_slot = .heading, .overflow = .ellipsis },
             .icon = if (sort_state.sort_col == ci) (if (sort_state.sort_asc) .arrow_up else .arrow_down) else .none,
             .icon_size = 10.0,
             .icon_color = t.accent,
+            .icon_trailing = true,
             .cursor_shape = .pointer,
-            .flags = .{ .clickable = true, .draw_background = true, .draw_text = true, .draw_icon = sort_state.sort_col == ci },
+            .flags = .{ .clickable = true, .clip_children = true, .draw_background = true, .draw_text = true, .draw_icon = sort_state.sort_col == ci },
         });
         if (ci < col_widths.len and ci + 1 < columns.len) {
             const rid = id_mod.UiId.hashIndex(cid, 999);

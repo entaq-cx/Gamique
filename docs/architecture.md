@@ -46,11 +46,11 @@ Layer 2 (Unified Rendering & Gameplay Subsystems):
 
 Layer 3 (Optional Ergonomic Facade):
   gamique_app     ──> core, math, ecs, platform, rhi, graph, postprocess, debug_draw, render2d, render3d (+ ui/scene planned)
-  gamique_shaders ──> postprocess, debug_draw, render2d, render3d, particles, ui, gamique_shader_reflection (+ editor planned)
+  gamique_shaders ──> rhi, postprocess, debug_draw, render2d, render3d, particles, ui, gamique_shader_reflection
   gamique         ──> umbrella re-export
 
 Layer 4 (Editor-Only — Strictly Stripped from Shipped Game Builds):
-  gamique_editor (planned M0.10) ──> gamique, ui, scene, reflect, input, anim, particles, nav
+  gamique_editor  ──> core, math, ecs, reflect, platform, input, rhi, graph, debug_draw, render2d, render3d, anim, particles, nav, ui, assets, audio, physics2d, physics3d, scene
 ```
 
 For the detailed designs of Gamique's ground-up unified UI framework and Engine Editor, see [UI Framework Architecture](ui-architecture.md) and [Engine Editor Architecture](editor-architecture.md).
@@ -90,7 +90,7 @@ Rather than maintaining two incompatible rendering engines, Gamique treats 2D an
 - **Coordinate & Projection Conventions**:
   - 3D uses a **right-handed coordinate system** (`+X` right, `+Y` up, `-Z` forward) with clip-space depth in **`[0, 1]`** (native to Vulkan, D3D12, and Metal).
   - 2D supports screen-space pixel coordinates (`screen_pixels`), world-space orthographic (`world_ortho`), integer-scaled pixel-grid-snapped (`pixel_perfect`), and tilted perspective (`hd2d`) cameras, alongside atlas packing, chunk-culled tilemaps, 2D normal-mapped lights/shadows, and MSDF scalable text.
-- **Unified Composition**: A single frame's `RenderGraph` in `App.renderFrame` executes the 3D PBR pass (plus 3D `DebugDraw`) into an HDR MSAA/resolved target with depth/stencil, runs `PostProcessStack` (Bloom, ACES/AgX tonemapping, FXAA) to resolve into the swapchain, and then composites the 2D pass (`Render2D`, `MsdfTextRenderer`, 2D `DebugDraw`) onto the LDR swapchain in the same command buffer (with Layer-2 `RenderGraph` available whenever a game wants custom 2D HDR/depth ordering).
+- **Unified Composition**: A single frame's `RenderGraph` in `App.renderFrame` executes the 3D `Render3D` (`mesh3d_basic`) pass (plus 3D `DebugDraw`) into an HDR MSAA/resolved target with depth/stencil, runs `PostProcessStack` (Bloom, ACES/AgX tonemapping, FXAA) to resolve into the swapchain, and then composites the 2D pass (`Render2D`, `MsdfTextRenderer`, 2D `DebugDraw`) onto the LDR swapchain in the same command buffer. Full metallic-roughness PBR + IBL + Clustered+ + CSM shadows run via Layer-2 `PbrRenderer` inside a custom `RenderGraph`.
 
 ---
 
@@ -111,6 +111,6 @@ Because `SDL_GPU` consumes native backend bytecode rather than runtime-parsed te
 
 ## 6. Zig `0.17` & C Interop Strategy
 
-Zig `0.17.0` removed `@cImport` to decouple the compiler from `libclang`. Instead of relying on third-party Zig wrappers that lag behind compiler releases, Gamique isolates every C/C++ library behind a small, explicit `extern "c"` module (`modules/sdl3/src/c_api.zig` for SDL `3.4.x`, `modules/physics2d/src/box2d_c_api.zig` for Box2D `3.2.0`, and `modules/physics3d/src/jolt_c_api.zig` + `jolt_c_bridge.cpp` for Jolt Physics `5.7.0`) verified by automated C-header ABI parity tests.
+Zig `0.17.0` removed `@cImport` to decouple the compiler from `libclang`. Instead of relying on third-party Zig wrappers that lag behind compiler releases, Gamique isolates every C/C++ library behind a small, explicit `extern "c"` module (`modules/sdl3/src/c_api.zig` for SDL `3.4.x`, `modules/physics2d/src/box2d_c_api.zig` for Box2D `3.2.0`, `modules/physics3d/src/jolt_c_api.zig` + `jolt_c_bridge.cpp` for Jolt Physics `5.7.0`, `modules/core/src/tracy.zig` for optional Tracy `TracyC`, and `modules/rhi/src/webgpu_c_api.zig` for the exploratory WebGPU backend) verified by automated C-header ABI parity tests.
 
 All volatile Zig `std` interfaces (`std.Io`, clocks, `std.lang`, environment/args) are routed through `modules/core/src/compat.zig`, minimizing the blast radius of every pre-1.0 Zig upgrade.

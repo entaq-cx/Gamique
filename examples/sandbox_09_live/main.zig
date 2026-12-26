@@ -1,11 +1,11 @@
 //! Live SDL3 GPU Milestone 0.9 Showcase (`sandbox_09_live`)
 //!
-//! Renders an interactive 3D + 2D scene featuring:
+//! Renders an interactive 3D scene featuring:
 //!   - GPU compute particle fountain (`particle_emit.comp`, `particle_sim.comp`,
 //!     `particle_render.vert/frag`) drawing via indirect instanced draw inside `RenderGraph`
-//!   - 3D NavMesh grid & ORCA crowd agents rendered via `DebugDraw`
-//!   - TPS collision spring-arm camera (`TpsSpringArmController`) orbiting smoothly
-//!   - Live 2D animated sprite HUD indicator (`SpriteAnimator`)
+//!   - 3D `NavMeshBuilder` floor generation, `DebugDraw` floor grid, and `CrowdManager`
+//!     ORCA crowd agents rendered via `DebugDraw`
+//!   - TPS spring-arm camera (`TpsSpringArmController`) orbiting smoothly
 //!
 //! CLI options:
 //!   --frames=N       : Exit cleanly after N frames
@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
             .usage = .{ .depth_stencil_target = true },
             .label = "sandbox_09_live.depth",
         });
-        defer dev.destroyTexture(depth_tex);
+        defer if (depth_tex.isValid()) dev.destroyTexture(depth_tex);
         var depth_w: u32 = 1280;
         var depth_h: u32 = 720;
 
@@ -167,7 +167,10 @@ pub fn main(init: std.process.Init) !void {
             const h: u32 = @max(win.pixel_height, 1);
             if (w != depth_w or h != depth_h) {
                 dev.waitIdle();
-                dev.destroyTexture(depth_tex);
+                if (depth_tex.isValid()) {
+                    dev.destroyTexture(depth_tex);
+                    depth_tex = .invalid;
+                }
                 depth_tex = try dev.createTexture(.{
                     .width = w,
                     .height = h,
@@ -190,6 +193,8 @@ pub fn main(init: std.process.Init) !void {
             }
 
             var cmd = try dev.beginCommandBuffer();
+            var cmd_done = false;
+            errdefer if (!cmd_done) dev.cancel(&cmd);
             if (try dev.acquireSwapchain(&cmd, &win)) |_| {
                 var rg = gq.graph.RenderGraph.init(frame_arena.allocator());
                 var up_ctx: UploadCtx = .{ .dd = &dd, .dev = &dev };
@@ -245,8 +250,10 @@ pub fn main(init: std.process.Init) !void {
 
                 try rg.compile();
                 try rg.execute(&dev, &cmd, null, io);
+                cmd_done = true;
                 try dev.submit(&cmd);
             } else {
+                cmd_done = true;
                 dev.cancel(&cmd);
             }
 

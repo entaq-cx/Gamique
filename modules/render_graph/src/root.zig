@@ -20,6 +20,10 @@ pub const UploadTask = graph.UploadTask;
 pub const GraphicsPassDesc = graph.GraphicsPassDesc;
 pub const ComputePassDesc = graph.ComputePassDesc;
 pub const CompileError = graph.CompileError;
+pub const PassKind = graph.PassKind;
+pub const PassDebugInfo = graph.PassDebugInfo;
+pub const TransientDebugInfo = graph.TransientDebugInfo;
+pub const RenderGraphSnapshot = graph.RenderGraphSnapshot;
 pub const RenderGraph = graph.RenderGraph;
 
 pub const TransientTextureDesc = transient_pool.TransientTextureDesc;

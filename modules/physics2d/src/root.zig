@@ -113,6 +113,8 @@ pub fn runWorldConformanceTests(comptime W: type) !void {
         try std.testing.expect(hit.?.body.eql(ball));
         try std.testing.expectEqual(@as(u64, 888), hit.?.user_data);
 
+        // Zero prismatic axis falls back safely without assertion/crash.
+        // Place the joint test right after ray/overlap checks so `ball_pos` is unchanged.
         const all_hits = try world.castRayAll(gpa, Vec2.init(0.0, 5.0), Vec2.init(0.0, -10.0), std.math.maxInt(u64));
         defer gpa.free(all_hits);
         try std.testing.expect(all_hits.len >= 2);
@@ -125,6 +127,16 @@ pub fn runWorldConformanceTests(comptime W: type) !void {
         const pt_hits = try world.overlapPoint(gpa, ball_pos, std.math.maxInt(u64));
         defer gpa.free(pt_hits);
         try std.testing.expect(pt_hits.len >= 1);
+
+        const zero_axis_j = try world.createJoint(.{ .prismatic = .{
+            .body_a = sensor_body,
+            .body_b = ball,
+            .local_anchor_a = Vec2.zero,
+            .local_anchor_b = Vec2.zero,
+            .local_axis_a = Vec2.zero,
+        } });
+        world.step(1.0 / 60.0);
+        world.destroyJoint(zero_axis_j);
 
         // Handle invalidation on destroy
         world.destroyBody(ball);

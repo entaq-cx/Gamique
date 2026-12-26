@@ -152,9 +152,9 @@ fn distributeFlexSpace(
                 used += sz;
             },
             .grow => |g| {
-                const base = @max(g.min, 0.0);
-                if (is_width) cb.computed_size.x = base else cb.computed_size.y = base;
-                used += base;
+                const gmin = if (std.math.isFinite(g.min)) @max(g.min, 0.0) else 0.0;
+                if (is_width) cb.computed_size.x = gmin else cb.computed_size.y = gmin;
+                used += gmin;
                 try grow_indices.append(arena, child);
                 try grow_frozen.append(arena, false);
             },
@@ -180,7 +180,8 @@ fn distributeFlexSpace(
         for (grow_indices.items, 0..) |ci, k| {
             if (grow_frozen.items[k]) continue;
             const g = (if (is_width) boxes[ci].layout.width else boxes[ci].layout.height).grow;
-            total_weight += @max(g.weight, 0.001);
+            const w = if (std.math.isFinite(g.weight)) @max(g.weight, 0.001) else 0.001;
+            total_weight += w;
         }
         if (total_weight <= 0.0) break;
 
@@ -189,11 +190,12 @@ fn distributeFlexSpace(
             if (grow_frozen.items[k]) continue;
             const cb = &boxes[ci];
             const g = (if (is_width) cb.layout.width else cb.layout.height).grow;
-            const w = @max(g.weight, 0.001);
+            const w = if (std.math.isFinite(g.weight)) @max(g.weight, 0.001) else 0.001;
             const share = remaining * (w / total_weight);
             const cur = if (is_width) cb.computed_size.x else cb.computed_size.y;
             const proposed = cur + share;
-            const max_sz = @max(g.min, g.max);
+            const gmin = if (std.math.isFinite(g.min)) @max(g.min, 0.0) else 0.0;
+            const max_sz = if (std.math.isFinite(g.max)) @max(gmin, g.max) else std.math.inf(f32);
             if (proposed >= max_sz) {
                 const delta = @max(0.0, max_sz - cur);
                 if (is_width) cb.computed_size.x = max_sz else cb.computed_size.y = max_sz;
@@ -208,7 +210,7 @@ fn distributeFlexSpace(
                 if (grow_frozen.items[k]) continue;
                 const cb = &boxes[ci];
                 const g = (if (is_width) cb.layout.width else cb.layout.height).grow;
-                const w = @max(g.weight, 0.001);
+                const w = if (std.math.isFinite(g.weight)) @max(g.weight, 0.001) else 0.001;
                 const share = remaining * (w / total_weight);
                 if (is_width) cb.computed_size.x += share else cb.computed_size.y += share;
             }
@@ -353,13 +355,21 @@ pub fn solveLayout(
                 b.wrapped_line_start = start;
                 b.wrapped_line_count = count;
             } else {
-                try wrapped_lines_out.append(arena, .{
-                    .start = 0,
-                    .end = @intCast(b.text.text.len),
-                    .width = inner_w,
-                });
+                var ls: usize = 0;
+                var line_count: u32 = 0;
+                while (ls <= b.text.text.len) {
+                    const nl = std.mem.indexOfScalarPos(u8, b.text.text, ls, '\n') orelse b.text.text.len;
+                    try wrapped_lines_out.append(arena, .{
+                        .start = @intCast(ls),
+                        .end = @intCast(nl),
+                        .width = inner_w,
+                    });
+                    line_count += 1;
+                    if (nl >= b.text.text.len) break;
+                    ls = nl + 1;
+                }
                 b.wrapped_line_start = start;
-                b.wrapped_line_count = 1;
+                b.wrapped_line_count = line_count;
             }
         } else {
             b.wrapped_line_start = 0;
@@ -578,8 +588,14 @@ pub fn solveLayout(
                     .overlay_root => {
                         const ax = cb.layout.anchor.x * viewport_w;
                         const ay = cb.layout.anchor.y * viewport_h;
-                        const px = ax - cb.layout.pivot.x * cb.computed_size.x + cb.layout.offset.x;
-                        const py = ay - cb.layout.pivot.y * cb.computed_size.y + cb.layout.offset.y;
+                        var px = ax - cb.layout.pivot.x * cb.computed_size.x + cb.layout.offset.x;
+                        var py = ay - cb.layout.pivot.y * cb.computed_size.y + cb.layout.offset.y;
+                        if (cb.flags.is_popup or cb.layout.z_layer == style_mod.ZLayer.tooltip) {
+                            const max_x = @max(4.0, viewport_w - cb.computed_size.x - 4.0);
+                            const max_y = @max(4.0, viewport_h - cb.computed_size.y - 4.0);
+                            px = std.math.clamp(px, 4.0, max_x);
+                            py = std.math.clamp(py, 4.0, max_y);
+                        }
                         cb.rect = math.Rect.init(px, py, cb.computed_size.x, cb.computed_size.y);
                         cb.clip_rect = vp_rect;
                     },

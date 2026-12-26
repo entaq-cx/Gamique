@@ -83,7 +83,7 @@ pub const TextEditState = struct {
         self.redo_stack.clearRetainingCapacity();
     }
 
-    fn pushUndo(self: *TextEditState, gpa: Allocator) !void {
+    pub fn pushUndo(self: *TextEditState, gpa: Allocator) !void {
         for (self.redo_stack.items) |*s| s.deinit(gpa);
         self.redo_stack.clearRetainingCapacity();
 
@@ -102,9 +102,12 @@ pub const TextEditState = struct {
 
     pub fn undo(self: *TextEditState, gpa: Allocator) !bool {
         if (self.undo_stack.items.len == 0) return false;
+        const prev_len = self.undo_stack.items[self.undo_stack.items.len - 1].bytes.len;
+        try self.buf.ensureTotalCapacity(gpa, prev_len);
+        try self.redo_stack.ensureUnusedCapacity(gpa, 1);
+
         const current_copy = try gpa.dupe(u8, self.buf.items);
-        errdefer gpa.free(current_copy);
-        try self.redo_stack.append(gpa, .{
+        self.redo_stack.appendAssumeCapacity(.{
             .bytes = current_copy,
             .cursor = self.cursor,
             .anchor = self.anchor,
@@ -113,7 +116,7 @@ pub const TextEditState = struct {
         var prev = self.undo_stack.pop().?;
         defer prev.deinit(gpa);
         self.buf.clearRetainingCapacity();
-        try self.buf.appendSlice(gpa, prev.bytes);
+        self.buf.appendSliceAssumeCapacity(prev.bytes);
         self.cursor = prev.cursor;
         self.anchor = prev.anchor;
         self.blink_timer = 0.0;
@@ -123,9 +126,12 @@ pub const TextEditState = struct {
 
     pub fn redo(self: *TextEditState, gpa: Allocator) !bool {
         if (self.redo_stack.items.len == 0) return false;
+        const next_len = self.redo_stack.items[self.redo_stack.items.len - 1].bytes.len;
+        try self.buf.ensureTotalCapacity(gpa, next_len);
+        try self.undo_stack.ensureUnusedCapacity(gpa, 1);
+
         const current_copy = try gpa.dupe(u8, self.buf.items);
-        errdefer gpa.free(current_copy);
-        try self.undo_stack.append(gpa, .{
+        self.undo_stack.appendAssumeCapacity(.{
             .bytes = current_copy,
             .cursor = self.cursor,
             .anchor = self.anchor,
@@ -134,7 +140,7 @@ pub const TextEditState = struct {
         var next = self.redo_stack.pop().?;
         defer next.deinit(gpa);
         self.buf.clearRetainingCapacity();
-        try self.buf.appendSlice(gpa, next.bytes);
+        self.buf.appendSliceAssumeCapacity(next.bytes);
         self.cursor = next.cursor;
         self.anchor = next.anchor;
         self.blink_timer = 0.0;

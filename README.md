@@ -12,7 +12,7 @@ Gamique is designed around three core principles:
 
 ## Status
 
-- **Current Version**: `0.0.9-dev` (Milestone `0.9` — Animation, Particles, Navigation & Production Assets)
+- **Current Version**: `0.0.10-dev` (Milestone `0.10` — Gamique Engine Editor)
 - **Versioning Gate**: Gamique will reach `0.1.0` when a complete game can be made with it, and `1.0.0` when Zig reaches `1.0.0`.
 - **Target Zig Version**: `0.17.1`
 - **Target SDL3 Version**: `3.4.x` (tested with `3.4.22`)
@@ -67,6 +67,8 @@ zig build run-07-live
 zig build run-08-ui
 zig build run-09-demo
 zig build run-09-live
+zig build run-10-demo
+zig build run-editor
 ```
 
 Optional runtime controls for `sandbox_06_live`:
@@ -169,6 +171,7 @@ zig build run-sandbox -Dsdl3-prefix=C:\path\to\SDL3
 | `gamique_physics3d` (`modules/physics3d`) | `core`, `math` | Modular Jolt Physics v5.7.0 C-ABI bridge (rigid bodies, `CharacterVirtual`, queries) & pure-Zig fallback |
 | `gamique_scene` (`modules/scene`) | `core`, `math`, `ecs`, `reflect`, `render2d`, `render3d`, `audio`, `physics2d`, `physics3d` | Intrusive hierarchy, parallel `TransformPropagator`, core scene components, nested `.gprefab`s + overrides, `.gscene`/`.gbin`/`SaveGameArchive`, ECS sync, 2D/3D camera controllers |
 | `gamique_app` (`modules/app`) | core..render3d | Optional Layer-3 `App` runner with user-owned main loop, `PerfHud`, `JobSystem`, `AllocatorRegistry` & shader hot-reload |
-| `gamique_shaders` (`shaders/root.zig`) | `postprocess`, `debug_draw`, `render2d`, `render3d`, `particles`, `ui`, `gamique_shader_reflection` | Embedded cross-platform bytecode bundles with comptime reflection validation |
+| `gamique_shaders` (`shaders/root.zig`) | `rhi`, `postprocess`, `debug_draw`, `render2d`, `render3d`, `particles`, `ui`, `gamique_shader_reflection` | Embedded cross-platform bytecode bundles with comptime reflection validation (incl. `editor_bundle`) |
+| `gamique_editor` (`modules/editor`) | Layer 0–2 runtime modules | Layer-4 Engine Editor (docking, undo/redo, reflection inspector, gizmos, GPU picking/outline, PIE, hot-reload, profiler/DAG inspector, 5 document editors) — strictly stripped from shipping builds |
 | `gamique_shader_reflection` (`tools/shader_reflect.zig`) | `rhi` | Build-time JSON reflection parser generating comptime-verified shader descriptors |
-| `gamique` (`src/gamique.zig`) | all above | Umbrella convenience facade |
+| `gamique` (`src/gamique.zig`) | all runtime modules above (excluding `gamique_editor`) | Umbrella convenience facade |

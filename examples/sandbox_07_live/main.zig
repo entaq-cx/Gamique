@@ -1,6 +1,6 @@
 //! Milestone 0.7 Live Showcase:
 //!   Demonstrates `InputSystem` action mapping, `TransformPropagator` scene sync,
-//!   desktop OS cursor switching, async GPU texture readback (`r32_uint`), and
+//!   async GPU texture readback (`r32_uint` with `rgba8_unorm` fallback), and
 //!   optional secondary OS window swapchain claiming (`--multi-window`).
 //!
 //! CLI options:
@@ -158,6 +158,8 @@ pub fn main(init: std.process.Init) !void {
         if (secondary_win) |*sw| {
             if (!sec_poll[0].minimized) {
                 var cmd2 = try app.device.beginCommandBuffer();
+                var cmd2_done = false;
+                errdefer if (!cmd2_done) app.device.cancel(&cmd2);
                 if (try app.device.acquireSwapchainFor(&cmd2, sw)) |_| {
                     var rp2 = try app.device.beginRenderPass(&cmd2, .{
                         .color_attachments = &.{.{
@@ -168,8 +170,10 @@ pub fn main(init: std.process.Init) !void {
                         }},
                     });
                     rp2.end();
+                    cmd2_done = true;
                     try app.device.submit(&cmd2);
                 } else {
+                    cmd2_done = true;
                     app.device.cancel(&cmd2);
                 }
             }

@@ -262,6 +262,23 @@ pub const Render3D = struct {
         return self.createMeshFromOwned(device, data);
     }
 
+    pub const MeshGpuBuffers = struct {
+        vertex_buffer: rhi.BufferHandle,
+        index_buffer: rhi.BufferHandle,
+        index_count: u32,
+        uploaded: bool,
+    };
+
+    pub fn getMeshBuffers(self: *const Render3D, handle: MeshHandle) ?MeshGpuBuffers {
+        const m = self.meshes.getConst(handle) orelse return null;
+        return .{
+            .vertex_buffer = m.vertex_buffer,
+            .index_buffer = m.index_buffer,
+            .index_count = m.index_count,
+            .uploaded = m.uploaded,
+        };
+    }
+
     pub fn destroyMesh(self: *Render3D, device: *rhi.Device, handle: MeshHandle) void {
         if (self.meshes.remove(self.gpa, handle)) |m| {
             device.destroyBuffer(m.vertex_buffer);

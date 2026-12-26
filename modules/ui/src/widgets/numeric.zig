@@ -37,7 +37,7 @@ pub fn sliderFloat(ui: *UiContext, raw_label: []const u8, value: *f32, min_val: 
         .id = id,
         .layout = .{
             .direction = .row,
-            .width = .{ .grow = .{ .min = 100.0 } },
+            .width = .{ .grow = .{ .min = 56.0 } },
             .height = .{ .fixed = t.row_height - 2.0 },
         },
         .paint = .{
@@ -56,7 +56,7 @@ pub fn sliderFloat(ui: *UiContext, raw_label: []const u8, value: *f32, min_val: 
             .layout = .{ .width = .{ .percent = norm }, .height = .{ .fixed = t.row_height - 2.0 } },
             .paint = .{
                 .bg_color = t.accent_muted,
-                .bg_color_end = t.accent,
+                .bg_color_end = math.Color.rgba(t.accent.r, t.accent.g, t.accent.b, if (t.bg_canvas.r > 0.5) 0.42 else 0.78),
                 .gradient_angle_rad = std.math.pi * 0.5,
             },
             .flags = .{ .draw_background = true, .pass_through = true },
@@ -84,23 +84,88 @@ pub fn sliderFloat(ui: *UiContext, raw_label: []const u8, value: *f32, min_val: 
 }
 
 pub fn sliderInt(ui: *UiContext, raw_label: []const u8, value: *i32, min_val: i32, max_val: i32) !bool {
+    const t = &ui.theme;
     const lo = @min(min_val, max_val);
     const hi = @max(min_val, max_val);
-    var f: f32 = @floatFromInt(value.*);
-    if (try sliderFloat(ui, raw_label, &f, @floatFromInt(lo), @floatFromInt(hi))) {
-        if (std.math.isFinite(f)) {
-            const clamped_f64 = std.math.clamp(@round(@as(f64, f)), @as(f64, @floatFromInt(lo)), @as(f64, @floatFromInt(hi)));
-            const nv: i32 = @intFromFloat(clamped_f64);
-            if (nv != value.*) {
-                value.* = nv;
-                return true;
-            }
+    const lo_f64: f64 = @floatFromInt(lo);
+    const hi_f64: f64 = @floatFromInt(hi);
+    const span: f64 = @max(hi_f64 - lo_f64, 1.0);
+    const id = ui.makeId(raw_label);
+    const flags: style_mod.UiFlags = .{ .clickable = true, .draggable = true, .focusable = true };
+    const prev_st = ui.retained.getConst(id);
+    const prev_rect = if (prev_st) |s| s.last_rect else math.Rect{};
+    const inter = ui.router.interactionFor(id, prev_rect, flags);
+    var changed = false;
+
+    if (inter.pressed and prev_rect.w > 1.0) {
+        const norm64 = std.math.clamp(
+            @as(f64, ui.router.mouse_pos.x - prev_rect.x) / @as(f64, prev_rect.w),
+            0.0,
+            1.0,
+        );
+        const nv_f64 = std.math.clamp(@round(lo_f64 + norm64 * (hi_f64 - lo_f64)), lo_f64, hi_f64);
+        const nv: i32 = @intFromFloat(nv_f64);
+        if (nv != value.*) {
+            value.* = nv;
+            changed = true;
         }
     }
-    return false;
+
+    const norm: f32 = @floatCast(std.math.clamp((@as(f64, @floatFromInt(value.*)) - lo_f64) / span, 0.0, 1.0));
+    _ = try ui.openBox(.{
+        .id = id,
+        .layout = .{
+            .direction = .row,
+            .width = .{ .grow = .{ .min = 56.0 } },
+            .height = .{ .fixed = t.row_height - 2.0 },
+        },
+        .paint = .{
+            .bg_color = t.bg_input,
+            .border_color = if (inter.hovered or inter.pressed) t.accent else t.border_subtle,
+            .border_width = t.border_width,
+            .corner_radius = style_mod.radiiUniform(t.corner_sm),
+        },
+        .cursor_shape = .resize_ew,
+        .flags = .{ .clickable = true, .draggable = true, .focusable = true, .draw_background = true, .draw_border = true, .clip_children = true },
+    });
+    defer ui.closeBox();
+
+    if (norm > 0.001) {
+        _ = try ui.leafBox(.{
+            .layout = .{ .width = .{ .percent = norm }, .height = .{ .fixed = t.row_height - 2.0 } },
+            .paint = .{
+                .bg_color = t.accent_muted,
+                .bg_color_end = math.Color.rgba(t.accent.r, t.accent.g, t.accent.b, if (t.bg_canvas.r > 0.5) 0.42 else 0.78),
+                .gradient_angle_rad = std.math.pi * 0.5,
+            },
+            .flags = .{ .draw_background = true, .pass_through = true },
+        });
+    }
+
+    const txt = try ui.fmtText("{d}", .{value.*});
+    _ = try ui.leafBox(.{
+        .layout = .{
+            .position_mode = .absolute_parent,
+            .width = .{ .percent = 1.0 },
+            .height = .{ .fixed = t.row_height - 2.0 },
+        },
+        .text = .{
+            .text = txt,
+            .color = t.text_primary,
+            .font_size = t.font_size_small,
+            .font_slot = .mono,
+            .align_mode = .center,
+        },
+        .flags = .{ .draw_text = true, .pass_through = true },
+    });
+    return changed;
 }
 
 pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32, min_val: ?f32, max_val: ?f32) !bool {
+    return dragFloatStyled(ui, raw_label, value, speed, min_val, max_val, false);
+}
+
+fn dragFloatStyled(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32, min_val: ?f32, max_val: ?f32, axis_flush: bool) !bool {
     const t = &ui.theme;
     const eff_min: ?f32 = if (min_val != null and max_val != null) @min(min_val.?, max_val.?) else min_val;
     const eff_max: ?f32 = if (min_val != null and max_val != null) @max(min_val.?, max_val.?) else max_val;
@@ -109,6 +174,11 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
     const flags: style_mod.UiFlags = .{ .clickable = true, .draggable = true, .focusable = true };
     const inter = ui.router.interactionFor(id, st.last_rect, flags);
     var changed = false;
+    const radii: [4]f32 = if (axis_flush)
+        .{ 0.0, t.corner_sm, t.corner_sm, 0.0 }
+    else
+        style_mod.radiiUniform(t.corner_sm);
+    const min_w: f32 = if (axis_flush) 32.0 else 44.0;
 
     if (inter.double_clicked and !st.text_edit_active) {
         st.text_edit_active = true;
@@ -139,17 +209,17 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
             _ = try ui.leafBox(.{
                 .id = id,
                 .layout = .{
-                    .width = .{ .grow = .{ .min = 56.0 } },
+                    .width = .{ .grow = .{ .min = min_w } },
                     .height = .{ .fixed = t.row_height - 2.0 },
-                    .padding = style_mod.Edges.xy(6.0, 2.0),
+                    .padding = style_mod.Edges.xy(5.0, 1.0),
                 },
                 .paint = .{
                     .bg_color = t.bg_input,
                     .border_color = t.accent,
                     .border_width = t.border_width,
-                    .corner_radius = style_mod.radiiUniform(t.corner_sm),
+                    .corner_radius = radii,
                 },
-                .text = .{ .text = display, .color = t.text_primary, .font_size = t.font_size_mono, .font_slot = .mono },
+                .text = .{ .text = display, .color = t.text_primary, .font_size = t.font_size_mono, .font_slot = .mono, .overflow = .clip },
                 .cursor_shape = .text,
                 .flags = .{ .clickable = true, .focusable = true, .clip_children = true, .draw_background = true, .draw_border = true, .draw_text = true },
             });
@@ -180,15 +250,15 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
     _ = try ui.leafBox(.{
         .id = id,
         .layout = .{
-            .width = .{ .grow = .{ .min = 56.0 } },
+            .width = .{ .grow = .{ .min = min_w } },
             .height = .{ .fixed = t.row_height - 2.0 },
-            .padding = style_mod.Edges.xy(6.0, 2.0),
+            .padding = style_mod.Edges.xy(4.0, 1.0),
         },
         .paint = .{
             .bg_color = if (inter.pressed) t.bg_active else if (inter.hovered) t.bg_hover else t.bg_input,
             .border_color = if (inter.hovered or inter.pressed) t.accent else t.border_subtle,
             .border_width = t.border_width,
-            .corner_radius = style_mod.radiiUniform(t.corner_sm),
+            .corner_radius = radii,
         },
         .text = .{
             .text = txt,
@@ -196,9 +266,10 @@ pub fn dragFloat(ui: *UiContext, raw_label: []const u8, value: *f32, speed: f32,
             .font_size = t.font_size_mono,
             .font_slot = .mono,
             .align_mode = .center,
+            .overflow = .clip,
         },
         .cursor_shape = .resize_ew,
-        .flags = .{ .clickable = true, .draggable = true, .focusable = true, .draw_background = true, .draw_border = true, .draw_text = true },
+        .flags = .{ .clickable = true, .draggable = true, .focusable = true, .clip_children = true, .draw_background = true, .draw_border = true, .draw_text = true },
     });
     return changed;
 }
@@ -299,9 +370,9 @@ pub fn dragInt(ui: *UiContext, raw_label: []const u8, value: *i32, speed: f32, m
     _ = try ui.leafBox(.{
         .id = id,
         .layout = .{
-            .width = .{ .grow = .{ .min = 56.0 } },
+            .width = .{ .grow = .{ .min = 44.0 } },
             .height = .{ .fixed = t.row_height - 2.0 },
-            .padding = style_mod.Edges.xy(6.0, 2.0),
+            .padding = style_mod.Edges.xy(4.0, 1.0),
         },
         .paint = .{
             .bg_color = if (inter.pressed) t.bg_active else if (inter.hovered) t.bg_hover else t.bg_input,
@@ -315,16 +386,17 @@ pub fn dragInt(ui: *UiContext, raw_label: []const u8, value: *i32, speed: f32, m
             .font_size = t.font_size_mono,
             .font_slot = .mono,
             .align_mode = .center,
+            .overflow = .clip,
         },
         .cursor_shape = .resize_ew,
-        .flags = .{ .clickable = true, .draggable = true, .focusable = true, .draw_background = true, .draw_border = true, .draw_text = true },
+        .flags = .{ .clickable = true, .draggable = true, .focusable = true, .clip_children = true, .draw_background = true, .draw_border = true, .draw_text = true },
     });
     return changed;
 }
 
 fn axisPill(ui: *UiContext, badge_txt: []const u8, color: math.Color) !void {
     _ = try ui.leafBox(.{
-        .layout = .{ .width = .{ .fixed = 16.0 }, .height = .{ .fixed = ui.theme.row_height - 2.0 } },
+        .layout = .{ .width = .{ .fixed = 14.0 }, .height = .{ .fixed = ui.theme.row_height - 2.0 } },
         .paint = .{
             .bg_color = color,
             .corner_radius = .{ ui.theme.corner_sm, 0.0, 0.0, ui.theme.corner_sm },
@@ -333,10 +405,18 @@ fn axisPill(ui: *UiContext, badge_txt: []const u8, color: math.Color) !void {
             .text = badge_txt,
             .color = math.Color.white,
             .font_size = ui.theme.font_size_small,
+            .font_slot = .heading,
             .align_mode = .center,
         },
-        .flags = .{ .draw_background = true, .draw_text = true },
+        .flags = .{ .draw_background = true, .draw_text = true, .clip_children = true },
     });
+}
+
+fn axisField(ui: *UiContext, badge_txt: []const u8, color: math.Color, raw_label: []const u8, val: *f32, speed: f32) !bool {
+    _ = try ui.beginRow(0.0);
+    defer ui.endRow();
+    try axisPill(ui, badge_txt, color);
+    return try dragFloatStyled(ui, raw_label, val, speed, null, null, true);
 }
 
 pub fn vec2Input(ui: *UiContext, raw_label: []const u8, v: *math.Vec2, speed: f32) !bool {
@@ -345,10 +425,8 @@ pub fn vec2Input(ui: *UiContext, raw_label: []const u8, v: *math.Vec2, speed: f3
     _ = try ui.beginRow(4.0);
     defer ui.endRow();
     var ch = false;
-    try axisPill(ui, "X", ui.theme.axis_x);
-    if (try dragFloat(ui, "x", &v.x, speed, null, null)) ch = true;
-    try axisPill(ui, "Y", ui.theme.axis_y);
-    if (try dragFloat(ui, "y", &v.y, speed, null, null)) ch = true;
+    if (try axisField(ui, "X", ui.theme.axis_x, "x", &v.x, speed)) ch = true;
+    if (try axisField(ui, "Y", ui.theme.axis_y, "y", &v.y, speed)) ch = true;
     return ch;
 }
 
@@ -358,29 +436,22 @@ pub fn vec3Input(ui: *UiContext, raw_label: []const u8, v: *math.Vec3, speed: f3
     _ = try ui.beginRow(4.0);
     defer ui.endRow();
     var ch = false;
-    try axisPill(ui, "X", ui.theme.axis_x);
-    if (try dragFloat(ui, "x", &v.x, speed, null, null)) ch = true;
-    try axisPill(ui, "Y", ui.theme.axis_y);
-    if (try dragFloat(ui, "y", &v.y, speed, null, null)) ch = true;
-    try axisPill(ui, "Z", ui.theme.axis_z);
-    if (try dragFloat(ui, "z", &v.z, speed, null, null)) ch = true;
+    if (try axisField(ui, "X", ui.theme.axis_x, "x", &v.x, speed)) ch = true;
+    if (try axisField(ui, "Y", ui.theme.axis_y, "y", &v.y, speed)) ch = true;
+    if (try axisField(ui, "Z", ui.theme.axis_z, "z", &v.z, speed)) ch = true;
     return ch;
 }
 
 pub fn vec4Input(ui: *UiContext, raw_label: []const u8, v: *math.Vec4, speed: f32) !bool {
     ui.pushId(raw_label);
     defer ui.popId();
-    _ = try ui.beginRow(4.0);
+    _ = try ui.beginRow(3.0);
     defer ui.endRow();
     var ch = false;
-    try axisPill(ui, "X", ui.theme.axis_x);
-    if (try dragFloat(ui, "x", &v.x, speed, null, null)) ch = true;
-    try axisPill(ui, "Y", ui.theme.axis_y);
-    if (try dragFloat(ui, "y", &v.y, speed, null, null)) ch = true;
-    try axisPill(ui, "Z", ui.theme.axis_z);
-    if (try dragFloat(ui, "z", &v.z, speed, null, null)) ch = true;
-    try axisPill(ui, "W", ui.theme.axis_w);
-    if (try dragFloat(ui, "w", &v.w, speed, null, null)) ch = true;
+    if (try axisField(ui, "X", ui.theme.axis_x, "x", &v.x, speed)) ch = true;
+    if (try axisField(ui, "Y", ui.theme.axis_y, "y", &v.y, speed)) ch = true;
+    if (try axisField(ui, "Z", ui.theme.axis_z, "z", &v.z, speed)) ch = true;
+    if (try axisField(ui, "W", ui.theme.axis_w, "w", &v.w, speed)) ch = true;
     return ch;
 }
 
@@ -463,22 +534,39 @@ pub fn colorPicker(ui: *UiContext, raw_label: []const u8, col: *math.Color) !boo
     ui.closeBox();
 
     // SV handle indicator
+    const pad_w = @max(pad_rect.w, 120.0);
+    const hx = std.math.clamp(s * pad_w - 5.0, 1.0, @max(1.0, pad_w - 11.0));
+    const hy = std.math.clamp((1.0 - v) * 96.0 - 5.0, 1.0, 96.0 - 11.0);
     try ui.addOverlayRect(.{
         .box_idx = pad_idx,
         .z_layer = style_mod.ZLayer.base + 1,
-        .rect_rel = math.Rect.init(s * @max(pad_rect.w, 120.0) - 5.0, (1.0 - v) * 96.0 - 5.0, 10.0, 10.0),
+        .rect_rel = math.Rect.init(hx, hy, 10.0, 10.0),
         .color = math.Color.transparent,
         .border_color = math.Color.white,
         .border_width = 2.0,
         .corner_radius = 5.0,
     });
 
+    _ = try ui.beginRow(6.0);
+    _ = try ui.leafBox(.{
+        .layout = .{ .width = .{ .fixed = 14.0 }, .height = .{ .fit_content = .{} } },
+        .text = .{ .text = "H", .color = t.text_secondary, .font_size = t.font_size_small, .font_slot = .heading },
+        .flags = .{ .draw_text = true },
+    });
     if (try sliderFloat(ui, "hue", &h, 0.0, 360.0)) {
         hue_st.float_state = h;
         hue_st.bool_state = true;
         ch = true;
     }
+    ui.endRow();
+    _ = try ui.beginRow(6.0);
+    _ = try ui.leafBox(.{
+        .layout = .{ .width = .{ .fixed = 14.0 }, .height = .{ .fit_content = .{} } },
+        .text = .{ .text = "A", .color = t.text_secondary, .font_size = t.font_size_small, .font_slot = .heading },
+        .flags = .{ .draw_text = true },
+    });
     if (try sliderFloat(ui, "alpha", &col.a, 0.0, 1.0)) ch = true;
+    ui.endRow();
 
     if (ch) {
         const rgb = hsvToRgb(h, s, v, col.a);

@@ -55,6 +55,17 @@ pub const PrefabNode = struct {
         }
         return null;
     }
+
+    pub fn removeComponent(self: *PrefabNode, gpa: Allocator, th: reflect.TypeHash) bool {
+        for (self.components.items, 0..) |*c, i| {
+            if (c.type_hash.eql(th)) {
+                c.deinit(gpa);
+                _ = self.components.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 pub const NestedPrefabRef = struct {
@@ -251,6 +262,19 @@ pub const PrefabManager = struct {
             }
         }
         return true;
+    }
+
+    pub fn removeOverridesForInstance(self: *PrefabManager, instance_id: u64) void {
+        if (instance_id == 0) return;
+        var i: usize = 0;
+        while (i < self.overrides.items.len) {
+            if (self.overrides.items[i].instance_id == instance_id) {
+                self.overrides.items[i].deinit(self.gpa);
+                _ = self.overrides.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     pub fn syncNextInstanceId(self: *PrefabManager, world: *const ecs.World) void {

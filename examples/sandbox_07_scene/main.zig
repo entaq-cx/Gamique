@@ -1,10 +1,10 @@
 //! Milestone 0.7 Headless Showcase:
-//!   - `gamique_reflect`: Comptime reflection, metadata, stable FNV-1a `TypeHash`, diffing
-//!   - `gamique_scene`: Parallel transform hierarchy, nested `.gprefab` + sparse overrides,
-//!     deterministic `.gscene` text, cooked `.gbin` binary, `SaveGameArchive` (`XxHash64`),
-//!     and ECS <-> Physics/Audio sync schedule
+//!   - `gamique_reflect`: Comptime reflection, metadata, and stable FNV-1a `TypeHash`
+//!   - `gamique_scene`: Parallel `TransformPropagator` hierarchy, `.gprefab` instantiation with
+//!     sparse overrides & live propagation, deterministic `.gscene` text, cooked `.gbin` binary,
+//!     and `SaveGameArchive` (`XxHash64`)
 //!   - `gamique_ecs`: Frame-buffered `EventBus`
-//!   - `gamique_input`: Priority-stacked `InputMappingContext`, triggers, modifiers & keybinds
+//!   - `gamique_input`: Priority-stacked `InputMappingContext` with 2D key binding
 //!   - `gamique_rhi`: Multi-window swapchain claiming & async GPU readback (`NullDevice`)
 
 const std = @import("std");

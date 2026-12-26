@@ -93,6 +93,11 @@ jobs:
           zig build run-09-demo
           zig build run-09-demo -Dphysics2d=builtin -Dphysics3d=builtin
 
+      - name: Run Milestone 0.10 headless editor verification demo (Box2D + Jolt & Builtin)
+        run: |
+          zig build run-10-demo
+          zig build run-10-demo -Dphysics2d=builtin -Dphysics3d=builtin
+
       - name: Run headless ECS & Sprite benchmarks
         run: |
           zig build bench-ecs -Doptimize=fast

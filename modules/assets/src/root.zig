@@ -114,6 +114,49 @@ test "AssetServer streams files on worker threads with deduplication and generat
     srv.release(h2.raw());
 }
 
+test "Assets P2 fixes: VFS FileTooBig, HDR old-RLE ce=0, AssetDatabase path collision, Watcher NaN" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Vfs.readFileAlloc propagates error.FileTooBig on directory mounts
+    const tmp_dir = ".zig-cache/tmp_vfs_p2_test";
+    std.Io.Dir.cwd().createDirPath(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try core.compat.writeFileAll(io, tmp_dir ++ "/big.bin", "0123456789ABCDEF");
+    var my_vfs = vfs.Vfs.init(gpa, io);
+    defer my_vfs.deinit();
+    try my_vfs.mountDirectory("data", tmp_dir, 10);
+    try std.testing.expectError(error.FileTooBig, my_vfs.readFileAlloc(gpa, "data/big.bin", 4));
+
+    // 2. Old-style Radiance HDR RLE supports ce == 0 marker in a 256-pixel run
+    var hdr_buf: std.ArrayList(u8) = .empty;
+    defer hdr_buf.deinit(gpa);
+    try hdr_buf.appendSlice(gpa, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 257\n");
+    try hdr_buf.appendSlice(gpa, &.{ 128, 0, 0, 128 }); // pixel 0
+    try hdr_buf.appendSlice(gpa, &.{ 1, 1, 1, 0 }); // low byte 0
+    try hdr_buf.appendSlice(gpa, &.{ 1, 1, 1, 1 }); // high byte 1 => repeat 256 times
+    var hdr_tex = try formats.decodeHdr(gpa, hdr_buf.items);
+    defer formats.TextureAsset.deinit(gpa, &hdr_tex);
+    try std.testing.expectEqual(@as(u32, 257), hdr_tex.width);
+
+    // 3. AssetDatabase.registerOrUpdate replaces existing path record in place without orphaning
+    var db = database.AssetDatabase.init(gpa);
+    defer db.deinit();
+    const uuid1 = AssetUuid.fromSeed(11);
+    const uuid2 = AssetUuid.fromSeed(22);
+    _ = try db.registerOrUpdate("assets/foo.png", .{ .uuid = uuid1, .source_hash = 0xAA });
+    _ = try db.registerOrUpdate("assets/foo.png", .{ .uuid = uuid2, .source_hash = 0xBB });
+    try std.testing.expectEqual(@as(usize, 1), db.count());
+    try std.testing.expect(db.uuidForPath("assets/foo.png").?.eql(uuid2));
+    try std.testing.expect(db.resolvePath(uuid1) == null);
+
+    // 4. AssetWatcher.tick(NaN) does not poison accum_s
+    var watcher: hot_reload.AssetWatcher = .{ .poll_interval_s = 0.1 };
+    defer watcher.deinit(gpa);
+    try std.testing.expect(!watcher.tick(std.math.nan(f64)));
+    try std.testing.expect(watcher.tick(0.11));
+}
+
 test "AssetServer resolves dependency chains and propagates hot-reload hooks in topological order" {
     const io = std.testing.io;
     std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch {};

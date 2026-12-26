@@ -1,19 +1,17 @@
 //! Headless Milestone 0.9 End-to-End Verification Showcase (`sandbox_09_demo`)
 //!
-//! Exercises every Milestone 0.9 subsystem with zero GPU / SDL3 requirement and
-//! verifies zero memory leaks via `TrackingAllocator`:
-//!   - `gamique_anim`: AnimationGraph state machine, BlendSpace1D, BoneMask,
-//!     additive layer, notifies, root motion, 2-bone & FABRIK IK, 2D SpriteAnimator,
-//!     2D cutout skeleton, and reflected property Timeline.
-//!   - `gamique_particles`: CpuParticleEmitter (JobSystem), curl noise, flipbooks,
-//!     RibbonTrail mesh builder, and GpuParticleEmitter RenderGraph on NullDevice.
-//!   - `gamique_nav`: NavGrid2D Tilemap sync, A* vs JPS, FlowField2D, 3D Voxel NavMesh,
-//!     dynamic obstacle carving/restoring, off-mesh link crossing, SSFA funnel, ORCA crowd.
-//!   - `gamique_assets`: AssetDatabase + `.gmeta` move preservation, LZ4 + `.gpak` Vfs,
-//!     HDR, KTX2 (BC7_SRGB), Baseline JPEG.
-//!   - `gamique_audio`: FLAC + Ogg Vorbis decoders via magic-sniffing `decodeAudio`.
-//!   - `gamique_scene`: CameraController2D, FpsCameraController, TpsSpringArmController
-//!     (with Physics3D collision), and CameraBlendStack3D.
+//! Exercises Milestone 0.9 subsystems with zero GPU / SDL3 requirement and verifies
+//! zero memory leaks via `TrackingAllocator` (broader feature coverage runs in `zig build test`):
+//!   - `gamique_anim`: `AnimationGraph` state machine (`BlendSpace1D`, parameter-driven
+//!     transitions, notifies) + `SkeletonPose` on a test skinned GLB, and 2D `SpriteAnimator`
+//!     (`SpriteClip`)
+//!   - `gamique_particles`: `CpuParticleEmitter` (`JobSystem`, curl/vortex forces) and
+//!     `RibbonTrail` mesh builder
+//!   - `gamique_nav`: `NavGrid2D` `Tilemap` sync, JPS pathfinding, `FlowField2D`, 3D voxel
+//!     `NavMeshBuilder` + funnel `findPath`, and `CrowdManager` ORCA crowd step
+//!   - `gamique_assets`: LZ4-compressed `.gpak` `PakWriter`/`PakArchive` mounted into `Vfs`
+//!   - `gamique_audio`: FLAC + Ogg Vorbis decoders via magic-sniffing `decodeAudio`
+//!   - `gamique_scene`: `TpsSpringArmController` with `Physics3D` collision (`updateWithPhysics`)
 
 const std = @import("std");
 const gq = @import("gamique");

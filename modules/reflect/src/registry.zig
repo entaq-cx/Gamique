@@ -33,14 +33,41 @@ pub const TypeRegistry = struct {
     gpa: Allocator,
     by_hash: std.AutoHashMapUnmanaged(TypeHash, TypeDesc) = .empty,
     by_name: std.StringHashMapUnmanaged(TypeHash) = .empty,
+    /// Maps dynamic `TypeHash` entries to their owning module generation tag (`> 0`).
+    /// Host/built-in entries are absent (owner tag `0`).
+    type_owners: std.AutoHashMapUnmanaged(TypeHash, u32) = .empty,
+    /// Host-owned heap copies of dynamic POD type names so `TypeDesc.name` never
+    /// dangles into an unloaded DLL's `.rdata` segment.
+    owned_names: std.AutoHashMapUnmanaged(TypeHash, []u8) = .empty,
+    current_owner_tag: u32 = 0,
+
+    fn podDefaultFn(_: [*]u8) void {}
+    fn podCopyFn(_: [*]u8, _: [*]const u8) void {}
+    fn podEqlFn(_: [*]const u8, _: [*]const u8) bool {
+        return false;
+    }
 
     pub fn init(gpa: Allocator) TypeRegistry {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *TypeRegistry) void {
+        var it = self.owned_names.valueIterator();
+        while (it.next()) |name_ptr| {
+            self.gpa.free(name_ptr.*);
+        }
+        self.owned_names.deinit(self.gpa);
+        self.type_owners.deinit(self.gpa);
         self.by_hash.deinit(self.gpa);
         self.by_name.deinit(self.gpa);
+    }
+
+    fn isHostOwned(self: *const TypeRegistry, th: TypeHash) bool {
+        return self.by_hash.contains(th) and (self.type_owners.get(th) orelse 0) == 0;
+    }
+
+    pub fn ownerOf(self: *const TypeRegistry, th: TypeHash) u32 {
+        return self.type_owners.get(th) orelse 0;
     }
 
     pub fn count(self: *const TypeRegistry) usize {
@@ -60,11 +87,48 @@ pub const TypeRegistry = struct {
         return self.by_hash.getPtr(th);
     }
 
+    fn putWithOwner(self: *TypeRegistry, desc: TypeDesc, owner_tag: u32, new_owned_name: ?[]u8) !void {
+        const prev_desc = self.by_hash.get(desc.hash);
+        const prev_owner = self.type_owners.get(desc.hash);
+
+        try self.by_hash.ensureUnusedCapacity(self.gpa, 1);
+        try self.by_name.ensureUnusedCapacity(self.gpa, 1);
+        if (owner_tag != 0) try self.type_owners.ensureUnusedCapacity(self.gpa, 1);
+        if (new_owned_name != null) try self.owned_names.ensureUnusedCapacity(self.gpa, 1);
+
+        // If replacing an existing entry whose name changed, drop the old name mapping
+        // before freeing any previously owned name buffer.
+        if (prev_desc) |old_d| {
+            if (!std.mem.eql(u8, old_d.name, desc.name)) {
+                if (self.by_name.get(old_d.name)) |mapped| {
+                    if (mapped.eql(desc.hash)) _ = self.by_name.remove(old_d.name);
+                }
+            }
+        }
+        if (self.owned_names.fetchRemove(desc.hash)) |old_name_kv| {
+            self.gpa.free(old_name_kv.value);
+        }
+
+        _ = prev_owner;
+        self.by_hash.putAssumeCapacity(desc.hash, desc);
+        self.by_name.putAssumeCapacity(desc.name, desc.hash);
+        if (owner_tag != 0) {
+            self.type_owners.putAssumeCapacity(desc.hash, owner_tag);
+        } else {
+            _ = self.type_owners.remove(desc.hash);
+        }
+        if (new_owned_name) |owned| {
+            self.owned_names.putAssumeCapacity(desc.hash, owned);
+        }
+    }
+
     /// Registers `T` and recursively registers any struct/enum/optional/array field types.
     pub fn register(self: *TypeRegistry, comptime T: type) !TypeHash {
         const desc = comptime meta.describeType(T);
-        try self.by_hash.put(self.gpa, desc.hash, desc);
-        try self.by_name.put(self.gpa, desc.name, desc.hash);
+        if (self.current_owner_tag != 0 and self.isHostOwned(desc.hash)) {
+            return desc.hash;
+        }
+        try self.putWithOwner(desc, self.current_owner_tag, null);
 
         const info = @typeInfo(T);
         if (info == .@"struct" and info.@"struct".layout != .@"packed") {
@@ -84,8 +148,7 @@ pub const TypeRegistry = struct {
             const th = hash.typeHash(F);
             if (!self.by_hash.contains(th)) {
                 const desc = comptime meta.describeType(F);
-                try self.by_hash.put(self.gpa, desc.hash, desc);
-                try self.by_name.put(self.gpa, desc.name, desc.hash);
+                try self.putWithOwner(desc, self.current_owner_tag, null);
             }
             return;
         }
@@ -101,8 +164,7 @@ pub const TypeRegistry = struct {
                 const th = hash.typeHash(F);
                 if (!self.by_hash.contains(th)) {
                     const desc = comptime meta.describeType(F);
-                    try self.by_hash.put(self.gpa, desc.hash, desc);
-                    try self.by_name.put(self.gpa, desc.name, desc.hash);
+                    try self.putWithOwner(desc, self.current_owner_tag, null);
                 }
             },
             .array => |ai| try self.registerNestedType(ai.child),
@@ -111,20 +173,89 @@ pub const TypeRegistry = struct {
         }
     }
 
+    /// Registers a runtime-provided `TypeDesc` under an explicit module owner tag.
+    /// When `owner_tag != 0`, host-owned built-in types (`owner_tag == 0`) are never overwritten.
+    pub fn registerDynamicWithOwner(self: *TypeRegistry, desc: TypeDesc, owner_tag: u32) !TypeHash {
+        if (!desc.hash.isValid()) return error.InvalidTypeHash;
+        if (owner_tag != 0 and self.isHostOwned(desc.hash)) return desc.hash;
+        try self.putWithOwner(desc, owner_tag, null);
+        return desc.hash;
+    }
+
     /// Registers a runtime-provided `TypeDesc` (e.g., from a hot-reloadable game DLL).
     pub fn registerDynamic(self: *TypeRegistry, desc: TypeDesc) !TypeHash {
-        if (!desc.hash.isValid()) return error.InvalidTypeHash;
-        try self.by_hash.put(self.gpa, desc.hash, desc);
-        try self.by_name.put(self.gpa, desc.name, desc.hash);
-        return desc.hash;
+        return self.registerDynamicWithOwner(desc, self.current_owner_tag);
+    }
+
+    /// Registers a POD type descriptor whose name and callbacks live strictly in host memory.
+    /// Safe across C-ABI DLL unload boundaries with zero dangling pointers into the module.
+    pub fn registerOwnedPod(
+        self: *TypeRegistry,
+        th: TypeHash,
+        name: []const u8,
+        size: usize,
+        alignment: usize,
+        kind: FieldKind,
+        owner_tag: u32,
+    ) !TypeHash {
+        if (!th.isValid()) return error.InvalidTypeHash;
+        if (name.len == 0) return error.InvalidTypeName;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidAlignment;
+        if (owner_tag != 0 and self.isHostOwned(th)) return th;
+
+        const owned_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned_name);
+
+        const desc: TypeDesc = .{
+            .hash = th,
+            .name = owned_name,
+            .version = 1,
+            .size = size,
+            .alignment = alignment,
+            .kind = kind,
+            .default_fn = podDefaultFn,
+            .copy_fn = podCopyFn,
+            .eql_fn = podEqlFn,
+        };
+        try self.putWithOwner(desc, owner_tag, owned_name);
+        return th;
     }
 
     pub fn unregister(self: *TypeRegistry, th: TypeHash) bool {
         if (self.by_hash.fetchRemove(th)) |kv| {
-            _ = self.by_name.remove(kv.value.name);
+            if (self.by_name.get(kv.value.name)) |mapped| {
+                if (mapped.eql(th)) _ = self.by_name.remove(kv.value.name);
+            }
+            _ = self.type_owners.remove(th);
+            if (self.owned_names.fetchRemove(th)) |name_kv| {
+                self.gpa.free(name_kv.value);
+            }
             return true;
         }
         return false;
+    }
+
+    /// Removes all dynamic types registered under `owner_tag` (`owner_tag == 0` is a no-op).
+    pub fn unregisterByOwner(self: *TypeRegistry, owner_tag: u32) usize {
+        if (owner_tag == 0) return 0;
+        var removed: usize = 0;
+        var batch: [64]TypeHash = undefined;
+        while (true) {
+            var n: usize = 0;
+            var it = self.type_owners.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* == owner_tag) {
+                    batch[n] = entry.key_ptr.*;
+                    n += 1;
+                    if (n == batch.len) break;
+                }
+            }
+            if (n == 0) break;
+            for (batch[0..n]) |h| {
+                if (self.unregister(h)) removed += 1;
+            }
+        }
+        return removed;
     }
 
     /// Returns all registered descriptors sorted deterministically by `(name, hash)`.
@@ -321,7 +452,7 @@ pub const TypeRegistry = struct {
                 if (bytes[0] > 1) return error.InvalidBinaryData;
             },
             .@"enum" => {
-                if (field.enum_variants.len > 0) {
+                if (field.enum_is_exhaustive and field.enum_variants.len > 0) {
                     if (field.is_signed) {
                         const raw = readSignedInt(bytes);
                         var valid = false;
@@ -1234,4 +1365,65 @@ test "parseFieldValue validates exhaustive numeric enum fallback while allowing 
     const open_bytes = std.mem.asBytes(&s)[f_open.offset .. f_open.offset + f_open.size];
     try reg.parseFieldValue("42", f_open, open_bytes);
     try std.testing.expectEqual(@as(u8, 42), @intFromEnum(s.open));
+}
+
+test "TypeRegistry owner tags isolate dynamic types and protect host built-ins" {
+    const gpa = std.testing.allocator;
+    var reg = TypeRegistry.init(gpa);
+    defer reg.deinit();
+
+    const host_hash = try reg.register(math.Vec3);
+    const dyn_a = hash.typeHashFromName("game.DynA");
+    const dyn_b = hash.typeHashFromName("game.DynB");
+
+    var name_buf = [_]u8{ 'D', 'y', 'n', 'A' };
+    _ = try reg.registerOwnedPod(dyn_a, &name_buf, 16, 4, .@"struct", 1);
+    // Poison caller buffer to confirm host owns an independent copy.
+    @memset(&name_buf, 'X');
+    try std.testing.expectEqualStrings("DynA", reg.find(dyn_a).?.name);
+    try std.testing.expectEqualStrings("DynA", reg.findByName("DynA").?.name);
+
+    _ = try reg.registerOwnedPod(dyn_b, "DynB", 8, 4, .@"struct", 1);
+    // Attempting to overwrite a host-owned type with owner_tag != 0 is ignored.
+    _ = try reg.registerOwnedPod(host_hash, "EvilVec3", 1, 1, .int, 1);
+    try std.testing.expectEqual(@sizeOf(math.Vec3), reg.find(host_hash).?.size);
+    try std.testing.expectEqual(@as(u32, 0), reg.ownerOf(host_hash));
+
+    // Re-register DynA under generation 2 and purge generation 1.
+    _ = try reg.registerOwnedPod(dyn_a, "DynA_v2", 32, 8, .@"struct", 2);
+    try std.testing.expect(reg.findByName("DynA") == null);
+    try std.testing.expectEqualStrings("DynA_v2", reg.find(dyn_a).?.name);
+    try std.testing.expectEqual(@as(usize, 1), reg.unregisterByOwner(1));
+    try std.testing.expect(reg.find(dyn_b) == null);
+    try std.testing.expect(reg.find(dyn_a) != null);
+    try std.testing.expect(reg.find(host_hash) != null);
+
+    try std.testing.expectEqual(@as(usize, 1), reg.unregisterByOwner(2));
+    try std.testing.expect(reg.find(dyn_a) == null);
+    try std.testing.expect(reg.find(host_hash) != null);
+}
+
+test "validateAndSanitizeField accepts non-exhaustive unsigned and signed enums" {
+    const Exh = enum(u8) { a = 1, b = 3 };
+    const OpenU = enum(u8) { a = 1, _ };
+    const OpenI = enum(i16) { neg = -2, _ };
+    const S = struct {
+        exh: Exh = .a,
+        open_u: OpenU = .a,
+        open_i: OpenI = .neg,
+    };
+    var reg = TypeRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    const desc = comptime meta.describeType(S);
+    var s: S = .{
+        .exh = .b,
+        .open_u = @fromBackingInt(42),
+        .open_i = @fromBackingInt(-123),
+    };
+    try reg.validateAndSanitizeBytes(&desc, std.mem.asBytes(&s));
+
+    // Exhaustive enum with invalid tag must still be rejected.
+    var bad = s;
+    @as([*]u8, @ptrCast(&bad.exh))[0] = 99;
+    try std.testing.expectError(error.InvalidBinaryData, reg.validateAndSanitizeBytes(&desc, std.mem.asBytes(&bad)));
 }

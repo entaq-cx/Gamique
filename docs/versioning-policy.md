@@ -35,6 +35,7 @@ Gamique separates **playable-game readiness** from **language stability** with t
 | `0.0.7-dev` | Milestone `0.7` (Reflection, Scene Graph & Enhanced Input) | `0.17.1` | `3.4.0` (`3.4.22` tested) | `gamique_reflect`, `gamique_scene`, `gamique_input`, ECS `EventQueue`, SDL3 OS/gamepad/text/dialog ABI, multi-window RHI & async GPU readback |
 | `0.0.8-dev` | Milestone `0.8` (Unified UI Framework) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Ground-up `gamique_ui` hybrid immediate-declarative + retained-state framework, 4-stage Flexbox solver, SDF rounded-rect/curve shaders, dynamic TTF/OTF & MSDF fonts, Tier-1 widgets, `UiCanvas` |
 | `0.0.9-dev` | Milestone `0.9` (Animation, Particles, Navigation & Production Assets) | `0.17.1` | `3.4.0` (`3.4.22` tested) | `gamique_anim` (skeletal graph, IK, timelines), `gamique_particles` (CPU/GPU compute + ribbons), `gamique_nav` (2D JPS/FlowField, 3D NavMesh, ORCA crowd), `gamique_assets` (UUID `.gmeta`, `Vfs`/`.gpak`, HDR/KTX2/JPEG), FLAC/Ogg Vorbis audio, 2D/3D camera controllers |
+| `0.0.10-dev` | Milestone `0.10` (Gamique Engine Editor) | `0.17.1` | `3.4.0` (`3.4.22` tested) | Layer-4 `gamique_editor`: `DockManager` + `.zon` layouts, `CommandHistory` + coalescing, `CommandRegistry`, reflection `Inspector` + multi-edit + prefab overrides, 2D/3D Gizmos, GPU `r32_uint` picking + outline shaders, isolated PIE, `GameModuleHost` hot-reload, Asset Browser, Console, Profiler/RenderGraph DAG inspector, 5 built-in Document Editors |
 
 ---
 

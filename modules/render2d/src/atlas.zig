@@ -15,14 +15,27 @@ pub const PixelRect = struct {
     h: u32 = 0,
 
     pub inline fn intersects(a: PixelRect, b: PixelRect) bool {
-        return a.x < b.x + b.w and a.x + a.w > b.x and
-            a.y < b.y + b.h and a.y + a.h > b.y;
+        const ax0: u64 = a.x;
+        const ay0: u64 = a.y;
+        const ax1: u64 = ax0 + a.w;
+        const ay1: u64 = ay0 + a.h;
+        const bx0: u64 = b.x;
+        const by0: u64 = b.y;
+        const bx1: u64 = bx0 + b.w;
+        const by1: u64 = by0 + b.h;
+        return ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0;
     }
 
     pub inline fn contains(outer: PixelRect, inner: PixelRect) bool {
-        return inner.x >= outer.x and inner.y >= outer.y and
-            inner.x + inner.w <= outer.x + outer.w and
-            inner.y + inner.h <= outer.y + outer.h;
+        const ix0: u64 = inner.x;
+        const iy0: u64 = inner.y;
+        const ix1: u64 = ix0 + inner.w;
+        const iy1: u64 = iy0 + inner.h;
+        const ox0: u64 = outer.x;
+        const oy0: u64 = outer.y;
+        const ox1: u64 = ox0 + outer.w;
+        const oy1: u64 = oy0 + outer.h;
+        return ix0 >= ox0 and iy0 >= oy0 and ix1 <= ox1 and iy1 <= oy1;
     }
 };
 
@@ -130,9 +143,9 @@ pub const AtlasPacker = struct {
     pub fn pack(self: *AtlasPacker, w: u32, h: u32) !?PixelRect {
         if (w == 0 or h == 0) return null;
 
-        const pad_total = self.padding * 2;
-        const req_w = w +| pad_total;
-        const req_h = h +| pad_total;
+        const pad_total = std.math.mul(u32, self.padding, 2) catch return null;
+        const req_w = std.math.add(u32, w, pad_total) catch return null;
+        const req_h = std.math.add(u32, h, pad_total) catch return null;
         if (req_w > self.width or req_h > self.height) return null;
 
         var best_rect: PixelRect = undefined;
@@ -672,4 +685,9 @@ test "TextureAtlas blitRegionAt validates atlas bounds, overflow, and pixel buff
     try std.testing.expect(atlas.dirty);
     const sample_off = (4 * 32 + 4) * 4;
     try std.testing.expectEqual(@as(u8, 0xAB), atlas.pixels[sample_off]);
+
+    // Overflowing padding in AtlasPacker.pack must return null without panicking.
+    var packer = try AtlasPacker.init(std.testing.allocator, 64, 64, std.math.maxInt(u32));
+    defer packer.deinit();
+    try std.testing.expectEqual(@as(?PixelRect, null), try packer.pack(8, 8));
 }

@@ -512,6 +512,7 @@ pub const MsdfTextRenderer = struct {
             self.target_sample_count,
         );
 
+        device.waitIdle();
         if (self.pipeline.isValid()) device.destroyGraphicsPipeline(self.pipeline);
         if (self.vs.isValid()) device.destroyShader(self.vs);
         if (self.fs.isValid()) device.destroyShader(self.fs);

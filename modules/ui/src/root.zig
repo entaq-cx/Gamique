@@ -956,3 +956,144 @@ test "ui P2 regressions: nine-slice UVs, shadow clip, cache clip+child Z, empty 
         try std.testing.expectEqual(@as(i8, -1), curve.active_handle);
     }
 }
+
+test "UI P2 fixes: sliderInt >2^24 precision, TextEdit OOM undo/redo, nested popups, modal focus, small progressBar & >64 gradient stops" {
+    const math = @import("gamique_math");
+    const platform = @import("gamique_platform");
+    const rhi = @import("gamique_rhi");
+    const gpa = std.testing.allocator;
+    var win = try platform.MockWindow.init(.{ .width = 640, .height = 480 });
+    defer win.deinit();
+    var dev = try rhi.Device.init(gpa, &win, .{});
+    defer dev.deinit();
+    var ui = try UiContext.init(gpa, &dev, .{ .font_atlas_width = 256, .font_atlas_height = 256 });
+    defer ui.deinit(&dev);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var inp: platform.InputState = .{};
+
+    // 1. sliderInt preserves exact i32 values past 2^24 (e.g. 100_000_001)
+    var big_val: i32 = 100_000_001;
+    try ui.beginFrame(arena, &win, &inp, 0.016);
+    _ = try widgets.sliderInt(&ui, "big_int", &big_val, 0, 200_000_000);
+    try ui.endFrame(&win);
+    try std.testing.expectEqual(@as(i32, 100_000_001), big_val);
+
+    // 2. progressBar with tiny height <= 4 does not emit negative font sizes
+    _ = arena_state.reset(.retain_capacity);
+    try ui.beginFrame(arena, &win, &inp, 0.016);
+    try widgets.progressBar(&ui, 0.5, "50%", 3.0);
+    try ui.endFrame(&win);
+
+    // 3. gradientEditor handles > 64 stops cleanly
+    var stops: [70]widgets.GradientStop = undefined;
+    for (&stops, 0..) |*s, i| {
+        s.* = .{ .t = @as(f32, @floatFromInt(i)) / 69.0, .color = math.Color.white };
+    }
+    var sel: usize = 0;
+    _ = arena_state.reset(.retain_capacity);
+    try ui.beginFrame(arena, &win, &inp, 0.016);
+    _ = try widgets.gradientEditor(&ui, "big_grad", &stops, &sel, 20.0);
+    try ui.endFrame(&win);
+
+    // 4. Nested popup menu stack preserves parent menu ID
+    const outer_id = ui.makeId("outer");
+    const inner_id = ui.makeId("inner");
+    ui.pushPopupMenu(outer_id);
+    ui.pushPopupMenu(inner_id);
+    try std.testing.expectEqual(inner_id, ui.activePopupMenu());
+    ui.popPopupMenu();
+    try std.testing.expectEqual(outer_id, ui.activePopupMenu());
+    ui.popPopupMenu();
+    try std.testing.expectEqual(UiId.none, ui.activePopupMenu());
+
+    // 5. notifyModalLayer clears focused_id and text_focus_active behind modal
+    var router = InputRouter.init(gpa);
+    defer router.deinit();
+    const bg_id = UiId.hash(.none, "bg_input");
+    try router.replaceHitRecords(&.{.{
+        .id = bg_id,
+        .rect = math.Rect.init(0, 0, 100, 24),
+        .z_layer = ZLayer.base,
+        .flags = .{ .focusable = true },
+    }});
+    router.focused_id = bg_id;
+    router.text_focus_active = true;
+    router.notifyModalLayer(ZLayer.modal);
+    try std.testing.expectEqual(UiId.none, router.focused_id);
+    try std.testing.expect(!router.text_focus_active);
+
+    // 6. TextEditState.undo/redo preserves buffer contents on OOM
+    var te: TextEditState = .{};
+    defer te.deinit(gpa);
+    try te.setText(gpa, "hello world");
+    try te.pushUndo(gpa);
+    try te.setText(gpa, "changed");
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, te.undo(failing.allocator()));
+    try std.testing.expectEqualStrings("changed", te.slice());
+
+    // 7. Headless solveLayout splits explicit newlines into multiple WrappedLineSpans
+    var boxes: [1]UiBox = .{.{
+        .text = .{ .text = "line1\nline2\nline3", .font_size = 14.0 },
+        .flags = .{ .draw_text = true },
+    }};
+    var wrapped: std.ArrayList(style.WrappedLineSpan) = .empty;
+    try layout.solveLayout(arena, &boxes, 0, 320.0, 200.0, 1.0, 1.0, null, &wrapped, layout.empty_scroll_lookup);
+    try std.testing.expectEqual(@as(u32, 3), boxes[0].wrapped_line_count);
+}
+
+test "UI ellipsis truncation stays within bounds with zero extra allocs and popups clamp inside viewport" {
+    const core = @import("gamique_core");
+    const math = @import("gamique_math");
+    const platform = @import("gamique_platform");
+    const rhi = @import("gamique_rhi");
+
+    var tracker = core.TrackingAllocator.init(std.testing.allocator);
+    {
+        const gpa = tracker.allocator();
+        var frame_arena = core.FrameArena.init(gpa);
+        defer frame_arena.deinit();
+        var win = try platform.MockWindow.init(.{ .width = 400, .height = 240 });
+        defer win.deinit();
+        var dev = try rhi.Device.init(gpa, &win, .{});
+        defer dev.deinit();
+        var ui = try UiContext.init(gpa, &dev, .{ .font_atlas_width = 512, .font_atlas_height = 512 });
+        defer ui.deinit(&dev);
+        var inp: platform.InputState = .{};
+
+        var allocs_after_warmup: usize = 0;
+        for (0..8) |frame| {
+            inp.beginFrame();
+            frame_arena.reset();
+            try ui.beginFrame(frame_arena.allocator(), &win, &inp, 1.0 / 60.0);
+            _ = try ui.leafBox(.{
+                .id = ui.makeId("ell_lbl"),
+                .layout = .{ .width = .{ .fixed = 64.0 }, .height = .{ .fixed = 22.0 }, .padding = Edges.xy(4.0, 2.0) },
+                .text = .{ .text = "VeryLongAssetFilenameThatOverflows.gtilemap", .font_size = 13.0, .overflow = .ellipsis },
+                .flags = .{ .draw_text = true, .clip_children = true },
+            });
+            // Popup anchored near right/bottom edge must clamp inside [4, viewport - size - 4]
+            _ = try ui.beginOverlay(ui.makeId("edge_pop"), .{
+                .offset = math.Vec2.init(380.0, 220.0),
+                .width = .{ .fixed = 120.0 },
+                .height = .{ .fixed = 80.0 },
+                .z_layer = ZLayer.popup,
+            }, .{}, .{ .is_popup = true });
+            ui.endOverlay();
+            try ui.endFrame(&win);
+
+            if (frame == 2) allocs_after_warmup = tracker.snapshot().total_allocations;
+        }
+        try std.testing.expectEqual(allocs_after_warmup, tracker.snapshot().total_allocations);
+
+        // Verify ellipsis emitted fewer glyphs than raw string length and popup stayed inside 400x240
+        try std.testing.expect(ui.draw_list.sorted_rects.items.len < "VeryLongAssetFilenameThatOverflows.gtilemap".len);
+        const pop_rect = ui.retained.getConst(UiId.fromLabel(.none, "edge_pop")).?.last_rect;
+        try std.testing.expect(pop_rect.x + pop_rect.w <= 400.0);
+        try std.testing.expect(pop_rect.y + pop_rect.h <= 240.0);
+        try std.testing.expect(pop_rect.x >= 0.0 and pop_rect.y >= 0.0);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().live_bytes);
+}

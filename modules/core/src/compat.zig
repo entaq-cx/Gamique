@@ -111,6 +111,171 @@ pub fn writeFileAll(io: Io, file_path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io, bytes);
 }
 
+/// Deletes `file_path` (relative to CWD or absolute).
+pub fn deleteFile(io: Io, file_path: []const u8) !void {
+    if (std.fs.path.isAbsolute(file_path)) {
+        try std.Io.Dir.deleteFileAbsolute(io, file_path);
+    } else {
+        try std.Io.Dir.cwd().deleteFile(io, file_path);
+    }
+}
+
+/// Ensures `dir_path` (relative to CWD or absolute) and all parent directories exist.
+pub fn makePath(io: Io, dir_path: []const u8) !void {
+    if (dir_path.len == 0) return;
+    if (std.fs.path.isAbsolute(dir_path)) {
+        const builtin = @import("builtin");
+        if (builtin.os.tag == .windows) {
+            if (dir_path.len >= 3 and dir_path[1] == ':' and (dir_path[2] == '\\' or dir_path[2] == '/')) {
+                const root = dir_path[0..3];
+                const rel = std.mem.trimStart(u8, dir_path[3..], "\\/");
+                if (rel.len == 0) return;
+                var root_dir = try std.Io.Dir.openDirAbsolute(io, root, .{});
+                defer root_dir.close(io);
+                root_dir.createDirPath(io, rel) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+                return;
+            }
+        }
+        const rel = std.mem.trimStart(u8, dir_path, "/\\");
+        if (rel.len == 0) return;
+        var root_dir = try std.Io.Dir.openDirAbsolute(io, "/", .{});
+        defer root_dir.close(io);
+        root_dir.createDirPath(io, rel) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        return;
+    }
+    std.Io.Dir.cwd().createDirPath(io, dir_path) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+}
+
+/// Streams a file from `src_path` to `dst_path` using a fixed stack buffer,
+/// creating parent directories for both relative and absolute destinations.
+pub fn copyFile(io: Io, _: std.mem.Allocator, src_path: []const u8, dst_path: []const u8) !void {
+    var src = if (std.fs.path.isAbsolute(src_path))
+        try std.Io.Dir.openFileAbsolute(io, src_path, .{})
+    else
+        try std.Io.Dir.cwd().openFile(io, src_path, .{});
+    defer src.close(io);
+
+    if (std.fs.path.dirname(dst_path)) |dir| {
+        try makePath(io, dir);
+    }
+
+    var dst = if (std.fs.path.isAbsolute(dst_path))
+        try std.Io.Dir.createFileAbsolute(io, dst_path, .{})
+    else
+        try std.Io.Dir.cwd().createFile(io, dst_path, .{});
+    defer dst.close(io);
+
+    var buf: [64 * 1024]u8 = undefined;
+    var reader = src.reader(io, &.{});
+    while (true) {
+        const n = reader.interface.readSliceShort(&buf) catch |err| switch (err) {
+            error.ReadFailed => return reader.err orelse error.Unexpected,
+        };
+        if (n == 0) break;
+        try dst.writeStreamingAll(io, buf[0..n]);
+    }
+}
+
+/// Cross-platform dynamic library loader supporting Windows, Linux, macOS, and stubbed WASM32.
+pub const DynLib = struct {
+    const builtin = @import("builtin");
+
+    handle: if (builtin.os.tag == .windows)
+        *anyopaque
+    else if (builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd or builtin.os.tag == .openbsd)
+        std.DynLib
+    else
+        void,
+
+    pub const Error = error{
+        FileNotFound,
+        OpenFailed,
+        UnsupportedPlatform,
+        InvalidPath,
+    };
+
+    const WinApi = if (builtin.os.tag == .windows) struct {
+        const load_library_search_dll_load_dir: u32 = 0x00000100;
+        const load_library_search_default_dirs: u32 = 0x00001000;
+        extern "kernel32" fn GetFullPathNameW(
+            lpFileName: [*:0]const u16,
+            nBufferLength: u32,
+            lpBuffer: [*]u16,
+            lpFilePart: ?*?[*]u16,
+        ) callconv(.winapi) u32;
+        extern "kernel32" fn LoadLibraryExW(
+            lpLibFileName: [*:0]const u16,
+            hFile: ?*anyopaque,
+            dwFlags: u32,
+        ) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn FreeLibrary(hLibModule: *anyopaque) callconv(.winapi) i32;
+        extern "kernel32" fn GetProcAddress(hModule: *anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    } else struct {};
+
+    pub fn open(path: []const u8) Error!DynLib {
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+        if (builtin.os.tag == .windows) {
+            var wide_buf: [1024]u16 = undefined;
+            const len = std.unicode.utf8ToUtf16Le(&wide_buf, path) catch return error.InvalidPath;
+            if (len >= wide_buf.len) return error.InvalidPath;
+            wide_buf[len] = 0;
+
+            var full_buf: [1024]u16 = undefined;
+            const full_len = WinApi.GetFullPathNameW(
+                @ptrCast(wide_buf[0..len :0].ptr),
+                @intCast(full_buf.len),
+                &full_buf,
+                null,
+            );
+            if (full_len == 0 or full_len >= full_buf.len) return error.InvalidPath;
+            full_buf[full_len] = 0;
+
+            const h = WinApi.LoadLibraryExW(
+                @ptrCast(full_buf[0..full_len :0].ptr),
+                null,
+                WinApi.load_library_search_dll_load_dir | WinApi.load_library_search_default_dirs,
+            ) orelse return error.OpenFailed;
+            return .{ .handle = h };
+        } else if (builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd or builtin.os.tag == .openbsd) {
+            const lib = std.DynLib.open(path) catch |err| switch (err) {
+                error.FileNotFound => return error.FileNotFound,
+                else => return error.OpenFailed,
+            };
+            return .{ .handle = lib };
+        } else {
+            return error.UnsupportedPlatform;
+        }
+    }
+
+    pub fn close(self: *DynLib) void {
+        if (builtin.os.tag == .windows) {
+            _ = WinApi.FreeLibrary(self.handle);
+        } else if (builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd or builtin.os.tag == .openbsd) {
+            self.handle.close();
+        }
+    }
+
+    pub fn lookup(self: *DynLib, comptime T: type, symbol_name: [:0]const u8) ?T {
+        if (builtin.os.tag == .windows) {
+            const ptr = WinApi.GetProcAddress(self.handle, symbol_name.ptr) orelse return null;
+            return @ptrCast(@alignCast(ptr));
+        } else if (builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd or builtin.os.tag == .openbsd) {
+            return self.handle.lookup(T, symbol_name);
+        } else {
+            return null;
+        }
+    }
+};
+
 pub const RunOutput = struct {
     exited_ok: bool,
     stdout: []u8,
@@ -184,4 +349,31 @@ test "compat Mutex, Condition, and sleepNs work across threads" {
     }
     try std.testing.expect(shared.ready);
     shared.mutex.unlock(io);
+}
+
+test "compat makePath, streaming copyFile, and DynLib NUL rejection" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const base_rel = ".zig-cache/tmp_compat_copy_test";
+    defer std.Io.Dir.cwd().deleteTree(io, base_rel) catch {};
+
+    try makePath(io, base_rel ++ "/src");
+    const abs_base = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(abs_base);
+
+    const src_path = try std.fs.path.join(gpa, &.{ abs_base, "src", "data.bin" });
+    defer gpa.free(src_path);
+    const dst_path = try std.fs.path.join(gpa, &.{ abs_base, "nested", "dir", "data.bin" });
+    defer gpa.free(dst_path);
+
+    const payload = "gamique-streaming-copy-payload-0123456789";
+    try writeFileAll(io, src_path, payload);
+    try copyFile(io, gpa, src_path, dst_path);
+
+    const got = try readFileAlloc(io, gpa, dst_path, 1024);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings(payload, got);
+
+    try std.testing.expectError(error.InvalidPath, DynLib.open("foo\x00bar.dll"));
+    try std.testing.expectError(error.InvalidPath, DynLib.open(""));
 }

@@ -1,4 +1,4 @@
-//! Milestone 0.5 Live Showcase (`SDL_GPU` + `SDL_AudioStream` + `Assets` + `Box2D` + `Jolt`).
+//! Milestone 0.5 Live Showcase (`SDL_GPU` + `AudioEngine` + `AssetServer` + `Physics2D` + `Physics3D`).
 //!
 //! Controls:
 //!   WASD / Arrows : Move 3D character controller

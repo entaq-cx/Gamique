@@ -73,6 +73,8 @@ pub const World = struct {
         }
 
         const idx: u32 = @intCast(self.generations.items.len);
+        // Pre-reserve free-list slot so `despawn` can never drop a recycled index on OOM.
+        try self.free_indices.ensureTotalCapacity(self.gpa, self.generations.items.len + 1);
         try self.generations.append(self.gpa, 1);
         errdefer _ = self.generations.pop();
         try self.alive.append(self.gpa, true);
@@ -99,7 +101,7 @@ pub const World = struct {
         if (next_gen == 0) next_gen = 1;
         self.generations.items[entity.index] = next_gen;
         self.live_entities -= 1;
-        self.free_indices.append(self.gpa, entity.index) catch {};
+        self.free_indices.appendAssumeCapacity(entity.index);
         return true;
     }
 

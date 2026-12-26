@@ -81,8 +81,13 @@ float4 main(PSInput input) : SV_Target0 {
     float4 fill_col = lerp(input.color_top, input.color_bot, grad_t);
 
     if (mode >= 1.5) {
-        // Mode 2: r8_unorm dynamic glyph coverage alpha mask
-        float glyph_cov = tex_sample.r;
+        // Mode 2: r8_unorm dynamic glyph coverage alpha mask with perceptual gamma compensation
+        float glyph_cov = saturate(tex_sample.r);
+        float fg_luma = dot(fill_col.rgb, float3(0.299, 0.587, 0.114));
+        // Lift mid-tone coverage for light-on-dark text (compensating gamma-space blending)
+        // while keeping dark-on-light text crisp without bloating.
+        float gamma_exp = lerp(1.05, 0.72, saturate(fg_luma));
+        glyph_cov = pow(glyph_cov, gamma_exp);
         return float4(fill_col.rgb, fill_col.a * glyph_cov * opacity);
     }
 

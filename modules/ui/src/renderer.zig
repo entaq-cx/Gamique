@@ -779,13 +779,14 @@ pub const UiRenderer = struct {
 
         var new_msdf: ?render2d.MsdfTextRenderer = null;
         errdefer if (new_msdf) |*nm| nm.deinit(device);
+        var pending_msdf_update: ?render2d.MsdfShaderBundle = null;
         if (bundle.msdf_vert != null and bundle.msdf_frag != null) {
             const msdf_bundle: render2d.MsdfShaderBundle = .{
                 .vertex = bundle.msdf_vert.?,
                 .fragment = bundle.msdf_frag.?,
             };
-            if (self.msdf_renderer) |*mr| {
-                try mr.setShaders(device, msdf_bundle);
+            if (self.msdf_renderer != null) {
+                pending_msdf_update = msdf_bundle;
             } else {
                 var mr = try render2d.MsdfTextRenderer.init(self.gpa, device, msdf_bundle);
                 errdefer mr.deinit(device);
@@ -795,6 +796,11 @@ pub const UiRenderer = struct {
         }
 
         device.waitIdle();
+        if (pending_msdf_update) |msdf_bundle| {
+            if (self.msdf_renderer) |*mr| {
+                try mr.setShaders(device, msdf_bundle);
+            }
+        }
         if (self.pipeline_rect.isValid()) device.destroyGraphicsPipeline(self.pipeline_rect);
         if (self.pipeline_curve.isValid()) device.destroyGraphicsPipeline(self.pipeline_curve);
         if (self.rect_vs.isValid()) device.destroyShader(self.rect_vs);

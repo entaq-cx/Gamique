@@ -77,7 +77,7 @@ pub const AssetWatcher = struct {
     }
 
     pub fn tick(self: *AssetWatcher, dt_seconds: f64) bool {
-        if (dt_seconds <= 0.0) return false;
+        if (!std.math.isFinite(dt_seconds) or dt_seconds <= 0.0 or !std.math.isFinite(self.poll_interval_s)) return false;
         self.accum_s += dt_seconds;
         if (self.accum_s >= self.poll_interval_s) {
             self.accum_s = 0.0;

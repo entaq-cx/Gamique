@@ -197,13 +197,23 @@ pub fn getDepth(world: *const ecs.World, entity: ecs.Entity) u16 {
     return 0;
 }
 
+/// Checks whether `ancestor` appears anywhere in `descendant`'s parent chain.
+/// Uses Floyd's tortoise-and-hare cycle detection so chains deeper than 4096 work
+/// safely and corrupted cycles always terminate.
 pub fn isAncestor(world: *const ecs.World, ancestor: ecs.Entity, descendant: ecs.Entity) bool {
     if (!ancestor.isValid() or !descendant.isValid()) return false;
-    var cur = getParent(world, descendant);
-    var guard: usize = 0;
-    while (cur.isValid() and guard < 4096) : (guard += 1) {
-        if (cur.eql(ancestor)) return true;
-        cur = getParent(world, cur);
+    var slow = getParent(world, descendant);
+    var fast = if (slow.isValid()) getParent(world, slow) else ecs.Entity.invalid;
+    while (slow.isValid()) {
+        if (slow.eql(ancestor)) return true;
+        if (fast.eql(ancestor)) return true;
+        if (fast.isValid() and slow.eql(fast)) return false;
+        slow = getParent(world, slow);
+        if (fast.isValid()) {
+            const f1 = getParent(world, fast);
+            if (f1.eql(ancestor)) return true;
+            fast = if (f1.isValid()) getParent(world, f1) else ecs.Entity.invalid;
+        }
     }
     return false;
 }
@@ -249,15 +259,37 @@ pub fn detachParent(world: *ecs.World, child: ecs.Entity) !void {
     updateSubtreeDepth(world, child, 0);
 }
 
-fn updateSubtreeDepth(world: *ecs.World, root: ecs.Entity, depth: u16) void {
-    const link = world.get(HierarchyLink, root) orelse return;
-    link.depth = depth;
-    var cur = link.first_child;
-    const child_depth = depth +| 1;
-    while (cur.isValid() and world.isAlive(cur)) {
-        const next_sib: ecs.Entity = if (world.get(HierarchyLink, cur)) |cl| cl.next_sibling else .invalid;
-        updateSubtreeDepth(world, cur, child_depth);
-        cur = next_sib;
+/// Iterative zero-allocation subtree depth update safe for arbitrarily deep hierarchies.
+fn updateSubtreeDepth(world: *ecs.World, root: ecs.Entity, root_depth: u16) void {
+    const max_steps = world.generations.items.len + 1;
+    var cur = root;
+    var cur_depth = root_depth;
+    var steps: usize = 0;
+    while (cur.isValid() and world.isAlive(cur) and steps < max_steps) : (steps += 1) {
+        const link = world.get(HierarchyLink, cur) orelse return;
+        link.depth = cur_depth;
+
+        // Descend to first living child if present.
+        if (link.first_child.isValid() and world.isAlive(link.first_child)) {
+            cur = link.first_child;
+            cur_depth = cur_depth +| 1;
+            continue;
+        }
+
+        // Otherwise climb until finding a node with a next sibling (or back at `root`).
+        while (!cur.eql(root) and steps < max_steps) {
+            const cur_link = world.get(HierarchyLink, cur) orelse return;
+            if (cur_link.next_sibling.isValid() and world.isAlive(cur_link.next_sibling)) {
+                cur = cur_link.next_sibling;
+                break;
+            }
+            const p = getParent(world, cur);
+            if (!p.isValid() or !world.isAlive(p)) return;
+            cur = p;
+            cur_depth = cur_depth -| 1;
+            steps += 1;
+        }
+        if (cur.eql(root)) return;
     }
 }
 
@@ -560,4 +592,22 @@ test "setParent preserves intrusive links under OOM" {
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "hierarchy handles 5000-deep chains iteratively without stack overflow or bypassing cycle detection" {
+    const gpa = std.testing.allocator;
+    var w = ecs.World.init(gpa);
+    defer w.deinit();
+
+    const first = try w.spawn();
+    var prev = first;
+    for (0..5000) |_| {
+        const cur = try w.spawn();
+        try setParent(&w, cur, prev);
+        prev = cur;
+    }
+    try std.testing.expect(isAncestor(&w, first, prev));
+    try std.testing.expectError(error.CyclicHierarchy, setParent(&w, first, prev));
+    try detachParent(&w, first);
+    try std.testing.expectEqual(@as(u16, 0), getDepth(&w, first));
 }

@@ -195,7 +195,8 @@ pub const UiContext = struct {
     logical_h: f32 = 720.0,
     active_scroll_stack: [32]UiId = @splat(.none),
     active_scroll_depth: usize = 0,
-    active_popup_menu_id: UiId = .none,
+    popup_menu_stack: [8]UiId = @splat(.none),
+    popup_menu_depth: usize = 0,
     root_idx: BoxIdx = null_box,
     last_stats: UiFrameStats = .{},
 
@@ -254,16 +255,38 @@ pub const UiContext = struct {
 
     /// Updates the active frame's logical scale and re-projects pointer coordinates.
     pub fn applyFrameScale(self: *UiContext, scale: f32) void {
-        const s = std.math.clamp(if (std.math.isFinite(scale) and scale > 0.0) scale else 1.0, 0.1, 16.0);
-        self.pixel_scale_x = s;
-        self.pixel_scale_y = s;
-        self.logical_w = @as(f32, @floatFromInt(self.viewport_px_w)) / s;
-        self.logical_h = @as(f32, @floatFromInt(self.viewport_px_h)) / s;
+        self.applyFrameScaleXY(scale, scale);
+    }
+
+    pub fn applyFrameScaleXY(self: *UiContext, scale_x: f32, scale_y: f32) void {
+        const sx = std.math.clamp(if (std.math.isFinite(scale_x) and scale_x > 0.0) scale_x else 1.0, 0.1, 16.0);
+        const sy = std.math.clamp(if (std.math.isFinite(scale_y) and scale_y > 0.0) scale_y else 1.0, 0.1, 16.0);
+        self.pixel_scale_x = sx;
+        self.pixel_scale_y = sy;
+        self.logical_w = @as(f32, @floatFromInt(self.viewport_px_w)) / sx;
+        self.logical_h = @as(f32, @floatFromInt(self.viewport_px_h)) / sy;
         if (self.root_idx != null_box and self.root_idx < self.boxes.items.len) {
             self.boxes.items[self.root_idx].layout.width = .{ .fixed = self.logical_w };
             self.boxes.items[self.root_idx].layout.height = .{ .fixed = self.logical_h };
         }
-        self.router.rescalePointer(self.input, self.pixel_scale_x, self.pixel_scale_y);
+        self.router.rescalePointer(self.input, sx, sy);
+    }
+
+    pub fn restoreFrameScaleXY(self: *UiContext, scale_x: f32, scale_y: f32) void {
+        const sx = std.math.clamp(if (std.math.isFinite(scale_x) and scale_x > 0.0) scale_x else 1.0, 0.1, 16.0);
+        const sy = std.math.clamp(if (std.math.isFinite(scale_y) and scale_y > 0.0) scale_y else 1.0, 0.1, 16.0);
+        self.pixel_scale_x = sx;
+        self.pixel_scale_y = sy;
+        self.logical_w = @as(f32, @floatFromInt(self.viewport_px_w)) / sx;
+        self.logical_h = @as(f32, @floatFromInt(self.viewport_px_h)) / sy;
+        if (self.root_idx != null_box and self.root_idx < self.boxes.items.len) {
+            self.boxes.items[self.root_idx].layout.width = .{ .fixed = self.logical_w };
+            self.boxes.items[self.root_idx].layout.height = .{ .fixed = self.logical_h };
+        }
+        const inv_sx = if (sx > 0.001) 1.0 / sx else 1.0;
+        const inv_sy = if (sy > 0.001) 1.0 / sy else 1.0;
+        self.router.mouse_pos = math.Vec2.init(self.input.mouse_x * inv_sx, self.input.mouse_y * inv_sy);
+        self.router.mouse_delta = math.Vec2.init(self.input.mouse_dx * inv_sx, self.input.mouse_dy * inv_sy);
     }
 
     pub fn beginFrameWithScale(
@@ -276,20 +299,10 @@ pub const UiContext = struct {
         scale_y: f32,
     ) !void {
         const prev = self.dpi_scale_override;
+        defer self.dpi_scale_override = prev;
         self.dpi_scale_override = null;
         try self.beginFrame(arena, window, input, dt);
-        self.dpi_scale_override = prev;
-        const sx = std.math.clamp(if (std.math.isFinite(scale_x) and scale_x > 0.0) scale_x else 1.0, 0.1, 16.0);
-        const sy = std.math.clamp(if (std.math.isFinite(scale_y) and scale_y > 0.0) scale_y else 1.0, 0.1, 16.0);
-        self.pixel_scale_x = sx;
-        self.pixel_scale_y = sy;
-        self.logical_w = @as(f32, @floatFromInt(self.viewport_px_w)) / sx;
-        self.logical_h = @as(f32, @floatFromInt(self.viewport_px_h)) / sy;
-        if (self.root_idx != null_box and self.root_idx < self.boxes.items.len) {
-            self.boxes.items[self.root_idx].layout.width = .{ .fixed = self.logical_w };
-            self.boxes.items[self.root_idx].layout.height = .{ .fixed = self.logical_h };
-        }
-        self.router.rescalePointer(self.input, sx, sy);
+        self.applyFrameScaleXY(scale_x, scale_y);
     }
 
     pub inline fn effectiveScaleX(self: *const UiContext) f32 {
@@ -338,7 +351,7 @@ pub const UiContext = struct {
         self.overlay_rects = .empty;
         self.id_stack.reset();
         self.active_scroll_depth = 0;
-        self.active_popup_menu_id = .none;
+        self.popup_menu_depth = 0;
 
         self.fonts.beginFrame(self.frame_index);
         self.draw_list.clear();
@@ -366,6 +379,33 @@ pub const UiContext = struct {
             },
             .flags = .{ .pass_through = true },
         });
+    }
+
+    pub fn pushPopupMenu(self: *UiContext, id: UiId) void {
+        if (self.popup_menu_depth < self.popup_menu_stack.len) {
+            self.popup_menu_stack[self.popup_menu_depth] = id;
+            self.popup_menu_depth += 1;
+        }
+    }
+
+    pub fn popPopupMenu(self: *UiContext) void {
+        if (self.popup_menu_depth > 0) {
+            self.popup_menu_depth -= 1;
+            self.popup_menu_stack[self.popup_menu_depth] = .none;
+        }
+    }
+
+    pub fn activePopupMenu(self: *const UiContext) UiId {
+        if (self.popup_menu_depth == 0) return .none;
+        return self.popup_menu_stack[self.popup_menu_depth - 1];
+    }
+
+    pub fn closeAllPopupMenus(self: *UiContext) void {
+        for (self.popup_menu_stack[0..self.popup_menu_depth]) |pid| {
+            if (pid.isValid()) {
+                if (self.retained.get(pid)) |menu_st| menu_st.popup_open = false;
+            }
+        }
     }
 
     pub fn pushId(self: *UiContext, label: []const u8) void {
@@ -871,7 +911,7 @@ pub const UiContext = struct {
                 box.rect.w,
                 box.rect.h,
             );
-            const pad = box.paint.shadow_blur * 2.5 + 4.0;
+            const pad = box.paint.shadow_blur * 2.5 + @max(box.paint.shadow_spread, 0.0) + 4.0;
             const parent_clip = if (box.parent != null_box and box.parent < self.boxes.items.len)
                 self.boxes.items[box.parent].clip_rect
             else
@@ -917,26 +957,33 @@ pub const UiContext = struct {
             }
         }
 
-        // Built-in vector icon
+        // Built-in vector icon (leading or trailing)
         var text_x_offset: f32 = 0.0;
+        var text_x_trail_reserve: f32 = 0.0;
         if (box.flags.draw_icon and box.icon != .none) {
             const ic_px = box.icon_size * sc_avg;
             const g = self.fonts.getIcon(box.icon, ic_px);
             if (g.width > 0.0 and g.height > 0.0) {
                 const iy = box.rect.y + (box.rect.h - box.icon_size) * 0.5;
-                const ix = if (box.flags.draw_text and box.text.text.len > 0)
+                const ix = if (box.icon_trailing)
+                    box.rect.x + box.rect.w - box.layout.padding.right - box.icon_size
+                else if (box.flags.draw_text and box.text.text.len > 0)
                     box.rect.x + box.layout.padding.left
                 else
                     box.rect.x + (box.rect.w - box.icon_size) * 0.5;
-                const icon_rect_px = math.Rect.init(ix * sx, iy * sy, box.icon_size * sx, box.icon_size * sy);
+                const icon_rect_px = math.Rect.init(@round(ix * sx), @round(iy * sy), box.icon_size * sx, box.icon_size * sy);
                 try self.draw_list.addGlyphRect(z, icon_rect_px, clip_px, self.fonts.atlas.texture, g.uv_rect, box.icon_color, op);
             }
-            text_x_offset = box.icon_size + box.layout.gap;
+            if (box.icon_trailing) {
+                text_x_trail_reserve = box.icon_size + box.layout.gap;
+            } else {
+                text_x_offset = box.icon_size + box.layout.gap;
+            }
         }
 
         // Text (Dynamic HiDPI atlas or interleaved Z-ordered & clipped MSDF bridge)
         if (box.flags.draw_text and box.text.text.len > 0) {
-            const inner_w = @max(0.0, box.rect.w - box.layout.padding.horizontal() - text_x_offset);
+            const inner_w = @max(0.0, box.rect.w - box.layout.padding.horizontal() - text_x_offset - text_x_trail_reserve);
             if (box.text.use_msdf and self.fonts.msdf_font != null and self.renderer.msdf_renderer != null) {
                 const mf = self.fonts.msdf_font.?;
                 const mr = &self.renderer.msdf_renderer.?;
@@ -945,7 +992,11 @@ pub const UiContext = struct {
                     .center => box.rect.x + box.layout.padding.left + text_x_offset + inner_w * 0.5,
                     .right => box.rect.x + box.layout.padding.left + text_x_offset + inner_w,
                 };
-                const ty_log = box.rect.y + box.layout.padding.top;
+                const inner_h_msdf = @max(0.0, box.rect.h - box.layout.padding.vertical());
+                const ty_log = if (box.text.valign == .top)
+                    box.rect.y + box.layout.padding.top
+                else
+                    box.rect.y + box.layout.padding.top + @max(0.0, (inner_h_msdf - box.text.font_size) * 0.5);
                 const first_inst: u32 = @intCast(self.draw_list.msdf_instances.items.len);
                 const count = try mr.layoutTextInstances(
                     self.draw_list.gpa,
@@ -989,10 +1040,14 @@ pub const UiContext = struct {
             const inner_h = @max(0.0, box.rect.h - box.layout.padding.vertical());
             const line_h = box.text.font_size * box.text.line_height_scale;
             const asc = self.fonts.ascenderNormalized(slot) * box.text.font_size;
+            const cap_h = self.fonts.capHeightNormalized(slot) * box.text.font_size;
 
             if (box.wrapped_line_count > 0) {
                 const total_h = @as(f32, @floatFromInt(box.wrapped_line_count)) * line_h;
-                var y = box.rect.y + box.layout.padding.top + @max(0.0, (inner_h - total_h) * 0.5) + asc;
+                var y = if (box.text.valign == .top)
+                    box.rect.y + box.layout.padding.top + asc
+                else
+                    box.rect.y + box.layout.padding.top + @max(0.0, (inner_h - total_h) * 0.5) + asc;
                 for (0..box.wrapped_line_count) |li| {
                     const span = self.wrapped_lines.items[box.wrapped_line_start + li];
                     const line = box.text.text[span.start..span.end];
@@ -1005,14 +1060,53 @@ pub const UiContext = struct {
                     y += line_h;
                 }
             } else {
-                const lw = self.fonts.measureSingleLine(box.text.text, slot, box.text.font_size, false);
-                const x = switch (box.text.align_mode) {
-                    .left => box.rect.x + box.layout.padding.left + text_x_offset,
-                    .center => box.rect.x + box.layout.padding.left + text_x_offset + (inner_w - lw) * 0.5,
-                    .right => box.rect.x + box.layout.padding.left + text_x_offset + (inner_w - lw),
-                };
-                const y = box.rect.y + box.layout.padding.top + (inner_h - box.text.font_size) * 0.5 + asc;
-                try self.emitTextRaw(box.text.text, x, y, slot, box.text.font_size, box.text.color, clip_px, z, op);
+                const y = if (box.text.valign == .top)
+                    box.rect.y + box.layout.padding.top + asc
+                else
+                    box.rect.y + box.layout.padding.top + (inner_h + cap_h) * 0.5;
+                const full_w = self.fonts.measureSingleLine(box.text.text, slot, box.text.font_size, false);
+                if (box.text.overflow == .ellipsis and full_w > inner_w + 0.5) {
+                    const ellipsis = "...";
+                    const ell_w = self.fonts.measureSingleLine(ellipsis, slot, box.text.font_size, false);
+                    const start_x = box.rect.x + box.layout.padding.left + text_x_offset;
+                    if (inner_w <= ell_w) {
+                        try self.emitTextRaw(box.text.text, start_x, y, slot, box.text.font_size, box.text.color, clip_px, z, op);
+                    } else {
+                        const avail = inner_w - ell_w;
+                        var cur_w: f32 = 0.0;
+                        var cut: usize = 0;
+                        var prev_cp: ?u21 = null;
+                        var idx: usize = 0;
+                        while (idx < box.text.text.len) {
+                            const dec = font_mod.decodeUtf8(box.text.text, idx);
+                            if (dec.cp == '\r' or dec.cp == '\n') {
+                                idx = dec.next;
+                                continue;
+                            }
+                            const kw = if (prev_cp) |p| self.fonts.getKerningPx(slot, p, dec.cp, box.text.font_size) else 0.0;
+                            const adv = if (dec.cp == '\t')
+                                self.fonts.glyphAdvanceLogical(slot, ' ', box.text.font_size) * 4.0
+                            else
+                                self.fonts.glyphAdvanceLogical(slot, dec.cp, box.text.font_size);
+                            if (cur_w + kw + adv > avail) break;
+                            cur_w += kw + adv;
+                            cut = dec.next;
+                            prev_cp = if (dec.cp == '\t') null else dec.cp;
+                            idx = dec.next;
+                        }
+                        if (cut > 0) {
+                            try self.emitTextRaw(box.text.text[0..cut], start_x, y, slot, box.text.font_size, box.text.color, clip_px, z, op);
+                        }
+                        try self.emitTextRaw(ellipsis, start_x + cur_w, y, slot, box.text.font_size, box.text.color, clip_px, z, op);
+                    }
+                } else {
+                    const x = switch (box.text.align_mode) {
+                        .left => box.rect.x + box.layout.padding.left + text_x_offset,
+                        .center => box.rect.x + box.layout.padding.left + text_x_offset + (inner_w - full_w) * 0.5,
+                        .right => box.rect.x + box.layout.padding.left + text_x_offset + (inner_w - full_w),
+                    };
+                    try self.emitTextRaw(box.text.text, x, y, slot, box.text.font_size, box.text.color, clip_px, z, op);
+                }
             }
         }
     }
@@ -1033,7 +1127,7 @@ pub const UiContext = struct {
         const sy = self.pixel_scale_y;
         const px_size = font_size_logical * sy;
         var pen_x = x_logical * sx;
-        const base_y = baseline_y_logical * sy;
+        const base_y = @round(baseline_y_logical * sy);
         var prev_cp: ?u21 = null;
 
         var idx: usize = 0;
@@ -1047,11 +1141,14 @@ pub const UiContext = struct {
                 continue;
             }
             if (prev_cp) |p| pen_x += self.fonts.getKerningPx(slot, p, dec.cp, px_size);
-            const g = self.fonts.getGlyph(slot, dec.cp, px_size);
+            const pen_floor = @floor(pen_x);
+            const frac = pen_x - pen_floor;
+            const sub_x: u2 = @intFromFloat(@min(3.0, @floor(frac * 4.0)));
+            const g = self.fonts.getGlyphSubpixel(slot, dec.cp, px_size, sub_x);
             if (g.width > 0.0 and g.height > 0.0) {
                 const gr = math.Rect.init(
-                    @round(pen_x + g.offset_x),
-                    @round(base_y + g.offset_y),
+                    pen_floor + g.offset_x,
+                    base_y + g.offset_y,
                     g.width,
                     g.height,
                 );

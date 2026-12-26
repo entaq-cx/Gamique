@@ -450,3 +450,94 @@ test "Animation P1 fixes: type-safe applyToComponent, +Inf/negative speed, cross
         try std.testing.expect(pose.world_pos[0].sub(target).length() < 0.05);
     }
 }
+
+test "Animation P2 fixes: negative loop, ping_pong events, >256 cyclic rig, zero IK, NaN time & vec3" {
+    const gpa = std.testing.allocator;
+
+    // 1. Negative loop landing on exact boundary does not emit duplicate end events on next step.
+    {
+        var clip = try SpriteClip.init(gpa, "walk", .loop);
+        try clip.addFrame(gpa, .{ .region_id = 1, .duration_s = 0.5, .event_name = "f0" });
+        try clip.addFrame(gpa, .{ .region_id = 2, .duration_s = 0.5, .event_name = "f1" });
+        var anim_st = SpriteAnimator.init(gpa);
+        defer anim_st.deinit();
+        _ = try anim_st.addClip(clip);
+        _ = anim_st.play("walk", true);
+        anim_st.speed = -1.0;
+        anim_st.time_s = 0.5;
+        anim_st.last_frame_idx = 1;
+
+        var evs: std.ArrayList(SpriteEvent) = .empty;
+        defer evs.deinit(gpa);
+        try anim_st.update(gpa, 0.5, &evs);
+        try std.testing.expect(anim_st.time_s >= 0.0 and anim_st.time_s < anim_st.clips.items[0].total_duration_s);
+        const first_count = evs.items.len;
+        try std.testing.expect(first_count >= 1);
+        evs.clearRetainingCapacity();
+        try anim_st.update(gpa, 0.25, &evs);
+        try std.testing.expect(anim_st.time_s >= 0.0 and anim_st.time_s < anim_st.clips.items[0].total_duration_s);
+    }
+
+    // 2. ping_pong emits intermediate frame events and terminates cleanly for tiny durations.
+    {
+        var clip = try SpriteClip.init(gpa, "pp", .ping_pong);
+        try clip.addFrame(gpa, .{ .region_id = 1, .duration_s = 0.1, .event_name = "a" });
+        try clip.addFrame(gpa, .{ .region_id = 2, .duration_s = 0.1, .event_name = "b" });
+        try clip.addFrame(gpa, .{ .region_id = 3, .duration_s = 0.1, .event_name = "c" });
+        var anim_st = SpriteAnimator.init(gpa);
+        defer anim_st.deinit();
+        _ = try anim_st.addClip(clip);
+        _ = anim_st.play("pp", true);
+        var evs: std.ArrayList(SpriteEvent) = .empty;
+        defer evs.deinit(gpa);
+        try anim_st.update(gpa, 0.28, &evs);
+        try std.testing.expect(evs.items.len >= 2);
+        try anim_st.update(gpa, 1000.0, &evs);
+        try std.testing.expect(std.math.isFinite(anim_st.time_s));
+    }
+
+    // 3. >256-bone cyclic Skeleton2DPose terminates cleanly & IK at root does not produce NaN.
+    {
+        var bones: [300]Bone2D = undefined;
+        for (&bones, 0..) |*b, i| {
+            b.* = .{
+                .name = "b",
+                .parent = if (i == 0) 299 else @intCast(i - 1),
+                .rest_pos = math.Vec2.init(1.0, 0.0),
+                .length = 1.0,
+            };
+        }
+        var pose = try Skeleton2DPose.init(gpa, &bones);
+        defer pose.deinit();
+        pose.solveTwoBoneIK2D(&bones, 1, 2, 3, pose.world_pos[1], 1.0, 1.0);
+        try std.testing.expect(std.math.isFinite(pose.world_pos[3].x));
+    }
+
+    // 4. AnimationCurve.addKey rejects NaN time; Timeline ignores NaN vec3 tracks; negative loop keeps [0, dur).
+    {
+        var c: AnimationCurve = .{};
+        defer c.deinit(gpa);
+        try std.testing.expectError(error.InvalidKeyframe, c.addKey(gpa, .{ .time = std.math.nan(f32), .value = 1.0 }));
+
+        const VBox = struct { v: math.Vec3 = math.Vec3.init(1.0, 2.0, 3.0) };
+        var reg = reflect.TypeRegistry.init(gpa);
+        defer reg.deinit();
+        const th = try reg.register(VBox);
+        var tl = try Timeline.init(gpa, "nan_vec", .loop);
+        defer tl.deinit(gpa);
+        const tr = try tl.addPropertyTrack(gpa, th, "v", .vec3);
+        try tr.curves[0].addKey(gpa, .{ .time = 0.0, .value = std.math.nan(f32) });
+        tl.duration_s = 1.0;
+
+        var box: VBox = .{};
+        try std.testing.expectEqual(@as(usize, 0), tl.applyToComponent(0.0, &reg, th, @ptrCast(&box)));
+        try std.testing.expectEqual(@as(f32, 1.0), box.v.x);
+
+        var player = TimelinePlayer.init(&tl);
+        player.play();
+        player.speed = -1.0;
+        player.time_s = 0.5;
+        try player.step(gpa, 0.5, null);
+        try std.testing.expect(player.time_s >= 0.0 and player.time_s < tl.duration_s);
+    }
+}

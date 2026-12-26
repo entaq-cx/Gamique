@@ -225,7 +225,7 @@ Inspired by Clay's linear multi-pass algorithm, layout runs in **O(N)** time (pl
 3. **Pass 2 — Grow/Percent Widths & Text Wrapping (Top-Down Pre-Order)**:
    - Resolve `.percent` widths against parent inner width.
    - Distribute remaining positive/negative space among `.grow` children proportionally by `weight`, clamping any child that hits `min`/`max` and re-distributing remaining slack (water-filling loop).
-   - Wrap multi-line text boxes against their finalized inner width to produce exact line breaks and wrapped height (cached in `RetainedStore` keyed by `(font_id, font_size, text_hash, max_width)`).
+   - Wrap multi-line text boxes against their finalized inner width each frame via `FontSystem.wrapText` into `frame_arena` to produce exact line breaks and wrapped height (panel-level `cache_draw_commands` skips re-tessellation on static panels; per-string wrap caching is planned).
 4. **Pass 3 — Fit Heights (Bottom-Up Post-Order)**:
    - Compute intrinsic heights using finalized wrapped text heights and aspect ratios.
    - `.column` sums child heights + gaps + padding; `.row` takes max child height + padding.
@@ -242,7 +242,7 @@ Inspired by Clay's linear multi-pass algorithm, layout runs in **O(N)** time (pl
 ### Hit-Testing & Z-Layer Stack
 - Hit-testing queries the **previous frame's finalized clipped rects** sorted descending by `(z_layer, tree_post_order)` so overlays, popups, modals, and tooltips naturally block input from panels underneath.
 - Active pointer capture (`active_id`) locks mouse motion and drag deltas onto the captured widget (e.g., slider, numeric scrubber, splitter bar, viewport orbit) even when the cursor leaves its rect.
-- Clicking outside an open popup (`z_layer >= 200`) dismisses it cleanly unless it is a blocking modal (`z_layer == 300`).
+- Clicking outside an open popup (`flags.is_popup`, typically `z_layer >= 200`) dismisses it cleanly unless it is a blocking modal (`flags.is_modal`, typically `z_layer == 300`).
 
 ### Text Input, Clipboard & OS Cursors (Platform Contract from M0.7)
 - When a `TextInput` box gains focus, `UiContext` automatically calls `platform.startTextInput(rect)` (positioning OS IME candidate windows accurately on Windows/macOS/Linux for CJK and accented text).
@@ -289,7 +289,7 @@ pub const UiRectInstance = extern struct {
 
 ### 7.2 Text Pipeline (`gamique_ui/font.zig`)
 - **Dual-Mode Font Engine**:
-  - **HiDPI Dynamic Raster Atlas (Editor & Crisp Small UI Text)**: Rasterizes TTF/OTF glyphs at exact `font_size * pixel_density` into an `r8_unorm` (or `rgba8_unorm` subpixel) dynamic shelf-packed atlas with LRU eviction, delivering razor-sharp 11px–16px editor labels, monospace console logs, and vector icon fonts (Phosphor/Lucide).
+  - **HiDPI Dynamic Raster Atlas (Editor & Crisp Small UI Text)**: Rasterizes TTF/OTF glyphs at exact `font_size * pixel_density` into an `r8_unorm` dynamic shelf-packed atlas; on shelf overflow it clears the atlas and increments `eviction_count` to trigger automatic re-emission and paint-cache invalidation (per-glyph LRU eviction is planned), delivering razor-sharp 11px–16px editor labels, monospace console logs, and vector icon fonts (Phosphor/Lucide).
   - **MSDF Font Integration (Scalable Game UI & Zero-Asset Fallback)**: Reuses Gamique's existing `render2d.MsdfFont` + `msdf_text.vert/frag.hlsl` for resolution-independent game titles, outlines, drop shadows, and zero-asset headless/fallback rendering. MSDF runs emit `DrawCmdKind.msdf` commands interleaved by Z-layer with scissor rects in `UiRenderer.render`.
 - Supports UTF-8 decoding, kerning tables, font fallback chains (Body → Symbols/Icons → Monospace), and per-glyph baseline metrics.
 
@@ -318,7 +318,7 @@ Centralized, hot-swappable token struct:
 | :--- | :--- |
 | **Basic** | `Label`, `Badge`, `Separator`, `Image`, `ProgressBar`, `Spinner`, `Tooltip` |
 | **Buttons & Toggles** | `Button`, `IconButton`, `ToggleButton`, `Checkbox`, `RadioGroup`, `SegmentedControl` |
-| **Numeric & Value** | `SliderFloat/Int`, `DragFloat/Int` (infinite relative-mouse scrub + `Shift` precision + click-to-type), `Vec2/3/4Input`, `ColorSwatch`, `ColorPicker` (HSV wheel + RGB/Hex/HDR) |
+| **Numeric & Value** | `SliderFloat/Int`, `DragFloat/Int` (infinite relative-mouse scrub + `Shift` precision + click-to-type), `Vec2/3/4Input`, `ColorSwatch`, `ColorPicker` (SV square + Hue/Alpha sliders + hex readout) |
 | **Text & Selection** | `TextInput` (single/multiline, IME, undo), `SearchBox`, `Dropdown`/`Combo`, `PopupMenu`, `MenuBar`, `ContextMenu` |
 | **Containers & Data** | `ScrollArea`, `VirtualList`, `TreeView`, `Table`/`DataGrid` (resizable sortable columns), `CollapsingHeader`, `TabBar`, `Splitter`, `Modal` |
 | **Visualization** | `PlotLines`, `Histogram`, `CurveEditor` (cubic Bezier handles), `GradientEditor` |

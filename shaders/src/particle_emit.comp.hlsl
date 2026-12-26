@@ -5,7 +5,7 @@ struct GpuParticle {
     float4 pos_age;      // xyz = position, w = age (seconds)
     float4 vel_life;     // xyz = velocity, w = max_life (seconds)
     float4 color;        // linear RGBA
-    float4 size_rot_aux; // x = size, y = rotation (rad), z = angular_vel, w = flipbook_frame
+    float4 size_rot_aux; // x = size, y = rotation (rad), z = angular_vel, w = initial_size_scale
 };
 
 RWStructuredBuffer<GpuParticle> particles : register(u0, space1);

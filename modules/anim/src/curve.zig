@@ -68,7 +68,11 @@ pub const AnimationCurve = struct {
         return @max(0.0, self.keys.items[self.keys.items.len - 1].time);
     }
 
-    pub fn addKey(self: *AnimationCurve, gpa: Allocator, key: Keyframe) !void {
+    pub fn addKey(self: *AnimationCurve, gpa: Allocator, key_in: Keyframe) !void {
+        if (!std.math.isFinite(key_in.time)) return error.InvalidKeyframe;
+        var key = key_in;
+        if (!std.math.isFinite(key.in_tangent)) key.in_tangent = 0.0;
+        if (!std.math.isFinite(key.out_tangent)) key.out_tangent = 0.0;
         var insert_idx: usize = self.keys.items.len;
         for (self.keys.items, 0..) |existing, i| {
             if (@abs(existing.time - key.time) <= 1e-6) {
@@ -347,27 +351,37 @@ pub const Timeline = struct {
                     },
                     else => {},
                 },
-                .vec2 => if (field.kind == .vec2 and field.size == @sizeOf(math.Vec2)) {
+                .vec2 => if (field.kind == .vec2 and field.size == @sizeOf(math.Vec2) and
+                    std.math.isFinite(v[0]) and std.math.isFinite(v[1]))
+                {
                     const out = math.Vec2.init(v[0], v[1]);
                     @memcpy(ptr[0..@sizeOf(math.Vec2)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .vec3 => if (field.kind == .vec3 and field.size == @sizeOf(math.Vec3)) {
+                .vec3 => if (field.kind == .vec3 and field.size == @sizeOf(math.Vec3) and
+                    std.math.isFinite(v[0]) and std.math.isFinite(v[1]) and std.math.isFinite(v[2]))
+                {
                     const out = math.Vec3.init(v[0], v[1], v[2]);
                     @memcpy(ptr[0..@sizeOf(math.Vec3)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .vec4 => if (field.kind == .vec4 and field.size == @sizeOf(math.Vec4)) {
+                .vec4 => if (field.kind == .vec4 and field.size == @sizeOf(math.Vec4) and
+                    std.math.isFinite(v[0]) and std.math.isFinite(v[1]) and std.math.isFinite(v[2]) and std.math.isFinite(v[3]))
+                {
                     const out = math.Vec4.init(v[0], v[1], v[2], v[3]);
                     @memcpy(ptr[0..@sizeOf(math.Vec4)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .color => if (field.kind == .color and field.size == @sizeOf(math.Color)) {
+                .color => if (field.kind == .color and field.size == @sizeOf(math.Color) and
+                    std.math.isFinite(v[0]) and std.math.isFinite(v[1]) and std.math.isFinite(v[2]) and std.math.isFinite(v[3]))
+                {
                     const out = math.Color.rgba(v[0], v[1], v[2], v[3]);
                     @memcpy(ptr[0..@sizeOf(math.Color)], std.mem.asBytes(&out));
                     written += 1;
                 },
-                .quat_euler => if (field.kind == .quat and field.size == @sizeOf(math.Quat)) {
+                .quat_euler => if (field.kind == .quat and field.size == @sizeOf(math.Quat) and
+                    std.math.isFinite(v[0]) and std.math.isFinite(v[1]) and std.math.isFinite(v[2]))
+                {
                     const q = math.Quat.fromEulerXYZ(
                         math.radians(v[0]),
                         math.radians(v[1]),
@@ -510,7 +524,7 @@ pub const TimelinePlayer = struct {
                     var iters: usize = 0;
                     while (rem > 0.0 and iters < max_loops + 2) : (iters += 1) {
                         const space = cur;
-                        if (rem < space) {
+                        if (space > 0.0 and rem <= space) {
                             const nxt = cur - rem;
                             if (out_events) |ev| {
                                 for (self.timeline.events.items) |event| {
@@ -533,7 +547,7 @@ pub const TimelinePlayer = struct {
                             cur = dur;
                         }
                     }
-                    self.time_s = if (cur >= dur) dur else @max(cur, 0.0);
+                    self.time_s = if (cur >= dur or cur < 0.0) @mod(cur, dur) else cur;
                 }
             },
             .ping_pong => {

@@ -21,7 +21,9 @@ pub const LabelOptions = struct {
     variant: LabelVariant = .body,
     color: ?math.Color = null,
     wrap: style_mod.TextWrap = .none,
+    overflow: style_mod.TextOverflow = .visible,
     align_mode: style_mod.TextAlign = .left,
+    width: ?style_mod.SizeSpec = null,
     use_msdf: bool = false,
 };
 
@@ -44,9 +46,13 @@ pub fn label(ui: *UiContext, text: []const u8, opts: LabelOptions) !void {
         else => t.text_primary,
     };
     const owned = try ui.dupeText(text);
+    const width_spec: style_mod.SizeSpec = opts.width orelse if (opts.wrap == .word or opts.overflow == .ellipsis)
+        .{ .grow = .{} }
+    else
+        .{ .fit_content = .{} };
     _ = try ui.leafBox(.{
         .layout = .{
-            .width = if (opts.wrap == .word) .{ .grow = .{} } else .{ .fit_content = .{} },
+            .width = width_spec,
             .height = .{ .fit_content = .{} },
         },
         .text = .{
@@ -56,9 +62,13 @@ pub fn label(ui: *UiContext, text: []const u8, opts: LabelOptions) !void {
             .font_slot = slot,
             .align_mode = opts.align_mode,
             .wrap = opts.wrap,
+            .overflow = opts.overflow,
             .use_msdf = opts.use_msdf,
         },
-        .flags = .{ .draw_text = true },
+        .flags = .{
+            .draw_text = true,
+            .clip_children = (opts.overflow != .visible),
+        },
     });
 }
 
@@ -68,20 +78,21 @@ pub fn badge(ui: *UiContext, text: []const u8, bg_color: ?math.Color, text_color
     _ = try ui.leafBox(.{
         .layout = .{
             .width = .{ .fit_content = .{} },
-            .height = .{ .fixed = 20.0 },
-            .padding = style_mod.Edges.xy(7.0, 2.0),
+            .height = .{ .fixed = 19.0 },
+            .padding = style_mod.Edges.xy(7.0, 1.0),
         },
         .paint = .{
             .bg_color = bg_color orelse t.accent_muted,
-            .corner_radius = style_mod.radiiUniform(10.0),
+            .corner_radius = style_mod.radiiUniform(9.5),
         },
         .text = .{
             .text = owned,
             .color = text_color orelse t.text_primary,
             .font_size = t.font_size_small,
             .align_mode = .center,
+            .overflow = .ellipsis,
         },
-        .flags = .{ .draw_background = true, .draw_text = true },
+        .flags = .{ .draw_background = true, .draw_text = true, .clip_children = true },
     });
 }
 
@@ -185,21 +196,25 @@ pub fn progressBar(ui: *UiContext, fraction: f32, overlay_text: ?[]const u8, hei
     }
 
     if (overlay_text) |txt| {
-        const owned = try ui.dupeText(txt);
-        _ = try ui.leafBox(.{
-            .layout = .{
-                .position_mode = .absolute_parent,
-                .width = .{ .percent = 1.0 },
-                .height = .{ .fixed = height },
-            },
-            .text = .{
-                .text = owned,
-                .color = t.text_primary,
-                .font_size = @min(t.font_size_small, height - 4.0),
-                .align_mode = .center,
-            },
-            .flags = .{ .draw_text = true, .pass_through = true },
-        });
+        if (height >= 8.0) {
+            const owned = try ui.dupeText(txt);
+            _ = try ui.leafBox(.{
+                .layout = .{
+                    .position_mode = .absolute_parent,
+                    .width = .{ .percent = 1.0 },
+                    .height = .{ .fixed = height },
+                    .padding = style_mod.Edges.xy(6.0, 0.0),
+                },
+                .text = .{
+                    .text = owned,
+                    .color = if (clamped >= 0.55) t.text_on_accent else t.text_primary,
+                    .font_size = @max(6.0, @min(t.font_size_small, height - 4.0)),
+                    .align_mode = .center,
+                    .overflow = .ellipsis,
+                },
+                .flags = .{ .draw_text = true, .pass_through = true, .clip_children = true },
+            });
+        }
     }
     _ = bar_idx;
 }

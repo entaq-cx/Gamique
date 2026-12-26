@@ -44,8 +44,8 @@ pub const JobFn = jobs.JobFn;
 pub const engine_version = struct {
     pub const major: u32 = 0;
     pub const minor: u32 = 0;
-    pub const patch: u32 = 9;
-    pub const string: [:0]const u8 = "0.0.9-dev";
+    pub const patch: u32 = 10;
+    pub const string: [:0]const u8 = "0.0.10-dev";
 };
 
 test {

@@ -50,12 +50,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libasound2-dev libpulse-dev libvulkan-dev
-          ./scripts/fetch_deps.sh --box2d "${{ env.BOX2D_VERSION }}" --jolt "${{ env.JOLT_VERSION }}" --sdl "${{ env.SDL_VERSION }}" --tracy "${{ env.TRACY_VERSION }}"
+          bash ./scripts/fetch_deps.sh --box2d "${{ env.BOX2D_VERSION }}" --jolt "${{ env.JOLT_VERSION }}" --sdl "${{ env.SDL_VERSION }}" --tracy "${{ env.TRACY_VERSION }}"
 
       - name: Fetch macOS dependencies (SDL3, Box2D, Jolt, Tracy)
         if: runner.os == 'macOS'
         run: |
-          ./scripts/fetch_deps.sh --box2d "${{ env.BOX2D_VERSION }}" --jolt "${{ env.JOLT_VERSION }}" --sdl "${{ env.SDL_VERSION }}" --tracy "${{ env.TRACY_VERSION }}"
+          bash ./scripts/fetch_deps.sh --box2d "${{ env.BOX2D_VERSION }}" --jolt "${{ env.JOLT_VERSION }}" --sdl "${{ env.SDL_VERSION }}" --tracy "${{ env.TRACY_VERSION }}"
 
       - name: Run full headless & ABI test suite (Debug)
         run: zig build test

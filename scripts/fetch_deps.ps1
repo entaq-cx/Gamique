@@ -59,13 +59,14 @@ function Assert-FileSha256 {
 }
 
 function Invoke-Native {
-    param(
-        [Parameter(Mandatory = $true)][string]$Command,
-        [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments
-    )
-    & $Command @Arguments
+    if ($args.Count -lt 1) {
+        throw "Invoke-Native requires a command"
+    }
+    $cmd = $args[0]
+    $rest = if ($args.Count -gt 1) { $args[1..($args.Count - 1)] } else { @() }
+    & $cmd @rest
     if ($LASTEXITCODE -ne 0) {
-        throw "External command failed (exit code $LASTEXITCODE): $Command $($Arguments -join ' ')"
+        throw "External command failed (exit code $LASTEXITCODE): $cmd $($rest -join ' ')"
     }
 }
 

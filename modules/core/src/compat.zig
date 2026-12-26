@@ -6,6 +6,7 @@
 //! file needs updating rather than the entire engine.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Io = std.Io;
 pub const Timestamp = std.Io.Timestamp;
@@ -51,15 +52,23 @@ pub inline fn elapsedSeconds(start: Timestamp, end: Timestamp) f64 {
 
 /// Writes raw bytes to stdout via explicit `std.Io`.
 pub fn writeStdout(io: Io, bytes: []const u8) !void {
-    try std.Io.File.stdout().writeStreamingAll(io, bytes);
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        try std.Io.File.stdout().writeStreamingAll(io, bytes);
+    }
 }
 
 /// Formats and flushes a message to stdout using a stack buffer.
 pub fn printStdout(io: Io, comptime fmt: []const u8, args: anytype) !void {
-    var buf: [2048]u8 = undefined;
-    var writer = std.Io.File.stdout().writer(io, &buf);
-    try writer.interface.print(fmt, args);
-    try writer.interface.flush();
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        var buf: [2048]u8 = undefined;
+        var writer = std.Io.File.stdout().writer(io, &buf);
+        try writer.interface.print(fmt, args);
+        try writer.interface.flush();
+    }
 }
 
 /// Reads an entire file (relative to CWD or absolute) into a newly allocated slice, enforcing `max_bytes`.
@@ -69,126 +78,147 @@ pub fn readFileAlloc(
     file_path: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    var file = if (std.fs.path.isAbsolute(file_path))
-        try std.Io.Dir.openFileAbsolute(io, file_path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, file_path, .{});
-    defer file.close(io);
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        var file = if (std.fs.path.isAbsolute(file_path))
+            try std.Io.Dir.openFileAbsolute(io, file_path, .{})
+        else
+            try std.Io.Dir.cwd().openFile(io, file_path, .{});
+        defer file.close(io);
 
-    const st = try file.stat(io);
-    if (st.size > max_bytes) return error.FileTooBig;
-    const len: usize = @intCast(st.size);
+        const st = try file.stat(io);
+        if (st.size > max_bytes) return error.FileTooBig;
+        const len: usize = @intCast(st.size);
 
-    const out = try gpa.alloc(u8, len);
-    errdefer gpa.free(out);
+        const out = try gpa.alloc(u8, len);
+        errdefer gpa.free(out);
 
-    var reader = file.reader(io, &.{});
-    reader.interface.readSliceAll(out) catch |err| switch (err) {
-        error.ReadFailed => return reader.err orelse error.Unexpected,
-        error.EndOfStream => return error.UnexpectedEndOfStream,
-    };
-    return out;
+        var reader = file.reader(io, &.{});
+        reader.interface.readSliceAll(out) catch |err| switch (err) {
+            error.ReadFailed => return reader.err orelse error.Unexpected,
+            error.EndOfStream => return error.UnexpectedEndOfStream,
+        };
+        return out;
+    }
 }
 
 /// Returns the file modification timestamp in nanoseconds (supports relative or absolute paths).
 pub fn fileMtimeNs(io: Io, file_path: []const u8) !i96 {
-    var file = if (std.fs.path.isAbsolute(file_path))
-        try std.Io.Dir.openFileAbsolute(io, file_path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, file_path, .{});
-    defer file.close(io);
-    const st = try file.stat(io);
-    return st.mtime.toNanoseconds();
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        var file = if (std.fs.path.isAbsolute(file_path))
+            try std.Io.Dir.openFileAbsolute(io, file_path, .{})
+        else
+            try std.Io.Dir.cwd().openFile(io, file_path, .{});
+        defer file.close(io);
+        const st = try file.stat(io);
+        return st.mtime.toNanoseconds();
+    }
 }
 
 /// Creates or truncates `file_path` (relative to CWD or absolute) and writes `bytes`.
 pub fn writeFileAll(io: Io, file_path: []const u8, bytes: []const u8) !void {
-    var file = if (std.fs.path.isAbsolute(file_path))
-        try std.Io.Dir.createFileAbsolute(io, file_path, .{})
-    else
-        try std.Io.Dir.cwd().createFile(io, file_path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, bytes);
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        var file = if (std.fs.path.isAbsolute(file_path))
+            try std.Io.Dir.createFileAbsolute(io, file_path, .{})
+        else
+            try std.Io.Dir.cwd().createFile(io, file_path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+    }
 }
 
 /// Deletes `file_path` (relative to CWD or absolute).
 pub fn deleteFile(io: Io, file_path: []const u8) !void {
-    if (std.fs.path.isAbsolute(file_path)) {
-        try std.Io.Dir.deleteFileAbsolute(io, file_path);
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
     } else {
-        try std.Io.Dir.cwd().deleteFile(io, file_path);
+        if (std.fs.path.isAbsolute(file_path)) {
+            try std.Io.Dir.deleteFileAbsolute(io, file_path);
+        } else {
+            try std.Io.Dir.cwd().deleteFile(io, file_path);
+        }
     }
 }
 
 /// Ensures `dir_path` (relative to CWD or absolute) and all parent directories exist.
 pub fn makePath(io: Io, dir_path: []const u8) !void {
-    if (dir_path.len == 0) return;
-    if (std.fs.path.isAbsolute(dir_path)) {
-        const builtin = @import("builtin");
-        if (builtin.os.tag == .windows) {
-            if (dir_path.len >= 3 and dir_path[1] == ':' and (dir_path[2] == '\\' or dir_path[2] == '/')) {
-                const root = dir_path[0..3];
-                const rel = std.mem.trimStart(u8, dir_path[3..], "\\/");
-                if (rel.len == 0) return;
-                var root_dir = try std.Io.Dir.openDirAbsolute(io, root, .{});
-                defer root_dir.close(io);
-                root_dir.createDirPath(io, rel) catch |err| switch (err) {
-                    error.PathAlreadyExists => {},
-                    else => return err,
-                };
-                return;
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        if (dir_path.len == 0) return;
+        if (std.fs.path.isAbsolute(dir_path)) {
+            if (builtin.os.tag == .windows) {
+                if (dir_path.len >= 3 and dir_path[1] == ':' and (dir_path[2] == '\\' or dir_path[2] == '/')) {
+                    const root = dir_path[0..3];
+                    const rel = std.mem.trimStart(u8, dir_path[3..], "\\/");
+                    if (rel.len == 0) return;
+                    var root_dir = try std.Io.Dir.openDirAbsolute(io, root, .{});
+                    defer root_dir.close(io);
+                    root_dir.createDirPath(io, rel) catch |err| switch (err) {
+                        error.PathAlreadyExists => {},
+                        else => return err,
+                    };
+                    return;
+                }
             }
+            const rel = std.mem.trimStart(u8, dir_path, "/\\");
+            if (rel.len == 0) return;
+            var root_dir = try std.Io.Dir.openDirAbsolute(io, "/", .{});
+            defer root_dir.close(io);
+            root_dir.createDirPath(io, rel) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+            return;
         }
-        const rel = std.mem.trimStart(u8, dir_path, "/\\");
-        if (rel.len == 0) return;
-        var root_dir = try std.Io.Dir.openDirAbsolute(io, "/", .{});
-        defer root_dir.close(io);
-        root_dir.createDirPath(io, rel) catch |err| switch (err) {
+        std.Io.Dir.cwd().createDirPath(io, dir_path) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
-        return;
     }
-    std.Io.Dir.cwd().createDirPath(io, dir_path) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return err,
-    };
 }
 
 /// Streams a file from `src_path` to `dst_path` using a fixed stack buffer,
 /// creating parent directories for both relative and absolute destinations.
 pub fn copyFile(io: Io, _: std.mem.Allocator, src_path: []const u8, dst_path: []const u8) !void {
-    var src = if (std.fs.path.isAbsolute(src_path))
-        try std.Io.Dir.openFileAbsolute(io, src_path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, src_path, .{});
-    defer src.close(io);
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        var src = if (std.fs.path.isAbsolute(src_path))
+            try std.Io.Dir.openFileAbsolute(io, src_path, .{})
+        else
+            try std.Io.Dir.cwd().openFile(io, src_path, .{});
+        defer src.close(io);
 
-    if (std.fs.path.dirname(dst_path)) |dir| {
-        try makePath(io, dir);
-    }
+        if (std.fs.path.dirname(dst_path)) |dir| {
+            try makePath(io, dir);
+        }
 
-    var dst = if (std.fs.path.isAbsolute(dst_path))
-        try std.Io.Dir.createFileAbsolute(io, dst_path, .{})
-    else
-        try std.Io.Dir.cwd().createFile(io, dst_path, .{});
-    defer dst.close(io);
+        var dst = if (std.fs.path.isAbsolute(dst_path))
+            try std.Io.Dir.createFileAbsolute(io, dst_path, .{})
+        else
+            try std.Io.Dir.cwd().createFile(io, dst_path, .{});
+        defer dst.close(io);
 
-    var buf: [64 * 1024]u8 = undefined;
-    var reader = src.reader(io, &.{});
-    while (true) {
-        const n = reader.interface.readSliceShort(&buf) catch |err| switch (err) {
-            error.ReadFailed => return reader.err orelse error.Unexpected,
-        };
-        if (n == 0) break;
-        try dst.writeStreamingAll(io, buf[0..n]);
+        var buf: [64 * 1024]u8 = undefined;
+        var reader = src.reader(io, &.{});
+        while (true) {
+            const n = reader.interface.readSliceShort(&buf) catch |err| switch (err) {
+                error.ReadFailed => return reader.err orelse error.Unexpected,
+            };
+            if (n == 0) break;
+            try dst.writeStreamingAll(io, buf[0..n]);
+        }
     }
 }
 
 /// Cross-platform dynamic library loader supporting Windows, Linux, macOS, and stubbed WASM32.
 pub const DynLib = struct {
-    const builtin = @import("builtin");
-
     handle: if (builtin.os.tag == .windows)
         *anyopaque
     else if (builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd or builtin.os.tag == .openbsd)
@@ -289,16 +319,20 @@ pub const RunOutput = struct {
 
 /// Executes a child process with explicit `std.Io` and captures stdout/stderr.
 pub fn runCommand(gpa: std.mem.Allocator, io: Io, argv: []const []const u8) !RunOutput {
-    const res = try std.process.run(gpa, io, .{ .argv = argv });
-    const ok = switch (res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    return .{
-        .exited_ok = ok,
-        .stdout = res.stdout,
-        .stderr = res.stderr,
-    };
+    if (comptime builtin.os.tag == .freestanding) {
+        return error.UnsupportedPlatform;
+    } else {
+        const res = try std.process.run(gpa, io, .{ .argv = argv });
+        const ok = switch (res.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        return .{
+            .exited_ok = ok,
+            .stdout = res.stdout,
+            .stderr = res.stderr,
+        };
+    }
 }
 
 test "compat monotonic clock advances non-negatively" {
